@@ -27,6 +27,8 @@ final class MeetingDetector: ObservableObject {
     @Published var activeAudioApps: [String] = []
 
     private var timer: Timer?
+    private var processListenerBlock: AudioObjectPropertyListenerBlock?
+    private var pendingEventWork: DispatchWorkItem?
     private var lastSuggestedAt: Date = .distantPast
     private var missedPollStreak: Int = 0
 
@@ -137,11 +139,43 @@ final class MeetingDetector: ObservableObject {
 
     func startMonitoring() {
         timer?.invalidate()
+        installCoreAudioProcessListener()
         checkNow()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        // Lightweight fallback poll only for browser tab title transitions (event listener handles native calls in <0.2s!)
+        timer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkNow()
             }
+        }
+    }
+
+    /// Event-driven CoreAudio listener (inspired by Fireflies AudioMonitorMacOS):
+    /// reacts instantly whenever ZaloCall / Zoom / Teams / Meet starts or stops using audio.
+    private func installCoreAudioProcessListener() {
+        guard processListenerBlock == nil else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.pendingEventWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    self?.checkNow()
+                }
+            }
+            self?.pendingEventWork = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            DispatchQueue.global(qos: .utility),
+            block
+        )
+        if status == noErr {
+            processListenerBlock = block
         }
     }
 

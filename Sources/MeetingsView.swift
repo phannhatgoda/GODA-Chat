@@ -422,7 +422,15 @@ struct MeetingsView: View {
                                     vm.draft?.transcript = existing.isEmpty ? res.liveText : (existing + "\n" + res.liveText)
                                 }
                                 vm.saveDraft()
-                                app.showToast("Đã dừng & lưu transcript cuộc họp")
+                                app.showToast("Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
+                                // Fireflies-style Live -> Final auto-refinement when Groq key + Cloud OK are active!
+                                if recorder.autoRefineDualTrack,
+                                   let audioURL = res.audioURL,
+                                   MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
+                                   (vm.draft?.allowCloudAI ?? false),
+                                   !KeychainStore.load(.groqAPIKey).isEmpty {
+                                    Task { await runDualTrackRefine(url: audioURL) }
+                                }
                             } else {
                                 recorder.startRecording(enableLiveSpeech: true)
                             }
@@ -527,6 +535,12 @@ struct MeetingsView: View {
                                 .controlSize(.mini)
                                 .disabled(recorder.isRecording)
 
+                            Toggle("Tự chuẩn hóa 2 kênh sau khi dừng (Groq Whisper)", isOn: $recorder.autoRefineDualTrack)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .help("Ghi tách riêng file Mic & Loa, xong cuộc gọi tự ghép timestamp từng câu chính xác như Fireflies (cần bật Cloud OK & Groq key).")
+
                             if recorder.didAutoBypassBluetooth, let btName = recorder.systemDefaultBluetoothName {
                                 HStack(spacing: 6) {
                                     Image(systemName: "shield.checkmark.fill")
@@ -617,8 +631,18 @@ struct MeetingsView: View {
                                 .disabled(recorder.isTranscribing)
 
                                 if let path = vm.draft?.audioFilePath, FileManager.default.fileExists(atPath: path) {
+                                    let audioURL = URL(fileURLWithPath: path)
+                                    if MeetingRecorder.dualTrackURLs(for: audioURL) != nil {
+                                        Button("Chép chuẩn 2 kênh (Mic + Loa)") {
+                                            Task { await runDualTrackRefine(url: audioURL) }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(GodaTheme.royalBlue)
+                                        .controlSize(.small)
+                                        .disabled(recorder.isTranscribing)
+                                    }
                                     Button("Chép lại file vừa ghi") {
-                                        Task { await runTranscribe(url: URL(fileURLWithPath: path)) }
+                                        Task { await runTranscribe(url: audioURL) }
                                     }
                                     .disabled(recorder.isTranscribing)
                                 }
@@ -962,6 +986,19 @@ struct MeetingsView: View {
             vm.draft?.audioFilePath = url.path
             vm.saveDraft()
             Task { await runTranscribe(url: url) }
+        }
+    }
+
+    private func runDualTrackRefine(url: URL) async {
+        if let text = await recorder.transcribeDualTrackGroq(
+            mergedURL: url,
+            allowCloud: vm.draft?.allowCloudAI ?? false
+        ) {
+            vm.draft?.transcript = text
+            vm.saveDraft()
+            app.showToast("Đã tinh chỉnh transcript chuẩn 2 kênh (Bạn & Người bên kia)!")
+        } else {
+            app.showToast(recorder.statusText)
         }
     }
 

@@ -27,6 +27,11 @@ private final class MeetingWavMixer: @unchecked Sendable {
     private let targetRate: Double = 16_000
     private var fileHandle: FileHandle?
     private var dataBytes: UInt32 = 0
+    // Dual-track Fireflies-style isolated WAVs (Track A = Mic / Bạn, Track B = System / Người bên kia)
+    private var micTrackHandle: FileHandle?
+    private var micTrackBytes: UInt32 = 0
+    private var sysTrackHandle: FileHandle?
+    private var sysTrackBytes: UInt32 = 0
 
     private var micFracPos: Double = 0
     private var sysFracPos: Double = 0
@@ -45,15 +50,34 @@ private final class MeetingWavMixer: @unchecked Sendable {
     /// Called OUTSIDE `lock` with clean mixed 16 kHz mono Float32 samples + dominant speaker ("Bạn" / "Người bên kia").
     var onMixed16k: (([Float], String) -> Void)?
 
-    func startFile(at url: URL, mixSystemAudio: Bool) throws {
+    func startFile(at url: URL, micURL: URL? = nil, sysURL: URL? = nil, mixSystemAudio: Bool) throws {
         lock.lock()
         defer { lock.unlock() }
         closeLocked()
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let fh = try FileHandle(forWritingTo: url)
-        fh.write(Self.makeWavHeader(sampleRate: UInt32(targetRate), channels: 1, bitsPerSample: 16, dataSize: 0))
+        let emptyHdr = Self.makeWavHeader(sampleRate: UInt32(targetRate), channels: 1, bitsPerSample: 16, dataSize: 0)
+        fh.write(emptyHdr)
         fileHandle = fh
         dataBytes = 0
+
+        if let micURL {
+            FileManager.default.createFile(atPath: micURL.path, contents: nil)
+            if let mfh = try? FileHandle(forWritingTo: micURL) {
+                mfh.write(emptyHdr)
+                micTrackHandle = mfh
+                micTrackBytes = 0
+            }
+        }
+        if let sysURL, mixSystemAudio {
+            FileManager.default.createFile(atPath: sysURL.path, contents: nil)
+            if let sfh = try? FileHandle(forWritingTo: sysURL) {
+                sfh.write(emptyHdr)
+                sysTrackHandle = sfh
+                sysTrackBytes = 0
+            }
+        }
+
         micFracPos = 0
         sysFracPos = 0
         micFIFO.removeAll(keepingCapacity: true)
@@ -207,6 +231,7 @@ private final class MeetingWavMixer: @unchecked Sendable {
                 let chunk = micFIFO
                 micFIFO.removeAll(keepingCapacity: true)
                 writeChunkLocked(chunk)
+                writeTrackLocked(chunk, to: micTrackHandle, bytes: &micTrackBytes)
                 out.append((chunk, "Bạn"))
             }
             return out
@@ -214,13 +239,18 @@ private final class MeetingWavMixer: @unchecked Sendable {
 
         let common = min(micFIFO.count, sysFIFO.count)
         if common > 0 {
+            let mSlice = Array(micFIFO.prefix(common))
+            let sSlice = Array(sysFIFO.prefix(common))
             var mixed = [Float](repeating: 0, count: common)
             for i in 0..<common {
-                mixed[i] = max(-1.0, min(1.0, micFIFO[i] * 0.90 + sysFIFO[i] * 0.90))
+                mixed[i] = max(-1.0, min(1.0, mSlice[i] * 0.90 + sSlice[i] * 0.90))
             }
             micFIFO.removeFirst(common)
             sysFIFO.removeFirst(common)
             writeChunkLocked(mixed)
+            // Exact sample-aligned dual tracks for pinpoint timestamp diarization!
+            writeTrackLocked(mSlice, to: micTrackHandle, bytes: &micTrackBytes)
+            writeTrackLocked(sSlice, to: sysTrackHandle, bytes: &sysTrackBytes)
             out.append((mixed, spk))
         }
 
@@ -231,6 +261,8 @@ private final class MeetingWavMixer: @unchecked Sendable {
             let chunk = Array(micFIFO.prefix(drainCount))
             micFIFO.removeFirst(drainCount)
             writeChunkLocked(chunk)
+            writeTrackLocked(chunk, to: micTrackHandle, bytes: &micTrackBytes)
+            writeSilenceLocked(count: drainCount, to: sysTrackHandle, bytes: &sysTrackBytes)
             out.append((chunk, "Bạn"))
         }
         if sysFIFO.count > maxLag {
@@ -238,9 +270,31 @@ private final class MeetingWavMixer: @unchecked Sendable {
             let chunk = Array(sysFIFO.prefix(drainCount))
             sysFIFO.removeFirst(drainCount)
             writeChunkLocked(chunk)
+            writeTrackLocked(chunk, to: sysTrackHandle, bytes: &sysTrackBytes)
+            writeSilenceLocked(count: drainCount, to: micTrackHandle, bytes: &micTrackBytes)
             out.append((chunk, "Người bên kia"))
         }
         return out
+    }
+
+    private func writeTrackLocked(_ samples: [Float], to fh: FileHandle?, bytes: inout UInt32) {
+        guard let fh, !samples.isEmpty else { return }
+        var int16Samples = [Int16](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let clamped = max(-1.0, min(1.0, samples[i]))
+            int16Samples[i] = Int16(clamped * 32767.0)
+        }
+        int16Samples.withUnsafeBytes { raw in
+            fh.write(Data(raw))
+            bytes = bytes &+ UInt32(raw.count)
+        }
+    }
+
+    private func writeSilenceLocked(count: Int, to fh: FileHandle?, bytes: inout UInt32) {
+        guard let fh, count > 0 else { return }
+        let zeros = Data(count: count * 2)
+        fh.write(zeros)
+        bytes = bytes &+ UInt32(zeros.count)
     }
 
     private func writeChunkLocked(_ samples: [Float]) {
@@ -275,15 +329,23 @@ private final class MeetingWavMixer: @unchecked Sendable {
     }
 
     private func closeLocked() {
-        guard let fh = fileHandle else { return }
-        let total = dataBytes
-        do {
-            try fh.seek(toOffset: 0)
-            fh.write(Self.makeWavHeader(sampleRate: UInt32(targetRate), channels: 1, bitsPerSample: 16, dataSize: total))
-            try fh.close()
-        } catch {}
+        func finalize(_ fh: FileHandle?, bytes: UInt32) {
+            guard let fh else { return }
+            do {
+                try fh.seek(toOffset: 0)
+                fh.write(Self.makeWavHeader(sampleRate: UInt32(targetRate), channels: 1, bitsPerSample: 16, dataSize: bytes))
+                try fh.close()
+            } catch {}
+        }
+        finalize(fileHandle, bytes: dataBytes)
+        finalize(micTrackHandle, bytes: micTrackBytes)
+        finalize(sysTrackHandle, bytes: sysTrackBytes)
         fileHandle = nil
+        micTrackHandle = nil
+        sysTrackHandle = nil
         dataBytes = 0
+        micTrackBytes = 0
+        sysTrackBytes = 0
     }
 
     private func resample(_ samples: UnsafePointer<Float>, count: Int, inputRate: Double, fracPos: inout Double) -> [Float] {
@@ -740,8 +802,21 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var activeMicLabel: String = ""
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
+    @Published var autoRefineDualTrack: Bool = true
     @Published var isSystemAudioActive: Bool = false
     @Published var speechStatusLine: String = ""
+    @Published var lastMicTrackURL: URL?
+    @Published var lastSysTrackURL: URL?
+
+    static func dualTrackURLs(for mergedURL: URL) -> (mic: URL, sys: URL)? {
+        guard mergedURL.pathExtension.lowercased() == "wav" else { return nil }
+        let base = mergedURL.deletingPathExtension().path
+        let mic = URL(fileURLWithPath: "\(base)-mic.wav")
+        let sys = URL(fileURLWithPath: "\(base)-sys.wav")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: mic.path), fm.fileExists(atPath: sys.path) else { return nil }
+        return (mic, sys)
+    }
 
     private var timer: Timer?
     private let wavMixer = MeetingWavMixer()
@@ -864,10 +939,14 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let outURL = recordingsDir.appendingPathComponent("hop-\(stamp).wav")
+        let micTrackURL = recordingsDir.appendingPathComponent("hop-\(stamp)-mic.wav")
+        let sysTrackURL = recordingsDir.appendingPathComponent("hop-\(stamp)-sys.wav")
 
         do {
-            try wavMixer.startFile(at: outURL, mixSystemAudio: captureSystemAudio)
+            try wavMixer.startFile(at: outURL, micURL: micTrackURL, sysURL: sysTrackURL, mixSystemAudio: captureSystemAudio)
             self.lastAudioURL = outURL
+            self.lastMicTrackURL = micTrackURL
+            self.lastSysTrackURL = captureSystemAudio ? sysTrackURL : nil
         } catch {
             statusText = "Không tạo được file ghi âm: \(error.localizedDescription)"
             return
@@ -1203,6 +1282,151 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         statusText = "Đã dừng & lưu bản ghi (\(formatDuration(dur)))"
         return (savedURL, dur, savedText)
+    }
+
+    // MARK: - Fireflies-style Dual-Track Timestamp Diarization via Groq Whisper verbose_json
+
+    private struct WhisperSeg: Decodable {
+        let start: Double
+        let end: Double
+        let text: String
+        let no_speech_prob: Double?
+    }
+
+    private struct DiarizedUtterance {
+        let start: Double
+        let end: Double
+        let speaker: String
+        var text: String
+    }
+
+    func transcribeDualTrackGroq(mergedURL: URL, allowCloud: Bool) async -> String? {
+        guard allowCloud else {
+            statusText = "Bị chặn: Hãy bật 'Cloud OK' cho cuộc họp này để tinh chỉnh 2 kênh qua Groq Whisper."
+            return nil
+        }
+        let key = KeychainStore.load(.groqAPIKey)
+        guard !key.isEmpty else {
+            statusText = "Chưa nhập Groq API key trong Cài đặt › GODA AI & Bảo mật."
+            return nil
+        }
+        guard let pair = Self.dualTrackURLs(for: mergedURL) else {
+            // Legacy single-track recording fallback
+            return await transcribeFile(url: mergedURL, mode: .groqWhisper, whisperModelPath: "", allowCloud: allowCloud)
+        }
+
+        isTranscribing = true
+        statusText = "Đang chép lời & tách 2 kênh chuẩn (Bạn / Người bên kia)…"
+        defer { isTranscribing = false }
+
+        async let micSegs = fetchGroqVerboseSegments(audioURL: pair.mic, apiKey: key)
+        async let sysSegs = fetchGroqVerboseSegments(audioURL: pair.sys, apiKey: key)
+        let (mList, sList) = await (micSegs, sysSegs)
+
+        var combined: [DiarizedUtterance] = []
+        for s in mList {
+            if let cleaned = Self.cleanWhisperSegment(s) {
+                combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: "Bạn", text: cleaned))
+            }
+        }
+        for s in sList {
+            if let cleaned = Self.cleanWhisperSegment(s) {
+                combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: "Người bên kia", text: cleaned))
+            }
+        }
+
+        combined.sort { $0.start < $1.start }
+
+        // Merge consecutive micro-segments from the same speaker (within 1.3s gap) for crisp readability
+        var merged: [DiarizedUtterance] = []
+        for u in combined {
+            if let last = merged.last, last.speaker == u.speaker, (u.start - last.end) <= 1.3, last.text.count < 260 {
+                merged[merged.count - 1].text = "\(last.text) \(u.text)"
+                merged[merged.count - 1] = DiarizedUtterance(
+                    start: last.start,
+                    end: max(last.end, u.end),
+                    speaker: last.speaker,
+                    text: merged[merged.count - 1].text
+                )
+            } else {
+                merged.append(u)
+            }
+        }
+
+        guard !merged.isEmpty else {
+            statusText = "Không nhận dạng được lời thoại trong 2 kênh âm thanh."
+            return nil
+        }
+
+        // Update live speaker cards immediately with the finalized, pinpoint-accurate transcript!
+        self.segments = merged.map {
+            TranscriptSegment(
+                id: UUID(),
+                speaker: $0.speaker,
+                timestampText: formatDuration($0.start),
+                text: $0.text,
+                isLive: false
+            )
+        }
+        let formatted = formattedTranscript()
+        self.liveTranscript = formatted
+        statusText = "Đã chép chuẩn 2 kênh (\(merged.count) lượt thoại • Bạn & Người bên kia)!"
+        return formatted
+    }
+
+    private static func cleanWhisperSegment(_ seg: WhisperSeg) -> String? {
+        if let nsp = seg.no_speech_prob, nsp > 0.72 { return nil }
+        let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 2 else { return nil }
+        let lower = t.lowercased()
+        let hallucinations = [
+            "hãy subscribe", "đăng ký kênh", "cảm ơn các bạn đã theo dõi",
+            "cảm ơn đã xem", "hẹn gặp lại các bạn", "amara.org", "subtitle by",
+            "subtitles by", "ghiền mì gõ", "la la school"
+        ]
+        if hallucinations.contains(where: { lower.contains($0) }) { return nil }
+        return t
+    }
+
+    private func fetchGroqVerboseSegments(audioURL: URL, apiKey: String) async -> [WhisperSeg] {
+        guard let audioData = try? Data(contentsOf: audioURL), audioData.count > 2048,
+              let url = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions") else {
+            return []
+        }
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        var body = Data()
+        func appendField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        appendField("model", "whisper-large-v3-turbo")
+        appendField("language", "vi")
+        appendField("response_format", "verbose_json")
+        appendField("timestamp_granularities[]", "segment")
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(audioURL.lastPathComponent)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+        body.append(audioData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        req.httpBody = body
+
+        struct VerboseResp: Decodable {
+            let segments: [WhisperSeg]?
+        }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(VerboseResp.self, from: data),
+              let segs = decoded.segments else {
+            return []
+        }
+        return segs
     }
 
     func transcribeFile(
