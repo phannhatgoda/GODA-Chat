@@ -709,28 +709,30 @@ struct MeetingsView: View {
     }
 
     private func transcriptBubbleCard(_ seg: TranscriptSegment) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        let isRemote = (seg.speaker == "Người bên kia")
+        let speakerAccent = isRemote ? Color(hex: "#C9853E") : Color(hex: "#1E40AF")
+        return HStack(alignment: .top, spacing: 10) {
             Circle()
-                .fill(seg.isLive ? Color.red.opacity(0.16) : Color(hex: "#1E40AF").opacity(0.14))
+                .fill(seg.isLive ? speakerAccent.opacity(0.22) : speakerAccent.opacity(0.14))
                 .frame(width: 30, height: 30)
                 .overlay(
-                    Image(systemName: "person.fill")
+                    Image(systemName: isRemote ? "person.wave.2.fill" : "person.fill")
                         .font(.system(size: 13))
-                        .foregroundColor(seg.isLive ? .red : Color(hex: "#1E40AF"))
+                        .foregroundColor(speakerAccent)
                 )
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text(seg.speaker)
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.primary)
+                        .foregroundColor(speakerAccent)
                     Text(seg.timestampText)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                     if seg.isLive {
                         Text("đang nói…")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.red)
+                            .foregroundColor(isRemote ? Color(hex: "#C9853E") : .red)
                     }
                 }
                 Text(seg.text)
@@ -738,7 +740,12 @@ struct MeetingsView: View {
                     .foregroundColor(.primary.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(seg.isLive ? 8 : 0)
-                    .background(seg.isLive ? Color(hex: "#FCE7F3").opacity(0.7) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                    .background(
+                        seg.isLive
+                            ? (isRemote ? GodaTheme.goldTint : Color(hex: "#EFF6FF"))
+                            : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
             }
             Spacer(minLength: 0)
         }
@@ -749,7 +756,7 @@ struct MeetingsView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(seg.isLive ? Color.red.opacity(0.35) : Color.secondary.opacity(0.12), lineWidth: seg.isLive ? 1.5 : 1)
+                .stroke(seg.isLive ? speakerAccent.opacity(0.45) : Color.secondary.opacity(0.12), lineWidth: seg.isLive ? 1.5 : 1)
         )
         .shadow(color: seg.isLive ? .black.opacity(0.06) : .clear, radius: 6, y: 2)
     }
