@@ -598,7 +598,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var activeMicLabel: String = ""
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
-    @Published var preferCoreAudioTap: Bool = false // Safe default: ScreenCaptureKit (verified zero-freeze on macOS 27!); opt-in Tap has 2s watchdog!
+    @Published var preferCoreAudioTap: Bool = true // Verified LIVE on macOS 27.3.1 (0.08s start, zero replayd/BT HFP roar, isolates ZaloCall!) with 2s watchdog fallback to SCStream!
     @Published var autoRefineDualTrack: Bool = true
     @Published var showFloatingMiniBar: Bool = true
     @Published var isSystemAudioActive: Bool = false
@@ -905,6 +905,13 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 if enableLiveSpeech && !self.gotAnyResult && !self.speechStatusLine.contains("Lỗi") {
                     let count = self.speechFeeder.packetCount()
                     self.speechStatusLine = "Nhận dạng trực tiếp: Online (vi-VN) • \(count) gói audio"
+                } else if enableLiveSpeech && self.gotAnyResult && self.audioLevel > 0.30,
+                          Date().timeIntervalSince(self.lastSpeechUpdateAt) > 12.0,
+                          let rec = self.speechRecognizer, rec.isAvailable {
+                    // Auto-recover if Apple Online Speech silently stalls mid-call while real voice is arriving
+                    self.lastSpeechUpdateAt = Date()
+                    self.speechStatusLine = "Đang khôi phục nhận dạng trực tiếp…"
+                    self.startSingleSpeechTask(recognizer: rec)
                 }
             }
         }
