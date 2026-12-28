@@ -7,6 +7,7 @@ import SwiftUI
 enum MainScreen: Equatable {
     case account(UUID)
     case godaAI
+    case meetings
     case settings
 }
 

@@ -9,6 +9,7 @@ final class BriefingViewModel: ObservableObject {
     @Published var isScanningGroups: Bool = false
     @Published var showAddSchedule: Bool = false
     @Published var opsPushResult: String?
+    @Published var deleteReportCandidate: DigestReport?
 }
 
 final class ScheduleEditorModel: ObservableObject {
@@ -79,6 +80,22 @@ struct BriefingView: View {
                 app.config.schedules.append(newSch)
                 app.saveConfig()
             }
+        }
+        .alert("Xóa bản tin?", isPresented: Binding(
+            get: { vm.deleteReportCandidate != nil },
+            set: { if !$0 { vm.deleteReportCandidate = nil } }
+        )) {
+            Button("Hủy", role: .cancel) { vm.deleteReportCandidate = nil }
+            Button("Xóa", role: .destructive) {
+                if let r = vm.deleteReportCandidate {
+                    let title = r.title
+                    app.digest.deleteReport(r.id)
+                    vm.deleteReportCandidate = nil
+                    app.showToast("Đã xóa bản tin \"\(title)\"")
+                }
+            }
+        } message: {
+            Text("Bản tin \"\(vm.deleteReportCandidate?.title ?? "")\" sẽ bị xóa khỏi lịch sử trên máy.")
         }
     }
 
@@ -372,10 +389,10 @@ struct BriefingView: View {
                     .foregroundColor(.secondary)
             } else {
                 ForEach(app.digest.reports.prefix(20)) { r in
-                    Button {
-                        app.digest.selectedReportID = r.id
-                    } label: {
-                        HStack {
+                    HStack(spacing: 6) {
+                        Button {
+                            app.digest.selectedReportID = r.id
+                        } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(r.title)
                                     .font(.system(size: 12, weight: .medium))
@@ -385,19 +402,25 @@ struct BriefingView: View {
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
-                            Spacer()
-                            Button {
-                                app.digest.deleteReport(r.id)
-                            } label: {
-                                Image(systemName: "trash").font(.system(size: 9.5)).foregroundColor(.secondary)
-                            }
-                            .buttonStyle(.plain)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        .padding(7)
-                        .background(app.digest.selectedReport?.id == r.id ? Color(hex: "#1D4ED8").opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(RoundedRectangle(cornerRadius: 8))
+                        .buttonStyle(.plain)
+
+                        Button {
+                            vm.deleteReportCandidate = r
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .padding(5)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Xóa bản tin này")
                     }
-                    .buttonStyle(.plain)
+                    .padding(7)
+                    .background(app.digest.selectedReport?.id == r.id ? Color(hex: "#1D4ED8").opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                 }
             }
         }

@@ -77,6 +77,13 @@ final class DatabaseStore {
                     status TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_time ON cloud_audit(timestamp DESC);
+
+                CREATE TABLE IF NOT EXISTS meetings (
+                    id TEXT PRIMARY KEY,
+                    updated_at REAL NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_meetings_updated ON meetings(updated_at DESC);
             """)
         }
     }
@@ -291,8 +298,49 @@ final class DatabaseStore {
     }
 
     func deleteDigestReport(id: UUID) {
-        queue.async { [weak self] in
-            self?.exec("DELETE FROM digest_reports WHERE id = '\(id.uuidString)';")
+        queue.sync {
+            exec("DELETE FROM digest_reports WHERE id = '\(id.uuidString)';")
+        }
+    }
+
+    // MARK: - Meetings CRUD
+    func saveMeeting(_ meeting: MeetingRecord) {
+        queue.sync {
+            guard let db else { return }
+            guard let data = try? JSONEncoder().encode(meeting),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            let sql = "INSERT OR REPLACE INTO meetings (id, updated_at, payload_json) VALUES (?, ?, ?);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, meeting.id.uuidString, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, meeting.updatedAt.timeIntervalSince1970)
+            sqlite3_bind_text(stmt, 3, json, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+    }
+
+    func fetchMeetings(limit: Int = 100) -> [MeetingRecord] {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = "SELECT payload_json FROM meetings ORDER BY updated_at DESC LIMIT \(limit);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var out: [MeetingRecord] = []
+            let decoder = JSONDecoder()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let json = colString(stmt, 0),
+                      let m = try? decoder.decode(MeetingRecord.self, from: Data(json.utf8)) else { continue }
+                out.append(m)
+            }
+            return out
+        }
+    }
+
+    func deleteMeeting(id: UUID) {
+        queue.sync {
+            exec("DELETE FROM meetings WHERE id = '\(id.uuidString)';")
         }
     }
 

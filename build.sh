@@ -136,6 +136,8 @@ swiftc \
   -framework Security \
   -framework CryptoKit \
   -framework UniformTypeIdentifiers \
+  -framework AVFoundation \
+  -framework Speech \
   -lsqlite3 \
   "${EXTRA_FRAMEWORKS[@]}" \
   "$ROOT_DIR"/Sources/*.swift \

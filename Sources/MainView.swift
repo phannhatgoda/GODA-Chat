@@ -191,6 +191,19 @@ struct MainView: View {
             .padding(.top, 10)
             .help("Trung tâm GODA AI — Tóm tắt & Lịch định kỳ (⌘⇧B)")
 
+            SidebarActionTile(
+                title: "GODA Họp",
+                symbol: "waveform.and.mic",
+                isActive: app.activeScreen == .meetings,
+                expanded: sidebarExpanded,
+                tint: Color(hex: "#0F766E"),
+                iconColor: app.activeScreen == .meetings ? .white : .primary
+            ) {
+                app.activeScreen = .meetings
+            }
+            .padding(.horizontal, 6)
+            .help("GODA Họp — Ghi âm, biên bản AI, xuất .docx & gửi nhanh (⌘⇧M)")
+
             Divider().padding(.horizontal, 10)
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -369,6 +382,9 @@ struct MainView: View {
                 }
             } else if app.activeScreen == .godaAI {
                 Label("GODA AI — Tóm tắt đa nguồn & Lịch định kỳ", systemImage: "sparkles")
+                    .font(.system(size: 13.5, weight: .semibold))
+            } else if app.activeScreen == .meetings {
+                Label("GODA Họp — Ghi âm & Biên bản cuộc họp AI", systemImage: "waveform.and.mic")
                     .font(.system(size: 13.5, weight: .semibold))
             } else {
                 Label("Cài đặt", systemImage: "gearshape.fill")
@@ -566,6 +582,8 @@ struct MainView: View {
             }
         case .godaAI:
             BriefingView()
+        case .meetings:
+            MeetingsView()
         case .settings:
             SettingsView()
         }

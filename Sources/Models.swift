@@ -256,6 +256,56 @@ struct DownloadRecord: Identifiable, Hashable {
     var isFailed: Bool = false
 }
 
+// MARK: - AI Meeting Minutes (GODA Họp)
+enum MeetingTemplate: String, Codable, CaseIterable, Identifiable {
+    case general = "Họp chung"
+    case weeklyStandup = "Họp tuần (Standup)"
+    case clientBrief = "Họp khách hàng / Brief"
+    case kickoff = "Kickoff dự án"
+    case internalTraining = "Nội bộ / Đào tạo"
+
+    var id: String { rawValue }
+}
+
+enum MeetingSTTMode: String, Codable, CaseIterable, Identifiable {
+    case appleSpeechLocal = "macOS Speech (Local)"
+    case whisperLocal = "Whisper CLI (Local)"
+    case groqWhisper = "Groq Whisper API (Cloud)"
+    case geminiAudio = "Gemini Audio API (Cloud)"
+
+    var id: String { rawValue }
+
+    var isCloud: Bool {
+        self == .groqWhisper || self == .geminiAudio
+    }
+}
+
+struct MeetingActionItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var task: String
+    var owner: String
+    var dueDate: String?
+    var priority: String = "medium"
+    var isDone: Bool = false
+}
+
+struct MeetingRecord: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var meetingDate: Date = Date()
+    var location: String = "Trực tuyến"
+    var attendees: String = ""
+    var template: MeetingTemplate = .general
+    var allowCloudAI: Bool = false // Local-first by default!
+    var engineUsed: String = ""
+    var audioFilePath: String?
+    var durationSeconds: Double = 0
+    var transcript: String = ""
+    var minutesMarkdown: String = ""
+    var actionItems: [MeetingActionItem] = []
+    var updatedAt: Date = Date()
+}
+
 struct AppConfig: Codable {
     var workspaces: [Workspace] = []
     var accounts: [ChatAccount] = []

@@ -265,12 +265,31 @@ enum BridgeScripts {
     }
 
     /// Clean-room JS extractor run on demand or on schedule to capture visible messages/emails
-    /// from the currently open thread/inbox into normalized JSON.
+    /// from the currently open thread/inbox into normalized JSON (stripping style/script/CSS noise).
     static func extractMessagesScript(adapter: AdapterKind, maxMessages: Int = 80) -> String {
         return """
         (function() {
           const URL_RE = /https?:\\/\\/[^\\s<>"')]+/gi;
-          const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+          const clean = (s) => (s || '')
+            .replace(/\\{[^{}]{0,400}\\}/g, ' ')
+            .replace(/\\.[a-z0-9_-]+\\s+[a-z0-9_\\s>+~:.-]*\\{[^}]*\\}/gi, ' ')
+            .replace(/\\b\\d{1,2}:\\d{2}\\d*\\d{1,2}:\\d{2}[A-Z0-9+]*\\b/g, ' ')
+            .replace(/\\s+/g, ' ')
+            .trim();
+
+          // Clone element and remove <style>, <script>, <svg>, hidden elements before reading text
+          const cleanNodeText = (el) => {
+            if (!el) return '';
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('style, script, noscript, svg, template, [aria-hidden="true"], [hidden]').forEach(x => x.remove());
+            return clean(clone.textContent || '');
+          };
+
+          const isBadTitle = (t) => {
+            const l = (t || '').toLowerCase();
+            return !t || t.length < 2 || l === 'tìm kiếm' || l === 'search' || l === 'filter' || l === 'bộ lọc' || l === 'tin nhắn';
+          };
+
           const extractLinks = (root, txt) => {
             const seen = new Set();
             const out = [];
@@ -293,15 +312,27 @@ enum BridgeScripts {
           const ad = "\(adapter.rawValue)";
           let threadTitle = '';
           let messages = [];
+          const seenContent = new Set();
 
-          // Helper for generic message node lists
           const pushMsg = (idx, sender, isMe, text, root) => {
             const content = clean(text);
             const links = extractLinks(root, content);
-            if ((content.length < 2) && links.length === 0) return;
+            if (content.length < 4 && links.length === 0) return;
+            // Drop pure CSS junk or pure timestamps
+            if (content.includes('margin-top:') || content.includes('font-family:')) return;
+            const fp = content.toLowerCase().slice(0, 60);
+            if (seenContent.has(fp)) return;
+            seenContent.add(fp);
+
+            let cleanSender = clean(sender);
+            // Guard against sender field accidentally holding entire message text
+            if (cleanSender.length > 48 || cleanSender === content) {
+              cleanSender = isMe ? 'Tôi' : 'Thành viên';
+            }
+
             messages.push({
-              externalId: root?.getAttribute('data-qid') || root?.getAttribute('data-mid') || root?.getAttribute('data-id') || root?.id || ('dom-' + idx + '-' + content.slice(0, 24)),
-              sender: clean(sender) || (isMe ? 'Tôi' : 'Thành viên'),
+              externalId: root?.getAttribute('data-qid') || root?.getAttribute('data-mid') || root?.getAttribute('data-id') || root?.id || ('dom-' + idx + '-' + fp.slice(0, 24)),
+              sender: cleanSender || (isMe ? 'Tôi' : 'Thành viên'),
               isMe: Boolean(isMe),
               content: content.slice(0, 3000),
               links
@@ -310,124 +341,160 @@ enum BridgeScripts {
 
           if (ad === 'zalo') {
             const tEl = document.querySelector('.header-title') || document.querySelector('[data-id="div_Main_TabName"]') || document.querySelector('#header .title');
-            threadTitle = clean(tEl?.textContent);
-            const nodes = document.querySelectorAll('[data-id^="div_Msg_"], .chat-item, .message-view__scroll .card');
+            threadTitle = cleanNodeText(tEl);
+            const nodes = document.querySelectorAll('[data-id^="div_Msg_"], .chat-item, .message-view__scroll .card, .msg-item');
             let lastSender = 'Thành viên';
             nodes.forEach((n, i) => {
               const sEl = n.querySelector('.message-sender-name, .sender-name, [data-id="lbl_SenderName"]');
-              if (sEl && clean(sEl.textContent)) lastSender = clean(sEl.textContent);
+              const sTxt = cleanNodeText(sEl);
+              if (sTxt && sTxt.length <= 40) lastSender = sTxt;
               const txtEl = n.querySelector('.text, .message-content, [data-id="lbl_MsgContent"]') || n;
               const isMe = n.classList.contains('me') || Boolean(n.closest('.me'));
-              pushMsg(i, isMe ? 'Tôi' : lastSender, isMe, txtEl.textContent, n);
+              pushMsg(i, isMe ? 'Tôi' : lastSender, isMe, cleanNodeText(txtEl), n);
             });
+            // Fallback: read conversation list preview rows so Zalo never returns 0 tin when sitting on chat list
+            if (messages.length === 0) {
+              threadTitle = threadTitle || 'Danh sách hội thoại Zalo';
+              document.querySelectorAll('.conv-item, [id^="friend-item-"]').forEach((r, i) => {
+                const name = cleanNodeText(r.querySelector('.conv-item-title__name, .truncate')) || 'Hội thoại Zalo';
+                const snip = cleanNodeText(r.querySelector('.conv-item-body__main, .last-msg, .truncate-2'));
+                if (snip) pushMsg(i, name, false, name + ': ' + snip, r);
+              });
+            }
           } else if (ad === 'telegram') {
             const tEl = document.querySelector('.top .peer-title, .chat-info .peer-title, .MiddleHeader .title');
-            threadTitle = clean(tEl?.textContent);
+            threadTitle = cleanNodeText(tEl);
             const nodes = document.querySelectorAll('.bubble:not(.service), .Message');
             nodes.forEach((n, i) => {
               const sEl = n.querySelector('.peer-title, .name, .sender-title');
               const txtEl = n.querySelector('.message, .text-content, .translatable-message') || n;
               const isMe = n.classList.contains('is-out') || n.classList.contains('own');
-              pushMsg(i, isMe ? 'Tôi' : (sEl?.textContent || threadTitle || 'Thành viên'), isMe, txtEl.textContent, n);
+              pushMsg(i, isMe ? 'Tôi' : (cleanNodeText(sEl) || threadTitle || 'Thành viên'), isMe, cleanNodeText(txtEl), n);
             });
           } else if (ad === 'messenger') {
-            const tEl = document.querySelector('h1, [role="main"] h2 span, [role="main"] [dir="auto"]');
-            threadTitle = clean(tEl?.textContent);
+            const tEl = document.querySelector('[role="main"] h1, [role="main"] h2 span');
+            threadTitle = cleanNodeText(tEl);
             const nodes = document.querySelectorAll('[role="main"] [role="row"]');
             nodes.forEach((n, i) => {
               const txtEl = n.querySelector('[dir="auto"]');
               if (!txtEl) return;
               const rect = txtEl.getBoundingClientRect();
               const isMe = rect.left > (window.innerWidth * 0.52);
-              pushMsg(i, isMe ? 'Tôi' : (threadTitle || 'Đối tác'), isMe, n.textContent, n);
+              pushMsg(i, isMe ? 'Tôi' : (threadTitle || 'Đối tác'), isMe, cleanNodeText(txtEl), n);
             });
           } else if (ad === 'fptChat') {
-            // FPT Chat (web chat enterprise: Mattermost/Rocket.Chat/React-based chat UI resilient selectors)
-            const tEl = document.querySelector(
-              '[data-testid="channelHeaderTitle"], #channelHeaderTitle, .channel-header__info h1, header h1, header h2, [class*="header" i] [class*="title" i], [class*="room-name" i], [class*="chat-header" i] h2'
+            // Find real room title (NEVER grab the "Tìm kiếm" search box!)
+            const titleCandidates = document.querySelectorAll(
+              '[data-testid="channelHeaderTitle"], #channelHeaderTitle, .channel-header__info h1, [class*="chat-header" i] h2, [class*="chat-header" i] [class*="title" i], [class*="room-name" i], [class*="conversation-title" i]'
             );
-            threadTitle = clean(tEl?.textContent) || clean(document.title.replace(/\\(\\d+\\+?\\)/g, ''));
-            const nodes = document.querySelectorAll(
-              '[data-testid^="postView"], .post, .rcx-message, [class*="message-item" i], [class*="msg-item" i], [role="listitem"]'
+            for (const el of titleCandidates) {
+              const cand = cleanNodeText(el);
+              if (!isBadTitle(cand) && cand.length <= 60) {
+                threadTitle = cand;
+                break;
+              }
+            }
+            if (isBadTitle(threadTitle)) {
+              threadTitle = clean(document.title.replace(/\\(\\d+\\+?\\)/g, '')) || 'FPT Chat';
+            }
+
+            // Prefer actual open conversation pane over sidebar list!
+            const mainPane = document.querySelector('[role="main"], [class*="message-list" i], [class*="chat-body" i], [class*="messages-container" i]') || document;
+            const nodes = mainPane.querySelectorAll(
+              '[data-testid^="postView"], .post, .rcx-message, [class*="message-item" i], [class*="msg-item" i]'
             );
             let lastSender = 'Đồng nghiệp FPT';
             nodes.forEach((n, i) => {
-              const sEl = n.querySelector('.user-popover, [data-testid="postHeaderName"], [class*="sender" i], [class*="author" i], [class*="username" i]');
-              if (sEl && clean(sEl.textContent)) lastSender = clean(sEl.textContent);
+              // Skip sidebar search/list items accidentally caught
+              if (n.closest('aside, [role="navigation"], [class*="sidebar" i], [class*="search" i]')) return;
+              const sEl = n.querySelector('.user-popover, [data-testid="postHeaderName"], [class*="sender-name" i], [class*="author-name" i], [class*="username" i]');
+              const sTxt = cleanNodeText(sEl);
+              if (sTxt && sTxt.length <= 36) lastSender = sTxt;
               const txtEl = n.querySelector('.post-message__text, [class*="message-content" i], [class*="message-body" i], [class*="msg-text" i]') || n;
               const cls = (n.className || '').toString().toLowerCase();
               const isMe = cls.includes('current--user') || cls.includes('is-me') || cls.includes('self') || cls.includes('outgoing');
-              pushMsg(i, isMe ? 'Tôi' : lastSender, isMe, txtEl.textContent, n);
+              pushMsg(i, isMe ? 'Tôi' : lastSender, isMe, cleanNodeText(txtEl), n);
             });
+
+            // Clean fallback to visible conversation preview items (deduped, without concatenated times!)
+            if (messages.length === 0) {
+              const rows = document.querySelectorAll('[class*="chat-list" i] > div, [class*="conv" i] [role="listitem"], [class*="thread" i]');
+              rows.forEach((r, i) => {
+                const nameEl = r.querySelector('[class*="name" i], [class*="title" i], strong');
+                const bodyEl = r.querySelector('[class*="preview" i], [class*="last" i], [class*="desc" i], p');
+                const name = cleanNodeText(nameEl) || 'Nhóm FPT Chat';
+                const body = bodyEl ? cleanNodeText(bodyEl) : cleanNodeText(r).replace(name, '');
+                if (body && body.length > 5 && !isBadTitle(name)) {
+                  pushMsg(i, name, false, name + ': ' + body, r);
+                }
+              });
+            }
           } else if (ad === 'outlook') {
-            // Extract open mail reading pane + visible inbox list items
             const subjEl = document.querySelector('[role="main"] h1, [data-testid="Subject"], .allowTextSelection[role="heading"]');
-            threadTitle = clean(subjEl?.textContent) || 'Hộp thư đến Outlook';
-            const bodies = document.querySelectorAll('[role="document"], [aria-label*="Nội dung thư" i], [aria-label*="Message body" i], .rps_body');
+            const candSubj = cleanNodeText(subjEl);
+            threadTitle = !isBadTitle(candSubj) ? candSubj : 'Hộp thư đến Outlook';
+            const bodies = document.querySelectorAll('[role="document"], [aria-label*="Nội dung thư" i], [aria-label*="Message body" i]');
             if (bodies.length > 0) {
               bodies.forEach((b, i) => {
-                const fromEl = document.querySelector('[data-testid="MessageHeaderFrom"], .OZZZK, span[class*="sender" i]');
-                pushMsg(i, fromEl?.textContent || 'Người gửi Outlook', false, b.textContent, b);
+                const fromEl = document.querySelector('[data-testid="MessageHeaderFrom"], span[class*="sender" i]');
+                const fromName = cleanNodeText(fromEl) || 'Người gửi Outlook';
+                pushMsg(i, fromName, false, cleanNodeText(b), b);
               });
             } else {
-              // Fall back to visible inbox email previews
               const rows = document.querySelectorAll('[role="option"], [data-convid]');
               rows.forEach((r, i) => {
-                const aria = r.getAttribute('aria-label') || r.textContent || '';
-                if (clean(aria).length < 10) return;
+                const aria = clean(r.getAttribute('aria-label') || cleanNodeText(r));
+                if (aria.length < 10) return;
                 pushMsg(i, 'Email Outlook', false, aria, r);
               });
             }
           } else if (ad === 'gmail') {
             const subjEl = document.querySelector('h2.hP');
-            threadTitle = clean(subjEl?.textContent) || 'Hộp thư đến Gmail';
+            threadTitle = cleanNodeText(subjEl) || 'Hộp thư đến Gmail';
             const bodies = document.querySelectorAll('.a3s.aiL');
             if (bodies.length > 0) {
               bodies.forEach((b, i) => {
                 const card = b.closest('.gs');
-                const sender = card?.querySelector('.gD')?.textContent || 'Người gửi';
-                pushMsg(i, sender, false, b.textContent, b);
+                const sender = cleanNodeText(card?.querySelector('.gD')) || 'Người gửi';
+                pushMsg(i, sender, false, cleanNodeText(b), b);
               });
             } else {
               const rows = document.querySelectorAll('tr.zA');
               rows.forEach((r, i) => {
-                const sender = r.querySelector('.yW')?.textContent || 'Email';
-                const subj = r.querySelector('.bog')?.textContent || '';
-                const snip = r.querySelector('.y2')?.textContent || '';
+                const sender = cleanNodeText(r.querySelector('.yW')) || 'Email';
+                const subj = cleanNodeText(r.querySelector('.bog'));
+                const snip = cleanNodeText(r.querySelector('.y2'));
                 pushMsg(i, sender, false, subj + ' — ' + snip, r);
               });
             }
           } else if (ad === 'slack') {
             const tEl = document.querySelector('[data-qa="channel_name"], .p-view_header__channel_title');
-            threadTitle = clean(tEl?.textContent);
-            const nodes = document.querySelectorAll('[data-qa="message_container"]');
-            nodes.forEach((n, i) => {
+            threadTitle = cleanNodeText(tEl);
+            document.querySelectorAll('[data-qa="message_container"]').forEach((n, i) => {
               const sEl = n.querySelector('[data-qa="message_sender_name"]');
               const txtEl = n.querySelector('[data-qa="message-text"]') || n;
-              pushMsg(i, sEl?.textContent || 'Thành viên', false, txtEl.textContent, n);
+              pushMsg(i, cleanNodeText(sEl) || 'Thành viên', false, cleanNodeText(txtEl), n);
             });
           } else if (ad === 'teams') {
             const tEl = document.querySelector('[data-tid="chat-header-title"], h1');
-            threadTitle = clean(tEl?.textContent);
-            const nodes = document.querySelectorAll('[data-tid="chat-pane-message"], [data-tid="messageBodyContent"]');
-            nodes.forEach((n, i) => {
+            threadTitle = cleanNodeText(tEl);
+            document.querySelectorAll('[data-tid="chat-pane-message"], [data-tid="messageBodyContent"]').forEach((n, i) => {
               const sEl = n.querySelector('[data-tid="message-author-name"]');
-              pushMsg(i, sEl?.textContent || 'Thành viên', false, n.textContent, n);
+              pushMsg(i, cleanNodeText(sEl) || 'Thành viên', false, cleanNodeText(n), n);
             });
           }
 
-          // Generic fallback if adapter selectors yielded nothing
           if (messages.length === 0) {
-            threadTitle = threadTitle || clean(document.title.replace(/\\(\\d+\\+?\\)/g, ''));
+            threadTitle = !isBadTitle(threadTitle) ? threadTitle : clean(document.title.replace(/\\(\\d+\\+?\\)/g, ''));
             const candidates = document.querySelectorAll('[role="main"] [role="listitem"], [role="main"] article, [role="main"] [role="option"], [role="log"] > div');
             candidates.forEach((n, i) => {
-              pushMsg(i, 'Nguồn', false, n.textContent, n);
+              pushMsg(i, 'Nguồn', false, cleanNodeText(n), n);
             });
           }
 
           return JSON.stringify({
             threadId: ad + ':' + slug(threadTitle || location.pathname),
-            threadTitle: threadTitle || location.hostname,
+            threadTitle: !isBadTitle(threadTitle) ? threadTitle : location.hostname,
             url: location.href,
             messages: messages.slice(-\(maxMessages))
           });

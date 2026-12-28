@@ -43,6 +43,8 @@ struct GodaChatCommands: Commands {
                 .keyboardShortcut("k", modifiers: .command)
             Button("Mở GODA AI") { app.activeScreen = .godaAI }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
+            Button("Mở GODA Họp (Biên bản AI)") { app.activeScreen = .meetings }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
             Button("Tóm tắt GODA AI tài khoản hiện tại") { app.summarizeActiveAccountNow() }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
             Button("Hộp thông báo chung") { app.showNotificationsDrawer.toggle() }

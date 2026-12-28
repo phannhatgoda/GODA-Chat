@@ -4,41 +4,47 @@ import FoundationModels
 #endif
 
 struct AISummaryPayload: Codable {
-    var headline: String
-    var executiveSummary: String
-    var threadSummaries: [AIThreadPayload]
-    var actionItems: [AIActionPayload]
-    var risks: [AIRiskPayload]
-    var suggestedReplies: [AIReplyPayload]
+    var headline: String?
+    var executiveSummary: String?
+    var threadSummaries: [AIThreadPayload]?
+    var actionItems: [AIActionPayload]?
+    var risks: [AIRiskPayload]?
+    var suggestedReplies: [AIReplyPayload]?
 }
 
 struct AIThreadPayload: Codable {
-    var accountName: String
-    var threadTitle: String
-    var tldr: String
-    var keyPoints: [String]
-    var needsReply: Bool
+    var accountName: String?
+    var threadTitle: String?
+    var tldr: String?
+    var keyPoints: [String]?
+    var needsReply: Bool?
 }
 
 struct AIActionPayload: Codable {
-    var title: String
-    var owner: String
+    var title: String?
+    var owner: String?
     var dueDate: String?
-    var priority: String
-    var sourceThread: String
-    var accountName: String
+    var priority: String?
+    var sourceThread: String?
+    var accountName: String?
 }
 
 struct AIRiskPayload: Codable {
-    var title: String
-    var detail: String
-    var sourceThread: String
+    var title: String?
+    var detail: String?
+    var sourceThread: String?
 }
 
 struct AIReplyPayload: Codable {
-    var sourceThread: String
-    var tone: String
-    var text: String
+    var sourceThread: String?
+    var tone: String?
+    var text: String?
+}
+
+struct MeetingMinutesAIResult {
+    var engineUsed: String
+    var markdown: String
+    var actionItems: [MeetingActionItem]
 }
 
 enum AIEngine {
@@ -65,7 +71,7 @@ enum AIEngine {
         let base = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)/api/tags") else { return (false, []) }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 2.5
+        req.timeoutInterval = 3
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -76,6 +82,48 @@ enum AIEngine {
         return (true, names)
     }
 
+    /// Clean raw DOM/email noise (CSS blocks, duplicated timestamps, extra whitespace) before AI or offline analysis.
+    static func sanitizeText(_ raw: String) -> String {
+        var s = raw
+        // Strip CSS rules like `.rps_833c p {margin-top:0; margin-bottom:0}`
+        if let cssRe = try? NSRegularExpression(pattern: #"\.[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_>+~:.\-]+)*\s*\{[^}]*\}"#) {
+            s = cssRe.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: " ")
+        }
+        // Strip stuck timestamp clusters like `07:503107:50ANHN+2`
+        if let tsRe = try? NSRegularExpression(pattern: #"\b\d{1,2}:\d{2}\d*\d{1,2}:\d{2}[A-Za-z0-9+]*\b"#) {
+            s = tsRe.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: " ")
+        }
+        // Normalize spaces
+        if let spRe = try? NSRegularExpression(pattern: #"\s+"#) {
+            s = spRe.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: " ")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Deduplicates messages whose sanitized content starts identically (e.g. FPT Chat preview rows repeated).
+    private static func cleanAndDedupMessages(_ messages: [CapturedMessage]) -> [CapturedMessage] {
+        var seen = Set<String>()
+        var result: [CapturedMessage] = []
+        for m in messages {
+            let cleanContent = sanitizeText(m.content)
+            guard cleanContent.count >= 4 else { continue }
+            if cleanContent.contains("margin-top:") || cleanContent.contains("font-family:") { continue }
+            let key = "\(m.accountID.uuidString)|\(cleanContent.lowercased().prefix(55))"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            var copy = m
+            copy.content = cleanContent
+            if copy.sender.count > 42 {
+                copy.sender = copy.isMe ? "Tôi" : "Thành viên"
+            }
+            if copy.threadTitle.lowercased() == "tìm kiếm" || copy.threadTitle.lowercased() == "search" {
+                copy.threadTitle = copy.accountName
+            }
+            result.append(copy)
+        }
+        return result
+    }
+
     static func generateDigest(
         messages: [CapturedMessage],
         periodLabel: String,
@@ -83,10 +131,11 @@ enum AIEngine {
         allAccountsAllowCloud: Bool,
         accountScopeLabel: String
     ) async -> DigestReport {
-        let allLinks = Array(Set(messages.flatMap(\.links))).sorted().prefix(40).map { $0 }
-        let accountNames = Array(Set(messages.map(\.accountName))).sorted()
+        let cleaned = cleanAndDedupMessages(messages)
+        let allLinks = Array(Set(cleaned.flatMap(\.links))).sorted().prefix(40).map { $0 }
+        let accountNames = Array(Set(cleaned.map(\.accountName))).sorted()
 
-        guard !messages.isEmpty else {
+        guard !cleaned.isEmpty else {
             return DigestReport(
                 title: "Bản tin \(periodLabel)",
                 generatedAt: Date(),
@@ -96,7 +145,7 @@ enum AIEngine {
                 messageCount: 0,
                 accountNames: accountNames,
                 headline: "Chưa có tin nhắn/email mới trong khoảng thời gian này",
-                executiveSummary: "Hãy mở nhóm chat hoặc hộp thư Outlook/FPT Chat/Zalo rồi bấm 'Quét & Tóm tắt ngay' để trích xuất tin nhắn vào kho cục bộ.",
+                executiveSummary: "Hãy đăng nhập và mở một nhóm chat hoặc hộp thư (Zalo, FPT Chat, Outlook, Telegram, Messenger) rồi bấm 'Tóm tắt' để trích xuất dữ liệu mới.",
                 threadSummaries: [],
                 actionItems: [],
                 risks: [],
@@ -106,15 +155,15 @@ enum AIEngine {
             )
         }
 
-        let transcript = buildTranscript(messages)
-        let systemPrompt = makeSystemPrompt()
+        let transcript = buildTranscript(cleaned)
+        let systemPrompt = makeDigestSystemPrompt()
 
-        // 1) Try local providers first when requested
         var rawJSON: String?
         var engineUsed = "Offline Rule-Based (100% Local)"
+        var fallbackReason: String?
         var wasRedacted = false
 
-        let tryAppleLocal = { () async -> String? in
+        let tryAppleLocal: () async -> String? = {
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *), case .available = SystemLanguageModel.default.availability {
                 do {
@@ -122,6 +171,7 @@ enum AIEngine {
                     let resp = try await session.respond(to: "Phân tích và trả về JSON duy nhất cho đoạn dữ liệu sau:\n\n\(String(transcript.prefix(9000)))")
                     return resp.content
                 } catch {
+                    fallbackReason = "Apple Intelligence lỗi: \(error.localizedDescription)"
                     return nil
                 }
             }
@@ -129,14 +179,26 @@ enum AIEngine {
             return nil
         }
 
-        let tryOllama = { () async -> String? in
+        let tryOllama: () async -> String? = {
             let status = await checkOllama(endpoint: settings.ollamaEndpoint)
-            guard status.online else { return nil }
+            guard status.online else {
+                fallbackReason = "Ollama chưa chạy"
+                return nil
+            }
             let model = settings.ollamaModel.isEmpty ? (status.models.first ?? "qwen2.5:7b") : settings.ollamaModel
-            return await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: String(transcript.prefix(14000)))
+            let (text, err) = await callOllama(
+                endpoint: settings.ollamaEndpoint,
+                model: model,
+                system: systemPrompt,
+                user: String(transcript.prefix(12000)),
+                jsonMode: true
+            )
+            if let text { return text }
+            fallbackReason = err ?? "Ollama không phản hồi"
+            return nil
         }
 
-        let tryCloud = { (provider: AIProviderMode) async -> (String?, String) in
+        let tryCloud: (AIProviderMode) async -> (String?, String) = { provider in
             guard allAccountsAllowCloud else {
                 DatabaseStore.shared.logCloudAudit(CloudAuditEntry(
                     timestamp: Date(),
@@ -147,6 +209,7 @@ enum AIEngine {
                     wasRedacted: false,
                     status: "Chặn: có tài khoản Khóa Local"
                 ))
+                fallbackReason = "Đã chặn Cloud vì có tài khoản Khóa Local"
                 return (nil, "Blocked")
             }
 
@@ -158,22 +221,22 @@ enum AIEngine {
             switch provider {
             case .gemini:
                 let key = KeychainStore.load(.geminiAPIKey)
-                guard !key.isEmpty else { return (nil, "Missing Key") }
+                guard !key.isEmpty else { fallbackReason = "Chưa nhập Gemini API key"; return (nil, "Missing Key") }
                 modelLabel = settings.geminiModel
                 result = await callGemini(apiKey: key, model: modelLabel, system: systemPrompt, user: safeText)
             case .groq:
                 let key = KeychainStore.load(.groqAPIKey)
-                guard !key.isEmpty else { return (nil, "Missing Key") }
+                guard !key.isEmpty else { fallbackReason = "Chưa nhập Groq API key"; return (nil, "Missing Key") }
                 modelLabel = settings.groqModel
                 result = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: modelLabel, system: systemPrompt, user: safeText)
             case .anthropic:
                 let key = KeychainStore.load(.anthropicAPIKey)
-                guard !key.isEmpty else { return (nil, "Missing Key") }
+                guard !key.isEmpty else { fallbackReason = "Chưa nhập Claude API key"; return (nil, "Missing Key") }
                 modelLabel = settings.anthropicModel
                 result = await callAnthropic(apiKey: key, model: modelLabel, system: systemPrompt, user: safeText)
             case .openAICompat:
                 let key = KeychainStore.load(.openAIAPIKey)
-                guard !key.isEmpty else { return (nil, "Missing Key") }
+                guard !key.isEmpty else { fallbackReason = "Chưa nhập OpenAI API key"; return (nil, "Missing Key") }
                 modelLabel = settings.openAIModel
                 result = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: modelLabel, system: systemPrompt, user: safeText)
             default:
@@ -189,6 +252,7 @@ enum AIEngine {
                 wasRedacted: settings.redactPIIBeforeCloud,
                 status: result != nil ? "Thành công (ẩn \(redacted.redactionCount) PII)" : "Lỗi gọi API"
             ))
+            if result == nil { fallbackReason = "Lỗi gọi \(provider.rawValue)" }
             return (result, modelLabel)
         }
 
@@ -223,63 +287,274 @@ enum AIEngine {
             break
         }
 
-        // Parse structured JSON if LLM responded
-        if let rawJSON, let payload = parseSummaryJSON(rawJSON) {
-            let threadMapCount = Dictionary(grouping: messages, by: { "\($0.accountName)||\($0.threadTitle)" }).mapValues(\.count)
-            let threadSummaries = payload.threadSummaries.map { t in
-                DigestThreadSummary(
-                    accountName: t.accountName,
-                    threadTitle: t.threadTitle,
-                    tldr: t.tldr,
-                    keyPoints: t.keyPoints,
-                    needsReply: t.needsReply,
-                    messageCount: threadMapCount["\(t.accountName)||\(t.threadTitle)"] ?? 0
-                )
-            }
-            let actions = payload.actionItems.map { a in
-                DigestActionItem(
-                    title: a.title,
-                    owner: a.owner,
-                    dueDate: a.dueDate,
-                    priority: a.priority,
-                    sourceThread: a.sourceThread,
-                    accountName: a.accountName
-                )
-            }
-            let risks = payload.risks.map { DigestRiskItem(title: $0.title, detail: $0.detail, sourceThread: $0.sourceThread) }
-            let replies = payload.suggestedReplies.map { DigestSuggestedReply(sourceThread: $0.sourceThread, tone: $0.tone, text: $0.text) }
+        if let rawJSON {
+            if let payload = parseSummaryJSON(rawJSON) {
+                let threadMapCount = Dictionary(grouping: cleaned, by: { "\($0.accountName)||\($0.threadTitle)" }).mapValues(\.count)
+                let threadSummaries = (payload.threadSummaries ?? []).compactMap { t -> DigestThreadSummary? in
+                    guard let title = t.threadTitle ?? t.accountName, !title.isEmpty else { return nil }
+                    return DigestThreadSummary(
+                        accountName: t.accountName ?? (accountNames.first ?? "Chat"),
+                        threadTitle: title,
+                        tldr: t.tldr ?? "",
+                        keyPoints: t.keyPoints ?? [],
+                        needsReply: t.needsReply ?? false,
+                        messageCount: threadMapCount["\(t.accountName ?? "")||\(title)"] ?? 0
+                    )
+                }
+                let actions = (payload.actionItems ?? []).compactMap { a -> DigestActionItem? in
+                    guard let title = a.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
+                    let validDue = validateDueDate(a.dueDate)
+                    return DigestActionItem(
+                        title: title,
+                        owner: a.owner ?? "Tôi",
+                        dueDate: validDue,
+                        priority: (a.priority ?? "medium").lowercased(),
+                        sourceThread: a.sourceThread ?? "Chat",
+                        accountName: a.accountName ?? (accountNames.first ?? "Chat")
+                    )
+                }
+                let risks = (payload.risks ?? []).compactMap { rk -> DigestRiskItem? in
+                    guard let t = rk.title, !t.isEmpty else { return nil }
+                    return DigestRiskItem(title: t, detail: rk.detail ?? "", sourceThread: rk.sourceThread ?? "Chat")
+                }
+                let replies = (payload.suggestedReplies ?? []).compactMap { rp -> DigestSuggestedReply? in
+                    guard let txt = rp.text, !txt.isEmpty else { return nil }
+                    return DigestSuggestedReply(sourceThread: rp.sourceThread ?? "Chat", tone: rp.tone ?? "Chuyên nghiệp", text: txt)
+                }
 
-            let report = DigestReport(
-                title: "Bản tin \(periodLabel)",
-                generatedAt: Date(),
-                periodLabel: periodLabel,
-                engineUsed: engineUsed,
-                redactedForCloud: wasRedacted,
-                messageCount: messages.count,
-                accountNames: accountNames,
-                headline: payload.headline,
-                executiveSummary: payload.executiveSummary,
-                threadSummaries: threadSummaries,
-                actionItems: actions,
-                risks: risks,
-                collectedLinks: allLinks,
-                suggestedReplies: replies,
-                rawMarkdown: ""
-            )
-            return withMarkdown(report)
+                let report = DigestReport(
+                    title: "Bản tin \(periodLabel)",
+                    generatedAt: Date(),
+                    periodLabel: periodLabel,
+                    engineUsed: engineUsed,
+                    redactedForCloud: wasRedacted,
+                    messageCount: cleaned.count,
+                    accountNames: accountNames,
+                    headline: (payload.headline?.isEmpty == false) ? payload.headline! : "Tóm tắt \(cleaned.count) tin từ \(accountNames.joined(separator: ", "))",
+                    executiveSummary: payload.executiveSummary ?? "",
+                    threadSummaries: threadSummaries,
+                    actionItems: actions,
+                    risks: risks,
+                    collectedLinks: allLinks,
+                    suggestedReplies: replies,
+                    rawMarkdown: ""
+                )
+                return withMarkdown(report)
+            } else {
+                fallbackReason = "AI trả về JSON không đúng cấu trúc"
+            }
         }
 
-        // Guaranteed rock-solid local fallback (Zero data leaves device!)
-        let offline = buildOfflineReport(
-            messages: messages,
-            periodLabel: periodLabel,
-            accountNames: accountNames,
-            allLinks: allLinks,
-            note: settings.preferredMode.isCloud && !allAccountsAllowCloud
-                ? "Offline Rule-Based (Đã chặn Cloud vì có tài khoản Khóa Local)"
-                : "Offline Rule-Based (100% Local)"
-        )
-        return withMarkdown(offline)
+        let note = fallbackReason != nil
+            ? "Offline Rule-Based (\(fallbackReason!))"
+            : "Offline Rule-Based (100% Local)"
+        return withMarkdown(buildOfflineReport(messages: cleaned, periodLabel: periodLabel, accountNames: accountNames, allLinks: allLinks, note: note))
+    }
+
+    // MARK: - AI Meeting Minutes Generator (GODA Họp)
+    static func generateMeetingMinutes(
+        meeting: MeetingRecord,
+        settings: AISettings
+    ) async -> MeetingMinutesAIResult {
+        let cleanTranscript = sanitizeText(meeting.transcript)
+        let dateFmt = DateFormatter()
+        dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
+        let headerMeta = """
+        - **Tiêu đề:** \(meeting.title)
+        - **Thời gian:** \(dateFmt.string(from: meeting.meetingDate))
+        - **Địa điểm / Kênh:** \(meeting.location)
+        - **Người tham dự:** \(meeting.attendees.isEmpty ? "(chưa ghi nhận)" : meeting.attendees)
+        - **Mẫu biên bản:** \(meeting.template.rawValue)
+        """
+
+        let systemPrompt = """
+        Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & GODA OPS).
+        Hãy đọc transcript cuộc họp tiếng Việt dưới đây và soạn **Biên bản cuộc họp hoàn chỉnh, rõ ràng, dễ hành động**.
+        Mẫu cuộc họp: \(meeting.template.rawValue).
+
+        Trả về DUY NHẤT JSON hợp lệ theo schema:
+        {
+          "summary": "Tóm tắt điều hành 2-4 câu súc tích",
+          "discussions": ["Nội dung thảo luận chính 1", "Nội dung 2"],
+          "decisions": ["Quyết định đã chốt 1", "Quyết định 2"],
+          "actionItems": [
+            { "task": "Việc cần làm ngắn gọn bắt đầu bằng động từ", "owner": "Tên người phụ trách", "dueDate": "YYYY-MM-DD hoặc null", "priority": "high|medium|low" }
+          ],
+          "risks": ["Rủi ro hoặc điểm cần lưu ý"],
+          "nextSteps": ["Bước tiếp theo"]
+        }
+        Chỉ dùng thông tin có trong transcript, KHÔNG bịa đặt. Viết tiếng Việt chuẩn, chuyên nghiệp.
+        """
+
+        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\n\nTranscript:\n\(String(cleanTranscript.prefix(20000)))"
+
+        var rawText: String?
+        var engineUsed = "Offline Rule-Based (100% Local)"
+
+        // Local-first pipeline
+        if !settings.preferredMode.isCloud || !meeting.allowCloudAI {
+            if case .localFirst = settings.preferredMode {
+                #if canImport(FoundationModels)
+                if #available(macOS 26.0, *), case .available = SystemLanguageModel.default.availability {
+                    let s = LanguageModelSession(instructions: systemPrompt)
+                    rawText = try? await s.respond(to: userPrompt).content
+                    if rawText != nil { engineUsed = "Apple Intelligence (Local)" }
+                }
+                #endif
+            }
+            if rawText == nil {
+                let status = await checkOllama(endpoint: settings.ollamaEndpoint)
+                if status.online {
+                    let model = settings.ollamaModel.isEmpty ? (status.models.first ?? "qwen2.5:7b") : settings.ollamaModel
+                    let (txt, _) = await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: userPrompt, jsonMode: true)
+                    if let txt {
+                        rawText = txt
+                        engineUsed = "Ollama Local (\(model))"
+                    }
+                }
+            }
+        }
+
+        // Cloud BYOK only if explicitly enabled for this meeting
+        if rawText == nil && meeting.allowCloudAI && (settings.preferredMode.isCloud || settings.allowFallbackToCloud) {
+            let redacted = PrivacyRedactor.redact(userPrompt, settings: settings)
+            let safeUser = redacted.text
+            let order: [AIProviderMode] = settings.preferredMode.isCloud ? [settings.preferredMode] : [.gemini, .groq, .anthropic, .openAICompat]
+            for p in order {
+                switch p {
+                case .gemini:
+                    let key = KeychainStore.load(.geminiAPIKey)
+                    if !key.isEmpty, let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "Google Gemini (\(settings.geminiModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                case .groq:
+                    let key = KeychainStore.load(.groqAPIKey)
+                    if !key.isEmpty, let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "Groq (\(settings.groqModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                case .anthropic:
+                    let key = KeychainStore.load(.anthropicAPIKey)
+                    if !key.isEmpty, let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "Claude (\(settings.anthropicModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                case .openAICompat:
+                    let key = KeychainStore.load(.openAIAPIKey)
+                    if !key.isEmpty, let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "OpenAI (\(settings.openAIModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                default: break
+                }
+                if rawText != nil { break }
+            }
+        }
+
+        struct MinutesPayload: Codable {
+            var summary: String?
+            var discussions: [String]?
+            var decisions: [String]?
+            var actionItems: [MinutesAction]?
+            var risks: [String]?
+            var nextSteps: [String]?
+            struct MinutesAction: Codable {
+                var task: String?
+                var owner: String?
+                var dueDate: String?
+                var priority: String?
+            }
+        }
+
+        if let rawText, let parsed = decodeJSONFlexible(MinutesPayload.self, from: rawText) {
+            let actions = (parsed.actionItems ?? []).compactMap { a -> MeetingActionItem? in
+                guard let task = a.task?.trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty else { return nil }
+                return MeetingActionItem(
+                    task: task,
+                    owner: a.owner ?? "Chưa phân công",
+                    dueDate: validateDueDate(a.dueDate),
+                    priority: (a.priority ?? "medium").lowercased()
+                )
+            }
+            var lines: [String] = []
+            lines.append("# BIÊN BẢN CUỘC HỌP: \(meeting.title)")
+            lines.append(headerMeta)
+            lines.append("_Tổng hợp bằng: \(engineUsed)_")
+            lines.append("")
+            lines.append("## 1. Tóm tắt điều hành")
+            lines.append(parsed.summary ?? "(Chưa có tóm tắt)")
+            lines.append("")
+            lines.append("## 2. Nội dung thảo luận chính")
+            if let d = parsed.discussions, !d.isEmpty {
+                for item in d { lines.append("- \(item)") }
+            } else {
+                lines.append("- (Không ghi nhận)")
+            }
+            lines.append("")
+            lines.append("## 3. Quyết định đã chốt")
+            if let dec = parsed.decisions, !dec.isEmpty {
+                for item in dec { lines.append("- \(item)") }
+            } else {
+                lines.append("- (Chưa có quyết định cụ thể)")
+            }
+            lines.append("")
+            lines.append("## 4. Phân công đầu việc (Action Items)")
+            if actions.isEmpty {
+                lines.append("- (Không có đầu việc mới)")
+            } else {
+                for a in actions {
+                    let due = a.dueDate.map { " | Hạn: \($0)" } ?? ""
+                    let p = a.priority == "high" ? " [Ưu tiên cao]" : ""
+                    lines.append("- [ ] \(a.task) — **Phụ trách:** \(a.owner)\(due)\(p)")
+                }
+            }
+            if let r = parsed.risks, !r.isEmpty {
+                lines.append("")
+                lines.append("## 5. Rủi ro & Lưu ý")
+                for item in r { lines.append("- \(item)") }
+            }
+            if let ns = parsed.nextSteps, !ns.isEmpty {
+                lines.append("")
+                lines.append("## 6. Bước tiếp theo")
+                for item in ns { lines.append("- \(item)") }
+            }
+            return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: lines.joined(separator: "\n"), actionItems: actions)
+        }
+
+        // Clean Offline fallback for meetings
+        let sentences = cleanTranscript
+            .components(separatedBy: CharacterSet(charactersIn: ".\n!?"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count > 12 }
+        let actionKw = ["cần", "sẽ", "gửi", "làm", "xử lý", "chốt", "kiểm tra", "duyệt", "deadline", "hạn", "nhờ", "phụ trách"]
+        var actions: [MeetingActionItem] = []
+        for s in sentences where actionKw.contains(where: { s.lowercased().contains($0) }) {
+            actions.append(MeetingActionItem(task: String(s.prefix(140)), owner: "Cần xác nhận", dueDate: extractSimpleDate(from: s)))
+            if actions.count >= 8 { break }
+        }
+        var md: [String] = [
+            "# BIÊN BẢN CUỘC HỌP: \(meeting.title)",
+            headerMeta,
+            "_Tổng hợp bằng: \(engineUsed)_",
+            "",
+            "## 1. Tóm tắt nhanh",
+            sentences.prefix(3).joined(separator: ". "),
+            "",
+            "## 2. Các ý chính từ transcript",
+        ]
+        for s in sentences.prefix(8) { md.append("- \(s)") }
+        md.append("")
+        md.append("## 3. Đầu việc dự kiến")
+        if actions.isEmpty {
+            md.append("- (Hãy bổ sung đầu việc hoặc bật Ollama qwen2.5:7b để AI bóc tách sâu hơn)")
+        } else {
+            for a in actions {
+                let due = a.dueDate.map { " | Hạn: \($0)" } ?? ""
+                md.append("- [ ] \(a.task) — **Phụ trách:** \(a.owner)\(due)")
+            }
+        }
+        return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: md.joined(separator: "\n"), actionItems: actions)
     }
 
     // MARK: - Helpers
@@ -289,102 +564,110 @@ enum AIEngine {
         fmt.dateFormat = "dd/MM HH:mm"
         var chunks: [String] = []
         for (key, list) in grouped.sorted(by: { $0.value.count > $1.value.count }) {
-            let lines = list.suffix(50).map { m in
-                let linkStr = m.links.isEmpty ? "" : " [Links: \(m.links.prefix(3).joined(separator: ", "))]"
-                return "[\(fmt.string(from: m.capturedAt))] \(m.isMe ? "Tôi" : m.sender): \(m.content)\(linkStr)"
+            let lines = list.suffix(40).map { m in
+                let linkStr = m.links.isEmpty ? "" : " [Links: \(m.links.prefix(2).joined(separator: ", "))]"
+                return "[\(fmt.string(from: m.capturedAt))] \(m.isMe ? "Tôi" : m.sender): \(String(m.content.prefix(280)))\(linkStr)"
             }
             chunks.append("### NGUỒN: \(key) (\(list.count) tin)\n" + lines.joined(separator: "\n"))
         }
         return chunks.joined(separator: "\n\n")
     }
 
-    private static func makeSystemPrompt() -> String {
+    private static func makeDigestSystemPrompt() -> String {
         let today = ISO8601DateFormatter().string(from: Date()).prefix(10)
         return """
-        Bạn là trợ lý điều hành cao cấp (giống GODA OPS) chuyên tóm tắt nhanh chat nhóm và email công việc tiếng Việt.
+        Bạn là trợ lý điều hành cao cấp (GODA AI) chuyên tóm tắt chat nhóm & email công việc tiếng Việt.
         Hôm nay là \(today).
-        Đọc toàn bộ hội thoại / email từ nhiều nguồn (Zalo, FPT Chat, Outlook, Telegram, Messenger...) và trả về DUY NHẤT một đối tượng JSON hợp lệ (không thêm markdown code fence nếu không cần) theo đúng schema:
+
+        QUY TẮC QUAN TRỌNG:
+        1. KHÔNG copy nguyên văn tin nhắn thô vào "actionItems.title". Hãy **viết lại ngắn gọn 6-16 chữ**, bắt đầu bằng động từ hành động dễ hiểu (vd: "Xem xét bản phân cấp CNx chị Hạnh gửi", "Cập nhật lịch họp team key do chị Hạnh đi công tác", "Theo dõi Ticket 495880 đã duyệt").
+        2. BỎ QUA hoàn toàn tin rác, mã CSS/HTML, chúc mừng sinh nhật, bản tin quảng cáo/esport, tin trùng lặp.
+        3. "dueDate" CHỈ ghi khi có ngày thực tế hợp lệ dạng YYYY-MM-DD (không được suy diễn phân số như 82/82 hay 3/3 thành ngày!). Nếu không rõ ngày thì ghi null.
+        4. Gom các thông tin trùng lặp về 1 mục duy nhất.
+
+        Trả về DUY NHẤT JSON hợp lệ theo schema:
         {
           "headline": "1 câu tiêu đề tóm gọn tình hình quan trọng nhất",
-          "executiveSummary": "2-4 câu tổng quan giúp đọc 30 giây nắm trọn việc cần làm",
+          "executiveSummary": "2-3 câu ngắn giúp đọc 15 giây nắm trọn việc cần làm",
           "threadSummaries": [
-            {
-              "accountName": "Tên tài khoản",
-              "threadTitle": "Tên nhóm hoặc tiêu đề mail",
-              "tldr": "Tóm tắt 1-2 câu ngắn gọn",
-              "keyPoints": ["ý chính 1", "ý chính 2"],
-              "needsReply": true
-            }
+            { "accountName": "Tên tài khoản", "threadTitle": "Tên nhóm/hộp thư", "tldr": "Tóm tắt 1-2 câu dễ hiểu", "keyPoints": ["ý chính 1"], "needsReply": true }
           ],
           "actionItems": [
-            {
-              "title": "Việc cần xử lý cụ thể",
-              "owner": "Tên người phụ trách hoặc Tôi",
-              "dueDate": "YYYY-MM-DD hoặc null",
-              "priority": "high|medium|low",
-              "sourceThread": "Tên nhóm/mail",
-              "accountName": "Tên tài khoản"
-            }
+            { "title": "Việc ngắn gọn dễ hiểu", "owner": "Người liên quan/Tôi", "dueDate": null, "priority": "high|medium|low", "sourceThread": "Tên nhóm/mail", "accountName": "Tên tài khoản" }
           ],
           "risks": [
-            {
-              "title": "Rủi ro / điểm nghẽn / thay đổi gấp",
-              "detail": "Mô tả ngắn",
-              "sourceThread": "Tên nhóm/mail"
-            }
+            { "title": "Cảnh báo ngắn", "detail": "Chi tiết ngắn", "sourceThread": "Tên nhóm/mail" }
           ],
           "suggestedReplies": [
-            {
-              "sourceThread": "Tên nhóm cần trả lời nhất",
-              "tone": "Ngắn gọn chuyên nghiệp",
-              "text": "Nội dung trả lời gợi ý"
-            }
+            { "sourceThread": "Tên nhóm cần trả lời nhất", "tone": "Chuyên nghiệp", "text": "Câu trả lời gợi ý" }
           ]
         }
-        Chỉ dựa trên dữ liệu thực tế trong hội thoại, không bịa đặt. Viết tiếng Việt rõ ràng, súc tích.
         """
     }
 
     private static func parseSummaryJSON(_ raw: String) -> AISummaryPayload? {
+        decodeJSONFlexible(AISummaryPayload.self, from: raw)
+    }
+
+    private static func decodeJSONFlexible<T: Decodable>(_ type: T.Type, from raw: String) -> T? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
             cleaned = String(cleaned[start...end])
         }
         guard let data = cleaned.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(AISummaryPayload.self, from: data)
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private static func validateDueDate(_ raw: String?) -> String? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s.lowercased() != "null" else { return nil }
+        let parts = s.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        let (y, m, d) = (parts[0], parts[1], parts[2])
+        guard (2024...2035).contains(y), (1...12).contains(m), (1...31).contains(d) else { return nil }
+        return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
     // MARK: - Provider HTTP Clients
-    private static func callOllama(endpoint: String, model: String, system: String, user: String) async -> String? {
+    private static func callOllama(endpoint: String, model: String, system: String, user: String, jsonMode: Bool) async -> (String?, String?) {
         let base = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(base)/api/chat") else { return nil }
+        guard let url = URL(string: "\(base)/api/chat") else { return (nil, "URL Ollama lỗi") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 90
+        req.timeoutInterval = 150
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": model,
             "stream": false,
-            "format": "json",
+            "keep_alive": "10m",
+            "options": [
+                "temperature": 0.15,
+                "num_ctx": 8192,
+            ],
             "messages": [
                 ["role": "system", "content": system],
                 ["role": "user", "content": user],
             ],
         ]
+        if jsonMode { body["format"] = "json" }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let msg = json["message"] as? [String: Any],
-              let content = msg["content"] as? String else { return nil }
-        return content
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return (nil, "Không có HTTP response") }
+            guard http.statusCode == 200 else { return (nil, "Ollama HTTP \(http.statusCode)") }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let msg = json["message"] as? [String: Any],
+                  let content = msg["content"] as? String else { return (nil, "Ollama response rỗng") }
+            return (content, nil)
+        } catch {
+            return (nil, "Ollama timeout/lỗi: \(error.localizedDescription)")
+        }
     }
 
     private static func callGemini(apiKey: String, model: String, system: String, user: String) async -> String? {
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 60
+        req.timeoutInterval = 75
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": system]]],
@@ -407,7 +690,7 @@ enum AIEngine {
         guard let url = URL(string: "\(base)/chat/completions") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 60
+        req.timeoutInterval = 75
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         let body: [String: Any] = [
@@ -433,7 +716,7 @@ enum AIEngine {
         guard let url = URL(string: "https://api.anthropic.com/v1/messages") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 60
+        req.timeoutInterval = 75
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
@@ -452,7 +735,7 @@ enum AIEngine {
         return text
     }
 
-    // MARK: - Smart Offline Vietnamese Rule-Based Analyzer (Zero External Calls)
+    // MARK: - Smart Offline Vietnamese Rule-Based Analyzer (Cleaned & Validated!)
     private static func buildOfflineReport(
         messages: [CapturedMessage],
         periodLabel: String,
@@ -461,31 +744,36 @@ enum AIEngine {
         note: String
     ) -> DigestReport {
         let grouped = Dictionary(grouping: messages, by: { "\($0.accountName)||\($0.threadTitle)" })
-        let actionKeywords = ["cần", "nhờ", "giúp", "gửi", "duyệt", "kiểm tra", "check", "update", "cập nhật", "hoàn thành", "làm", "xử lý", "chốt", "deadline", "hạn", "báo giá", "xác nhận", "review", "họp"]
-        let riskKeywords = ["gấp", "urgent", "trễ", "chậm", "lỗi", "bug", "hủy", "sai", "thiếu", "phát sinh", "khiếu nại", "chưa duyệt", "overdue"]
-        let questionKeywords = ["?", "chưa ạ", "được không", "khi nào", "bao giờ", "xác nhận giúp", "cho em hỏi", "ai phụ trách"]
+        let noiseKeywords = ["chúc mừng sinh nhật", "happy birthday", "bản tin esport", "fpt flash", "quảng cáo", "unsubscribe", "khuyến mãi"]
+        let actionKeywords = ["cần ", "nhờ ", "giúp ", "gửi ", "duyệt", "kiểm tra", "check ", "cập nhật", "hoàn thành", "xử lý", "chốt ", "deadline", "báo giá", "xác nhận", "review", "họp "]
+        let riskKeywords = ["gấp", "urgent", "trễ", "chậm", "lỗi", "bug", "hủy", "sai ", "thiếu ", "phát sinh", "khiếu nại", "chưa duyệt", "overdue"]
+        let questionKeywords = ["?", "chưa ạ", "được không", "khi nào", "bao giờ", "xác nhận giúp", "cho em hỏi"]
 
         var threadSummaries: [DigestThreadSummary] = []
         var actions: [DigestActionItem] = []
         var risks: [DigestRiskItem] = []
         var replies: [DigestSuggestedReply] = []
+        var seenActionPrefix = Set<String>()
 
         for (_, list) in grouped.sorted(by: { $0.value.count > $1.value.count }) {
             guard let first = list.first else { continue }
             let lastNonMe = list.last(where: { !$0.isMe })
-            let senders = Array(Set(list.filter { !$0.isMe }.map(\.sender))).prefix(4)
+            let senders = Array(Set(list.filter { !$0.isMe }.map(\.sender))).prefix(3)
             let hasQuestion = list.suffix(5).contains { m in
                 !m.isMe && questionKeywords.contains(where: { m.content.lowercased().contains($0) })
             }
             let keyPoints = list
-                .filter { $0.content.count > 12 }
+                .filter { m in
+                    let l = m.content.lowercased()
+                    return m.content.count > 12 && !noiseKeywords.contains(where: { l.contains($0) })
+                }
                 .suffix(3)
-                .map { "\($0.isMe ? "Tôi" : $0.sender): \(String($0.content.prefix(140)))" }
+                .map { "\($0.isMe ? "Tôi" : $0.sender): \(String($0.content.prefix(120)))" }
 
             threadSummaries.append(DigestThreadSummary(
                 accountName: first.accountName,
                 threadTitle: first.threadTitle,
-                tldr: "\(list.count) tin từ \(senders.isEmpty ? "bạn" : senders.joined(separator: ", ")). Mới nhất: \(String((lastNonMe?.content ?? list.last?.content ?? "").prefix(110)))",
+                tldr: "\(list.count) tin từ \(senders.isEmpty ? "bạn" : senders.joined(separator: ", ")). Gần nhất: \(String((lastNonMe?.content ?? list.last?.content ?? "").prefix(110)))",
                 keyPoints: keyPoints,
                 needsReply: hasQuestion,
                 messageCount: list.count
@@ -501,17 +789,24 @@ enum AIEngine {
 
             for m in list where !m.isMe {
                 let lower = m.content.lowercased()
+                if noiseKeywords.contains(where: { lower.contains($0) }) { continue }
+                let fp = String(lower.prefix(40))
+                if seenActionPrefix.contains(fp) { continue }
+
                 if riskKeywords.contains(where: { lower.contains($0) }) {
+                    seenActionPrefix.insert(fp)
                     risks.append(DigestRiskItem(
-                        title: "Cảnh báo từ \(m.sender)",
-                        detail: String(m.content.prefix(180)),
+                        title: "Cần chú ý từ \(m.sender)",
+                        detail: String(m.content.prefix(140)),
                         sourceThread: m.threadTitle
                     ))
                 } else if actionKeywords.contains(where: { lower.contains($0) }) && m.content.count >= 15 {
+                    seenActionPrefix.insert(fp)
                     let due = extractSimpleDate(from: m.content)
                     let prio = (lower.contains("gấp") || lower.contains("hôm nay") || lower.contains("urgent")) ? "high" : "medium"
+                    let cleanTitle = conciseActionTitle(from: m.content, sender: m.sender)
                     actions.append(DigestActionItem(
-                        title: String(m.content.prefix(150)),
+                        title: cleanTitle,
                         owner: m.sender,
                         dueDate: due,
                         priority: prio,
@@ -522,11 +817,11 @@ enum AIEngine {
             }
         }
 
-        let uniqueActions = Array(actions.prefix(12))
+        let uniqueActions = Array(actions.prefix(10))
         let uniqueRisks = Array(risks.prefix(6))
         let needReplyCount = threadSummaries.filter(\.needsReply).count
-        let headline = "Đã quét \(messages.count) tin từ \(threadSummaries.count) nhóm/hộp thư — \(uniqueActions.count) việc cần để ý, \(needReplyCount) mục cần trả lời"
-        let exec = "Phân tích chạy hoàn toàn offline trên máy (không gửi dữ liệu ra ngoài). Bật Apple Intelligence, cài Ollama hoặc nhập API key (Gemini/Groq/Claude) trong Cài đặt › AI & Bảo mật để bản tóm tắt sâu hơn."
+        let headline = "Đã lọc \(messages.count) tin từ \(threadSummaries.count) nguồn — \(uniqueActions.count) việc cần để ý, \(needReplyCount) mục cần trả lời"
+        let exec = "Bản phân tích này dùng bộ lọc Offline trên máy (không gửi dữ liệu ra ngoài). Mở **Cài đặt › GODA AI & Bảo mật** để chọn Ollama (`qwen2.5:7b`) giúp AI viết lại đầu việc súc tích hơn."
 
         return DigestReport(
             title: "Bản tin \(periodLabel)",
@@ -547,21 +842,33 @@ enum AIEngine {
         )
     }
 
+    private static func conciseActionTitle(from content: String, sender: String) -> String {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstSentence = trimmed.components(separatedBy: CharacterSet(charactersIn: ".!?\n")).first ?? trimmed
+        if firstSentence.count <= 95 { return firstSentence }
+        return String(firstSentence.prefix(92)) + "…"
+    }
+
+    /// Strict date extractor: validates 1<=day<=31 & 1<=month<=12 AND requires date keyword before dd/mm!
+    /// Never mistakes "82/82 Chi nhánh" or "3/3" for dates.
     private static func extractSimpleDate(from text: String) -> String? {
         let lower = text.lowercased()
         let cal = Calendar.current
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd"
         if lower.contains("hôm nay") { return fmt.string(from: Date()) }
-        if lower.contains("ngày mai") || lower.contains("mai ") {
+        if lower.contains("ngày mai") {
             return fmt.string(from: cal.date(byAdding: .day, value: 1, to: Date()) ?? Date())
         }
-        if let regex = try? NSRegularExpression(pattern: #"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b"#),
+        let pattern = #"(?:ngày|hạn|deadline|trước|chậm nhất)\s*(\d{1,2})/(\d{1,2})(?:/(\d{4}))?"#
+        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
            let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
            let dRange = Range(m.range(at: 1), in: text),
-           let moRange = Range(m.range(at: 2), in: text) {
-            let y = Range(m.range(at: 3), in: text).map { String(text[$0]) } ?? "\(cal.component(.year, from: Date()))"
-            return String(format: "%@-%02d-%02d", y, Int(text[moRange]) ?? 1, Int(text[dRange]) ?? 1)
+           let moRange = Range(m.range(at: 2), in: text),
+           let day = Int(text[dRange]), let month = Int(text[moRange]),
+           (1...31).contains(day), (1...12).contains(month) {
+            let y = Range(m.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? cal.component(.year, from: Date())
+            return String(format: "%04d-%02d-%02d", y, month, day)
         }
         return nil
     }
