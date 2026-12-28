@@ -634,12 +634,12 @@ struct MeetingsView: View {
                                 .controlSize(.mini)
                                 .help("Mặc định tắt để thu đủ cả 2 phía cùng tai nghe Bluetooth (16kHz Mono). Chỉ bật nếu bạn gặp kẹt âm thanh Bluetooth trên macOS.")
 
-                            Toggle("Ưu tiên CoreAudio Process Tap (cách ly app gọi)", isOn: $recorder.preferCoreAudioTap)
+                            Toggle("Chỉ thu âm thanh hệ thống (CoreAudio Tap — không quay màn hình)", isOn: $recorder.preferCoreAudioTap)
                                 .font(.caption)
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
                                 .disabled(recorder.isRecording)
-                                .help("Tách riêng âm thanh của ZaloCall/Zoom/Teams mà không cần Ghi màn hình hay bị lọt tiếng YouTube (tự fallback sang ScreenCaptureKit nếu cần).")
+                                .help("Mặc định bật (giống Fireflies): chỉ xin quyền 'Chỉ bản ghi âm thanh hệ thống', KHÔNG cần quyền Ghi màn hình và tách riêng tiếng ZaloCall/Zoom/Teams.")
 
                             Toggle("Tinh chỉnh trực tiếp 2 kênh bằng Groq (~6s/lần)", isOn: $recorder.liveGroqRefine)
                                 .font(.caption)

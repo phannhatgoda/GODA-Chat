@@ -16,7 +16,7 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
     private var sampleRate: Double = 48_000
-    private var channels: Int = 2
+    private var channels: Int = 1
     private var isFloat: Bool = true
     private var isRunning: Bool = false
 
@@ -41,12 +41,12 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         let callObjIDs = Self.findActiveCallAudioProcessObjects()
         let tapDesc: CATapDescription
         if !callObjIDs.isEmpty {
-            tapDesc = CATapDescription(stereoMixdownOfProcesses: callObjIDs)
-            targetDescription = "Cách ly cuộc gọi (\(callObjIDs.count) tiến trình)"
+            tapDesc = CATapDescription(monoMixdownOfProcesses: callObjIDs)
+            targetDescription = "Cách ly cuộc gọi (\(callObjIDs.count) tiến trình • Mono)"
         } else {
             let myObjIDs = Self.findAudioProcessObjects(matchingPID: myPid)
-            tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: myObjIDs)
-            targetDescription = "Âm thanh hệ thống (loại trừ GODA Chat)"
+            tapDesc = CATapDescription(monoGlobalTapButExcludeProcesses: myObjIDs)
+            targetDescription = "Chỉ âm thanh hệ thống (Mono • không quay màn hình)"
         }
 
         let tapUUID = UUID()

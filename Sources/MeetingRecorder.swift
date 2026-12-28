@@ -815,7 +815,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var activeMicLabel: String = ""
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
-    @Published var preferCoreAudioTap: Bool = false // Safe default: ScreenCaptureKit 16kHz mono; CoreAudio Tap is auto-skipped on Bluetooth!
+    @Published var preferCoreAudioTap: Bool = true // Audio-only CoreAudio Process Tap (Mono) — matches Fireflies ("Chỉ bản ghi âm thanh hệ thống", zero Screen Recording needed!)
     @Published var protectBluetoothHFP: Bool = false
     @Published var bluetoothHFPBlockedNotice: String? = nil
     @Published var autoStopWhenCallEnds: Bool = true
@@ -1121,8 +1121,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         bluetoothHFPBlockedNotice = nil
         var sysStarted = false
         var sysNote = ""
-        let outputIsBT = SystemAudioGrabber.isDefaultOutputBluetooth()
-        if preferCoreAudioTap && !outputIsBT, #available(macOS 14.2, *) {
+        if preferCoreAudioTap, #available(macOS 14.2, *) {
             let mixerRef = self.wavMixer
             let tap = CoreAudioProcessTapCapture { samples, count, sr in
                 mixerRef.appendSystem(samples, count: count, inputSampleRate: sr)
