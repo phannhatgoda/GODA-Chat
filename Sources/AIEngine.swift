@@ -735,6 +735,7 @@ enum AIEngine {
         2. BỎ QUA hoàn toàn tin rác, mã CSS/HTML, chúc mừng sinh nhật, bản tin quảng cáo/esport, tin trùng lặp.
         3. "dueDate" CHỈ ghi khi có ngày thực tế hợp lệ dạng YYYY-MM-DD (không được suy diễn phân số như 82/82 hay 3/3 thành ngày!). Nếu không rõ ngày thì ghi null.
         4. Gom các thông tin trùng lặp về 1 mục duy nhất.
+        5. Giữ NGUYÊN trường "accountName" giống chính xác tên tài khoản trước dấu "::" trong dòng "### NGUỒN:".
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
         {

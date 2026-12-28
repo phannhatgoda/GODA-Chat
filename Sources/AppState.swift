@@ -369,17 +369,49 @@ final class AppState: ObservableObject {
 
     func summarizeAccount(_ acc: ChatAccount, lookbackHours: Int = 48) {
         activeScreen = .godaAI
+        showToast("Đang bắt đầu tóm tắt \(acc.name)…")
         Task {
             _ = await digest.runDigest(
                 accounts: [acc],
                 watchedThreads: config.watchedThreads,
                 pool: pool,
                 aiSettings: config.aiSettings,
-                periodLabel: "\(acc.name) (tức thời)",
+                periodLabel: "\(acc.name) • \(lookbackHours <= 24 ? "\(lookbackHours)h" : "\(lookbackHours / 24) ngày")",
                 lookbackHours: lookbackHours,
                 includeOnlyPinned: false,
-                sweepLiveWebViews: true
+                sweepLiveWebViews: true,
+                explicitAccounts: true
             )
+        }
+    }
+
+    /// Jumps from a GODA AI action item / risk / thread card directly to its source account & thread!
+    func jumpToSource(accountName: String, fallbackAccountNames: [String] = [], threadTitle: String, searchHint: String? = nil) {
+        let lowTarget = accountName.lowercased()
+        let match = config.accounts.first(where: { $0.name.lowercased() == lowTarget })
+            ?? config.accounts.first(where: { lowTarget.contains($0.name.lowercased()) || $0.name.lowercased().contains(lowTarget) })
+            ?? fallbackAccountNames.compactMap { n in config.accounts.first(where: { $0.name.lowercased() == n.lowercased() }) }.first
+            ?? config.accounts.first
+
+        guard let acc = match else {
+            showToast("Không tìm thấy tài khoản nguồn")
+            return
+        }
+
+        let query = (searchHint?.isEmpty == false ? searchHint! : threadTitle)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(query, forType: .string)
+
+        selectAccount(acc.id)
+        let session = pool.session(for: acc)
+        Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let jumped = await session.openThreadByTitle(threadTitle)
+            if jumped {
+                showToast("Đã mở \"\(threadTitle)\" trong \(acc.name)")
+            } else {
+                showToast("Đã mở \(acc.name) & copy từ khóa \"\(String(query.prefix(32)))\" — nhấn ⌘F để nhảy nhanh!")
+            }
         }
     }
 

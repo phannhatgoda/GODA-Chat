@@ -10,6 +10,7 @@ final class AccountEditorModel: ObservableObject {
     @Published var autoSleepMinutes: Int = 25
     @Published var includeInDigest: Bool = true
     @Published var allowCloudAI: Bool = false
+    @Published var preferredAIModeKey: String = "__DEFAULT__"
     @Published var reduceMotion: Bool = false
     @Published var hidePreview: Bool = false
     @Published var customCSS: String = ""
@@ -67,6 +68,17 @@ struct AccountEditorSheet: View {
                 Toggle("Tắt hiệu ứng chuyển động & blur (tiết kiệm RAM/GPU)", isOn: $vm.reduceMotion)
                 Toggle("Gộp vào GODA AI & Watchlist", isOn: $vm.includeInDigest)
                 Toggle("Cho phép gửi sang Cloud AI (mặc định TẮT = Chỉ Local)", isOn: $vm.allowCloudAI)
+                Picker("Engine AI ưu tiên cho tài khoản này", selection: $vm.preferredAIModeKey) {
+                    Text("Theo mặc định chung").tag("__DEFAULT__")
+                    ForEach(AIProviderMode.allCases) { m in
+                        Text(m.rawValue).tag(m.rawValue)
+                    }
+                }
+                .onChange(of: vm.preferredAIModeKey) { _, val in
+                    if let mode = AIProviderMode(rawValue: val), mode.isCloud {
+                        vm.allowCloudAI = true
+                    }
+                }
                 Toggle("Ẩn nội dung xem trước trong thông báo macOS", isOn: $vm.hidePreview)
                 TextField("Custom User-Agent (tùy chọn)", text: $vm.customUserAgent)
                 TextField("Custom CSS (tùy chọn)", text: $vm.customCSS)
@@ -92,6 +104,7 @@ struct AccountEditorSheet: View {
                         copy.autoSleepMinutes = vm.autoSleepMinutes
                         copy.includeInDigest = vm.includeInDigest
                         copy.allowCloudAI = vm.allowCloudAI
+                        copy.preferredAIMode = vm.preferredAIModeKey == "__DEFAULT__" ? nil : AIProviderMode(rawValue: vm.preferredAIModeKey)
                         copy.reduceMotion = vm.reduceMotion
                         copy.hideNotificationPreview = vm.hidePreview
                         copy.customCSS = vm.customCSS
@@ -112,6 +125,7 @@ struct AccountEditorSheet: View {
                             hideNotificationPreview: vm.hidePreview,
                             includeInDigest: vm.includeInDigest,
                             allowCloudAI: vm.allowCloudAI,
+                            preferredAIMode: vm.preferredAIModeKey == "__DEFAULT__" ? nil : AIProviderMode(rawValue: vm.preferredAIModeKey),
                             customCSS: vm.customCSS,
                             customUserAgent: vm.customUserAgent
                         )
@@ -135,6 +149,7 @@ struct AccountEditorSheet: View {
                 vm.autoSleepMinutes = e.autoSleepMinutes
                 vm.includeInDigest = e.includeInDigest
                 vm.allowCloudAI = e.allowCloudAI
+                vm.preferredAIModeKey = e.preferredAIMode?.rawValue ?? "__DEFAULT__"
                 vm.reduceMotion = e.reduceMotion
                 vm.hidePreview = e.hideNotificationPreview
                 vm.customCSS = e.customCSS

@@ -109,6 +109,7 @@ struct ChatAccount: Identifiable, Codable, Hashable {
     var hideNotificationPreview: Bool = false
     var includeInDigest: Bool = true
     var allowCloudAI: Bool = false // Local-only by default
+    var preferredAIMode: AIProviderMode? = nil // nil = follow global setting
     var zoomLevel: Double = 1.0
     var customCSS: String = ""
     var customUserAgent: String = ""
@@ -135,6 +136,7 @@ struct ChatAccount: Identifiable, Codable, Hashable {
         hideNotificationPreview: Bool = false,
         includeInDigest: Bool = true,
         allowCloudAI: Bool = false,
+        preferredAIMode: AIProviderMode? = nil,
         zoomLevel: Double = 1.0,
         customCSS: String = "",
         customUserAgent: String = "",
@@ -160,6 +162,7 @@ struct ChatAccount: Identifiable, Codable, Hashable {
         self.hideNotificationPreview = hideNotificationPreview
         self.includeInDigest = includeInDigest
         self.allowCloudAI = allowCloudAI
+        self.preferredAIMode = preferredAIMode
         self.zoomLevel = zoomLevel
         self.customCSS = customCSS
         self.customUserAgent = customUserAgent
@@ -188,6 +191,7 @@ struct ChatAccount: Identifiable, Codable, Hashable {
         hideNotificationPreview = (try? c.decode(Bool.self, forKey: .hideNotificationPreview)) ?? false
         includeInDigest = (try? c.decode(Bool.self, forKey: .includeInDigest)) ?? true
         allowCloudAI = (try? c.decode(Bool.self, forKey: .allowCloudAI)) ?? false
+        preferredAIMode = try? c.decode(AIProviderMode?.self, forKey: .preferredAIMode)
         zoomLevel = (try? c.decode(Double.self, forKey: .zoomLevel)) ?? 1.0
         customCSS = (try? c.decode(String.self, forKey: .customCSS)) ?? ""
         customUserAgent = (try? c.decode(String.self, forKey: .customUserAgent)) ?? ""
@@ -242,6 +246,8 @@ struct DigestActionItem: Identifiable, Codable, Hashable {
     var priority: String
     var sourceThread: String
     var accountName: String
+    var detail: String? = nil
+    var searchHint: String? = nil
     var isDone: Bool = false
 }
 

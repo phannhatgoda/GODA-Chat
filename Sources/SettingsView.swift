@@ -390,15 +390,40 @@ struct SettingsView: View {
                 .padding(8)
             }
 
-            GroupBox("Phân quyền Cloud AI theo từng tài khoản") {
-                VStack(alignment: .leading, spacing: 6) {
+            GroupBox("Phân quyền & Engine AI riêng theo từng tài khoản") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Chọn riêng từng tài khoản chạy **Local** (vd: Outlook công ty) hay ưu tiên **AI ngoài** (vd: Zalo Agency → Groq / Gemini).")
+                        .font(.caption2).foregroundColor(.secondary)
                     ForEach(app.config.accounts) { acc in
-                        HStack {
+                        HStack(spacing: 8) {
                             Image(systemName: acc.allowCloudAI ? "cloud.fill" : "lock.fill")
                                 .foregroundColor(acc.allowCloudAI ? .orange : .green)
-                            Text(acc.name).font(.caption)
+                            Text(acc.name).font(.caption.bold()).frame(width: 120, alignment: .leading).lineLimit(1)
+                            Picker("", selection: Binding<String>(
+                                get: { acc.preferredAIMode?.rawValue ?? "__DEFAULT__" },
+                                set: { val in
+                                    var copy = acc
+                                    if val == "__DEFAULT__" {
+                                        copy.preferredAIMode = nil
+                                    } else if let mode = AIProviderMode(rawValue: val) {
+                                        copy.preferredAIMode = mode
+                                        if mode.isCloud && !copy.allowCloudAI {
+                                            copy.allowCloudAI = true
+                                        }
+                                    }
+                                    app.updateAccount(copy)
+                                }
+                            )) {
+                                Text("Mặc định chung").tag("__DEFAULT__")
+                                ForEach(AIProviderMode.allCases) { m in
+                                    Text(m.rawValue).tag(m.rawValue)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 190)
+                            .controlSize(.small)
                             Spacer()
-                            Toggle(acc.allowCloudAI ? "Cho phép Cloud" : "Chỉ Local", isOn: Binding(
+                            Toggle(acc.allowCloudAI ? "Cloud OK" : "Chỉ Local", isOn: Binding(
                                 get: { acc.allowCloudAI },
                                 set: { val in
                                     var copy = acc; copy.allowCloudAI = val; app.updateAccount(copy)

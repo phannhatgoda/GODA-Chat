@@ -44,7 +44,8 @@ final class DigestManager: ObservableObject {
         return msgs.count
     }
 
-    /// Sweeps multiple accounts & their pinned threads silently (wakes temporarily if sleeping)
+    /// Sweeps one or multiple accounts & their pinned threads silently (wakes temporarily if sleeping).
+    /// When `explicitAccounts` is true (user clicked a specific account), does NOT drop it even if `includeInDigest == false`.
     func runDigest(
         accounts: [ChatAccount],
         watchedThreads: [WatchedThread],
@@ -53,7 +54,8 @@ final class DigestManager: ObservableObject {
         periodLabel: String,
         lookbackHours: Int,
         includeOnlyPinned: Bool,
-        sweepLiveWebViews: Bool = true
+        sweepLiveWebViews: Bool = true,
+        explicitAccounts: Bool = false
     ) async -> DigestReport {
         isRunning = true
         defer {
@@ -61,7 +63,27 @@ final class DigestManager: ObservableObject {
             statusText = ""
         }
 
-        let targetAccounts = accounts.filter(\.includeInDigest)
+        let targetAccounts = explicitAccounts ? accounts : accounts.filter(\.includeInDigest)
+        guard !targetAccounts.isEmpty else {
+            let empty = DigestReport(
+                title: "Bản tin \(periodLabel)",
+                generatedAt: Date(),
+                periodLabel: periodLabel,
+                engineUsed: "Offline",
+                redactedForCloud: false,
+                messageCount: 0,
+                accountNames: [],
+                headline: "Chưa có tài khoản nào được bật trong Watchlist",
+                executiveSummary: "Hãy tick chọn ít nhất 1 tài khoản trong Watchlist hoặc bấm nút ✨ bên cạnh từng tài khoản.",
+                threadSummaries: [],
+                actionItems: [],
+                risks: [],
+                collectedLinks: [],
+                suggestedReplies: [],
+                rawMarkdown: ""
+            )
+            return empty
+        }
         var capturedCount = 0
 
         if sweepLiveWebViews {
@@ -98,7 +120,13 @@ final class DigestManager: ObservableObject {
             }
         }
 
-        statusText = "Đang phân tích bằng AI (\(aiSettings.preferredMode.rawValue))…"
+        // Respect per-account AI engine override when summarizing a single account!
+        var effectiveSettings = aiSettings
+        if targetAccounts.count == 1, let overrideMode = targetAccounts[0].preferredAIMode {
+            effectiveSettings.preferredMode = overrideMode
+        }
+
+        statusText = "Đang phân tích bằng \(effectiveSettings.preferredMode.rawValue)…"
         let since = Date().addingTimeInterval(-Double(lookbackHours) * 3600)
         var msgs = DatabaseStore.shared.fetchMessages(accountIDs: targetAccounts.map(\.id), since: since, limit: 400)
 
@@ -115,7 +143,7 @@ final class DigestManager: ObservableObject {
         let report = await AIEngine.generateDigest(
             messages: msgs,
             periodLabel: periodLabel,
-            settings: aiSettings,
+            settings: effectiveSettings,
             allAccountsAllowCloud: allAllowCloud,
             accountScopeLabel: scopeLabel
         )

@@ -10,6 +10,9 @@ final class BriefingViewModel: ObservableObject {
     @Published var showAddSchedule: Bool = false
     @Published var opsPushResult: String?
     @Published var deleteReportCandidate: DigestReport?
+    @Published var expandedActionIDs: Set<UUID> = []
+    @Published var expandedRiskIDs: Set<UUID> = []
+    @Published var expandedThreadIDs: Set<UUID> = []
 }
 
 final class ScheduleEditorModel: ObservableObject {
@@ -64,12 +67,34 @@ struct BriefingView: View {
             )
 
             ScrollView {
-                if let report = app.digest.selectedReport {
-                    reportDetail(report)
-                        .padding(20)
-                } else {
-                    emptyBriefingState
-                        .padding(40)
+                VStack(alignment: .leading, spacing: 14) {
+                    if app.digest.isRunning {
+                        HStack(spacing: 10) {
+                            ProgressView().scaleEffect(0.8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("GODA AI đang xử lý…")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundColor(GodaTheme.navy)
+                                Text(app.digest.statusText.isEmpty ? "Đang quét hội thoại và phân tích…" : app.digest.statusText)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(14)
+                        .background(GodaTheme.goldTint, in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(GodaTheme.gold, lineWidth: 1.5))
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
+                    }
+
+                    if let report = app.digest.selectedReport {
+                        reportDetail(report)
+                            .padding(20)
+                    } else if !app.digest.isRunning {
+                        emptyBriefingState
+                            .padding(40)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -144,29 +169,68 @@ struct BriefingView: View {
             Toggle("Chỉ lấy nhóm/mail đã ghim", isOn: $vm.includeOnlyPinned)
                 .font(.caption)
 
-            let engineBadge = app.config.aiSettings.preferredMode.rawValue
-            HStack(spacing: 4) {
-                Image(systemName: app.config.aiSettings.preferredMode.isCloud ? "cloud.fill" : "desktopcomputer")
-                    .font(.system(size: 10))
-                Text("Engine: \(engineBadge)")
-                    .font(.system(size: 11, weight: .medium))
+            // Per-account AI engine picker when a single account chip is selected!
+            if let sid = vm.selectedScopeAccountID,
+               let acc = app.config.accounts.first(where: { $0.id == sid }) {
+                HStack(spacing: 6) {
+                    Image(systemName: (acc.preferredAIMode ?? app.config.aiSettings.preferredMode).isCloud ? "cloud.fill" : "desktopcomputer")
+                        .font(.system(size: 10))
+                        .foregroundColor((acc.preferredAIMode ?? app.config.aiSettings.preferredMode).isCloud ? .orange : .green)
+                    Text("AI cho \(acc.name):")
+                        .font(.system(size: 11, weight: .semibold))
+                    Picker("", selection: Binding<String>(
+                        get: { acc.preferredAIMode?.rawValue ?? "__DEFAULT__" },
+                        set: { val in
+                            var copy = acc
+                            if val == "__DEFAULT__" {
+                                copy.preferredAIMode = nil
+                            } else if let mode = AIProviderMode(rawValue: val) {
+                                copy.preferredAIMode = mode
+                                if mode.isCloud && !copy.allowCloudAI {
+                                    copy.allowCloudAI = true
+                                    app.showToast("Đã bật Cloud OK cho \(acc.name) (\(mode.rawValue))")
+                                }
+                            }
+                            app.updateAccount(copy)
+                        }
+                    )) {
+                        Text("Theo mặc định chung").tag("__DEFAULT__")
+                        ForEach(AIProviderMode.allCases) { m in
+                            Text(m.rawValue).tag(m.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.mini)
+                }
+            } else {
+                let engineBadge = app.config.aiSettings.preferredMode.rawValue
+                HStack(spacing: 4) {
+                    Image(systemName: app.config.aiSettings.preferredMode.isCloud ? "cloud.fill" : "desktopcomputer")
+                        .font(.system(size: 10))
+                    Text("Engine chung: \(engineBadge)")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundColor(app.config.aiSettings.preferredMode.isCloud ? .orange : .green)
             }
-            .foregroundColor(app.config.aiSettings.preferredMode.isCloud ? .orange : .green)
 
             Button {
+                let accountsSnapshot = targetAccounts
+                let isSingleExplicit = (vm.selectedScopeAccountID != nil)
+                let label = isSingleExplicit
+                    ? "\(scopeTitle) • \(vm.lookbackHours <= 24 ? "\(vm.lookbackHours)h" : "\(vm.lookbackHours / 24) ngày")"
+                    : "Tất cả • \(vm.lookbackHours <= 24 ? "\(vm.lookbackHours)h" : "\(vm.lookbackHours / 24) ngày")"
+                app.showToast("Đang bắt đầu tóm tắt \(scopeTitle)…")
                 Task {
-                    let label = vm.selectedScopeAccountID == nil
-                        ? "Tất cả • \(vm.lookbackHours <= 24 ? "\(vm.lookbackHours)h" : "\(vm.lookbackHours / 24) ngày")"
-                        : "\(scopeTitle) • \(vm.lookbackHours <= 24 ? "\(vm.lookbackHours)h" : "\(vm.lookbackHours / 24) ngày")"
                     _ = await app.digest.runDigest(
-                        accounts: targetAccounts,
+                        accounts: accountsSnapshot,
                         watchedThreads: app.config.watchedThreads,
                         pool: app.pool,
                         aiSettings: app.config.aiSettings,
                         periodLabel: label,
                         lookbackHours: vm.lookbackHours,
                         includeOnlyPinned: vm.includeOnlyPinned,
-                        sweepLiveWebViews: true
+                        sweepLiveWebViews: true,
+                        explicitAccounts: isSingleExplicit
                     )
                 }
             } label: {
@@ -249,6 +313,7 @@ struct BriefingView: View {
 
                         Button {
                             vm.selectedScopeAccountID = acc.id
+                            app.showToast("Đang bắt đầu tóm tắt riêng \(acc.name)…")
                             Task {
                                 _ = await app.digest.runDigest(
                                     accounts: [acc],
@@ -258,7 +323,8 @@ struct BriefingView: View {
                                     periodLabel: "\(acc.name) • \(vm.lookbackHours <= 24 ? "\(vm.lookbackHours)h" : "\(vm.lookbackHours / 24) ngày")",
                                     lookbackHours: vm.lookbackHours,
                                     includeOnlyPinned: vm.includeOnlyPinned,
-                                    sweepLiveWebViews: true
+                                    sweepLiveWebViews: true,
+                                    explicitAccounts: true
                                 )
                             }
                         } label: {
@@ -503,28 +569,84 @@ struct BriefingView: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1E40AF").opacity(0.22)))
 
             if !report.actionItems.isEmpty {
-                sectionCard(title: "Việc cần xử lý (\(report.actionItems.count))", icon: "checklist", tint: Color(hex: "#1E40AF")) {
+                sectionCard(title: "Việc cần xử lý (\(report.actionItems.count)) — bấm để xem chi tiết & mở nguồn", icon: "checklist", tint: Color(hex: "#1E40AF")) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(report.actionItems) { item in
-                            HStack(alignment: .top, spacing: 8) {
-                                Circle()
-                                    .fill(item.priority == "high" ? Color.red : (item.priority == "medium" ? Color.orange : Color.blue))
-                                    .frame(width: 8, height: 8)
-                                    .padding(.top, 5)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.title)
-                                        .font(.system(size: 13, weight: .medium))
-                                    HStack(spacing: 8) {
-                                        Text("\(item.accountName) › \(item.sourceThread)")
-                                        Text("• \(item.owner)")
-                                        if let due = item.dueDate {
-                                            Text("• Hạn: \(due)").foregroundColor(.red).fontWeight(.semibold)
+                            let expanded = vm.expandedActionIDs.contains(item.id)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Button {
+                                    if expanded { vm.expandedActionIDs.remove(item.id) }
+                                    else { vm.expandedActionIDs.insert(item.id) }
+                                } label: {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Circle()
+                                            .fill(item.priority == "high" ? Color.red : (item.priority == "medium" ? GodaTheme.gold : Color.blue))
+                                            .frame(width: 8, height: 8)
+                                            .padding(.top, 5)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.title)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(.primary)
+                                                .multilineTextAlignment(.leading)
+                                            HStack(spacing: 8) {
+                                                Text("\(item.accountName) › \(item.sourceThread)")
+                                                Text("• \(item.owner)")
+                                                if let due = item.dueDate {
+                                                    Text("• Hạn: \(due)").foregroundColor(.red).fontWeight(.semibold)
+                                                }
+                                            }
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if expanded {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        if let excerpt = findSourceExcerpt(for: item.sourceThread, keyword: item.title, report: report) {
+                                            Text("Trích từ tin gốc:")
+                                                .font(.caption2.bold())
+                                                .foregroundColor(GodaTheme.goldText)
+                                            Text(excerpt)
+                                                .font(.caption)
+                                                .foregroundColor(.primary.opacity(0.88))
+                                                .textSelection(.enabled)
+                                        }
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                app.jumpToSource(
+                                                    accountName: item.accountName,
+                                                    fallbackAccountNames: report.accountNames,
+                                                    threadTitle: item.sourceThread,
+                                                    searchHint: item.searchHint ?? item.sourceThread
+                                                )
+                                            } label: {
+                                                Label("Mở trong \(report.accountNames.first ?? item.accountName)", systemImage: "arrow.up.right.square.fill")
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .tint(GodaTheme.royalBlue)
+                                            .controlSize(.small)
+
+                                            Button("Copy tiêu đề") {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(item.title, forType: .string)
+                                                app.showToast("Đã copy đầu việc")
+                                            }
+                                            .controlSize(.small)
                                         }
                                     }
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(GodaTheme.goldTint, in: RoundedRectangle(cornerRadius: 8))
                                 }
                             }
+                            if item.id != report.actionItems.last?.id { Divider().opacity(0.5) }
                         }
                     }
                 }
@@ -534,13 +656,25 @@ struct BriefingView: View {
                 sectionCard(title: "Rủi ro / Điểm nghẽn (\(report.risks.count))", icon: "exclamationmark.triangle.fill", tint: .orange) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(report.risks) { rk in
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(rk.title).font(.system(size: 13, weight: .semibold))
                                     Spacer()
-                                    Text(rk.sourceThread).font(.caption).foregroundColor(.secondary)
+                                    Button {
+                                        app.jumpToSource(
+                                            accountName: report.accountNames.first ?? "",
+                                            fallbackAccountNames: report.accountNames,
+                                            threadTitle: rk.sourceThread
+                                        )
+                                    } label: {
+                                        Label("Mở nguồn", systemImage: "arrow.up.right")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
                                 }
-                                Text(rk.detail).font(.caption).foregroundColor(.secondary)
+                                Text(rk.detail).font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                                Text(rk.sourceThread).font(.caption2).foregroundColor(.secondary)
                             }
                         }
                     }
@@ -548,10 +682,10 @@ struct BriefingView: View {
             }
 
             if !report.threadSummaries.isEmpty {
-                sectionCard(title: "Chi tiết theo nhóm / hộp thư (\(report.threadSummaries.count))", icon: "tray.full.fill", tint: Color(hex: "#132248")) {
+                sectionCard(title: "Chi tiết theo nhóm / hộp thư (\(report.threadSummaries.count))", icon: "tray.full.fill", tint: GodaTheme.navy) {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(report.threadSummaries) { t in
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 HStack {
                                     Text("\(t.accountName) — \(t.threadTitle)")
                                         .font(.system(size: 13, weight: .semibold))
@@ -564,11 +698,25 @@ struct BriefingView: View {
                                             .background(Color.red, in: Capsule())
                                     }
                                     Spacer()
-                                    Text("\(t.messageCount) tin").font(.caption2).foregroundColor(.secondary)
+                                    Button {
+                                        app.jumpToSource(
+                                            accountName: t.accountName,
+                                            fallbackAccountNames: report.accountNames,
+                                            threadTitle: t.threadTitle
+                                        )
+                                    } label: {
+                                        Label("Mở đích", systemImage: "arrow.up.right.square")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    if t.messageCount > 0 {
+                                        Text("\(t.messageCount) tin").font(.caption2).foregroundColor(.secondary)
+                                    }
                                 }
-                                Text(t.tldr).font(.system(size: 12.5)).foregroundColor(.primary.opacity(0.9))
+                                Text(t.tldr).font(.system(size: 12.5)).foregroundColor(.primary.opacity(0.9)).textSelection(.enabled)
                                 ForEach(t.keyPoints, id: \.self) { kp in
-                                    Text("• \(kp)").font(.caption).foregroundColor(.secondary)
+                                    Text("• \(kp)").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
                                 }
                             }
                             if t.id != report.threadSummaries.last?.id { Divider() }
@@ -648,6 +796,19 @@ struct BriefingView: View {
                 .font(.callout)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func findSourceExcerpt(for sourceThread: String, keyword: String, report: DigestReport) -> String? {
+        let msgs = DatabaseStore.shared.fetchMessages(since: report.generatedAt.addingTimeInterval(-7 * 86_400), limit: 300)
+        let needleThread = sourceThread.lowercased()
+        if let exact = msgs.first(where: { $0.threadTitle.lowercased().contains(needleThread) || $0.content.lowercased().contains(needleThread.prefix(28)) }) {
+            return "\(exact.sender): \(String(exact.content.prefix(360)))"
+        }
+        let tokens = keyword.lowercased().split(separator: " ").filter { $0.count >= 4 }.prefix(3)
+        if let fuzzy = msgs.first(where: { m in tokens.contains(where: { m.content.lowercased().contains($0) }) }) {
+            return "\(fuzzy.sender): \(String(fuzzy.content.prefix(360)))"
+        }
+        return nil
     }
 
     private func scanAllAccountGroups() async {
