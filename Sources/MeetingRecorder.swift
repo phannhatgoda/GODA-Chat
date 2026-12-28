@@ -38,7 +38,8 @@ private final class MeetingWavMixer: @unchecked Sendable {
     private var lastMicLevel: Float = 0
     private var lastSysLevel: Float = 0
 
-    var onMixedPCM: (([Float]) -> Void)?
+    /// Called OUTSIDE `lock` with clean 16 kHz mono Float32 Mic samples (instant, zero mixer delay!)
+    var onMic16k: (([Float]) -> Void)?
 
     func startFile(at url: URL, mixSystemAudio: Bool) throws {
         lock.lock()
@@ -77,13 +78,26 @@ private final class MeetingWavMixer: @unchecked Sendable {
 
     func appendMic(_ samples: UnsafePointer<Float>, count: Int, inputSampleRate: Double) {
         guard count > 0, inputSampleRate > 0 else { return }
+        var resampledCopy: [Float] = []
+        var callback: (([Float]) -> Void)?
+
         lock.lock()
-        defer { lock.unlock() }
-        guard fileHandle != nil else { return }
+        guard fileHandle != nil else {
+            lock.unlock()
+            return
+        }
         let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &micFracPos)
         lastMicLevel = max(lastMicLevel, Self.computeLevel(resampled))
         micFIFO.append(contentsOf: resampled)
         flushAvailableLocked()
+        resampledCopy = resampled
+        callback = onMic16k
+        lock.unlock()
+
+        // Fire Speech feed OUTSIDE lock so audio writer never blocks Speech and vice versa!
+        if !resampledCopy.isEmpty {
+            callback?(resampledCopy)
+        }
     }
 
     func appendSystem(_ samples: UnsafePointer<Float>, count: Int, inputSampleRate: Double) {
@@ -111,15 +125,13 @@ private final class MeetingWavMixer: @unchecked Sendable {
         if common > 0 {
             var mixed = [Float](repeating: 0, count: common)
             for i in 0..<common {
-                // Soft mix so both voices stay natural without clipping
-                mixed[i] = max(-1.0, min(1.0, micFIFO[i] * 0.92 + sysFIFO[i] * 0.92))
+                mixed[i] = max(-1.0, min(1.0, micFIFO[i] * 0.90 + sysFIFO[i] * 0.90))
             }
             micFIFO.removeFirst(common)
             sysFIFO.removeFirst(common)
             writeChunkLocked(mixed)
         }
 
-        // ScreenCaptureKit may skip emitting audio during total silence — keep latency tight (< 250ms)
         let maxLag = 4000 // 0.25s at 16 kHz
         if micFIFO.count > maxLag {
             let drainCount = micFIFO.count - 1600
@@ -146,20 +158,18 @@ private final class MeetingWavMixer: @unchecked Sendable {
             fh.write(Data(raw))
             dataBytes = dataBytes &+ UInt32(raw.count)
         }
-        onMixedPCM?(samples)
     }
 
     func finish() {
         lock.lock()
         defer { lock.unlock() }
-        // Flush any remaining tail
         if !micFIFO.isEmpty || !sysFIFO.isEmpty {
             let total = max(micFIFO.count, sysFIFO.count)
             var tail = [Float](repeating: 0, count: total)
             for i in 0..<total {
                 let m = i < micFIFO.count ? micFIFO[i] : 0
                 let s = i < sysFIFO.count ? sysFIFO[i] : 0
-                tail[i] = max(-1.0, min(1.0, m * 0.92 + s * 0.92))
+                tail[i] = max(-1.0, min(1.0, m * 0.90 + s * 0.90))
             }
             micFIFO.removeAll()
             sysFIFO.removeAll()
@@ -208,7 +218,7 @@ private final class MeetingWavMixer: @unchecked Sendable {
         for s in samples { sum += s * s }
         let rms = sqrt(sum / Float(samples.count))
         let db = 20 * log10(max(rms, 0.00001))
-        return max(0, min(1, (db + 55) / 55))
+        return max(0, min(1, (db + 60) / 52))
     }
 
     private static func makeWavHeader(sampleRate: UInt32, channels: UInt16, bitsPerSample: UInt16, dataSize: UInt32) -> Data {
@@ -237,7 +247,74 @@ private final class MeetingWavMixer: @unchecked Sendable {
     }
 }
 
-// MARK: - System Audio Capture via ScreenCaptureKit (captures remote caller without touching Bluetooth!)
+// MARK: - Thread-safe Live Speech Feeder (matches SFSpeechAudioBufferRecognitionRequest.nativeAudioFormat: 16kHz Int16 mono!)
+
+private final class SpeechBufferFeeder: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.goda.chat.speechfeed")
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private let int16Format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+    private var pendingSamples: [Int16] = []
+    private let chunkThreshold = 1600 // 100 ms chunks at 16 kHz — ideal for Apple Speech!
+
+    func setRequest(_ req: SFSpeechAudioBufferRecognitionRequest?) {
+        queue.sync {
+            self.request = req
+            self.pendingSamples.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func feed(floatSamples: [Float]) {
+        guard !floatSamples.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self, let req = self.request else { return }
+            self.pendingSamples.reserveCapacity(self.pendingSamples.count + floatSamples.count)
+            for s in floatSamples {
+                let clamped = max(-1.0, min(1.0, s))
+                self.pendingSamples.append(Int16(clamped * 32767.0))
+            }
+            guard self.pendingSamples.count >= self.chunkThreshold else { return }
+            let count = AVAudioFrameCount(self.pendingSamples.count)
+            guard let buf = AVAudioPCMBuffer(pcmFormat: self.int16Format, frameCapacity: count),
+                  let dst = buf.int16ChannelData?[0] else {
+                self.pendingSamples.removeAll(keepingCapacity: true)
+                return
+            }
+            buf.frameLength = count
+            self.pendingSamples.withUnsafeBufferPointer { bp in
+                if let base = bp.baseAddress {
+                    dst.update(from: base, count: self.pendingSamples.count)
+                }
+            }
+            self.pendingSamples.removeAll(keepingCapacity: true)
+            req.append(buf)
+        }
+    }
+
+    func endAndClear() {
+        queue.sync {
+            if let req = self.request {
+                if !self.pendingSamples.isEmpty {
+                    let count = AVAudioFrameCount(self.pendingSamples.count)
+                    if let buf = AVAudioPCMBuffer(pcmFormat: self.int16Format, frameCapacity: count),
+                       let dst = buf.int16ChannelData?[0] {
+                        buf.frameLength = count
+                        self.pendingSamples.withUnsafeBufferPointer { bp in
+                            if let base = bp.baseAddress {
+                                dst.update(from: base, count: self.pendingSamples.count)
+                            }
+                        }
+                        req.append(buf)
+                    }
+                    self.pendingSamples.removeAll()
+                }
+                req.endAudio()
+            }
+            self.request = nil
+        }
+    }
+}
+
+// MARK: - System Audio Capture via ScreenCaptureKit
 
 private final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private var stream: SCStream?
@@ -373,7 +450,7 @@ private final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelega
     }
 }
 
-// MARK: - Input-only Mic Capture via AVCaptureSession (NO AVAudioEngine duplex IOProc → zero Bluetooth dinosaur voice!)
+// MARK: - Input-only Mic Capture via AVCaptureSession
 
 private final class MicCaptureDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let mixer: MeetingWavMixer
@@ -524,12 +601,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
     // Audio source controls (fixes Bluetooth HFP dinosaur distortion!)
     @Published var availableInputs: [AudioInputOption] = []
-    @Published var selectedInputUID: String = "" // "" = System default
+    @Published var selectedInputUID: String = "" // "" = Tự động (ưu tiên tránh Bluetooth)
+    @Published var autoAvoidBluetoothMic: Bool = true
+    @Published var activeMicLabel: String = ""
+    @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
     @Published var isSystemAudioActive: Bool = false
 
     private var timer: Timer?
     private let wavMixer = MeetingWavMixer()
+    private let speechFeeder = SpeechBufferFeeder()
     private var captureSession: AVCaptureSession?
     private var micDelegate: MicCaptureDelegate?
     private let micQueue = DispatchQueue(label: "com.goda.chat.miccapture")
@@ -538,7 +619,6 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
-    private var speechFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
     private var committedPrefixLength: Int = 0
     private var activeSegmentID: UUID?
     private var usedOnDeviceFallback: Bool = false
@@ -553,8 +633,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         refreshInputDevices()
     }
 
+    /// Correctly resolves Bluetooth status even when `selectedInputUID == ""` (system default)!
     var isSelectedInputBluetooth: Bool {
-        if let chosen = availableInputs.first(where: { $0.id == selectedInputUID }) {
+        if !selectedInputUID.isEmpty,
+           let chosen = availableInputs.first(where: { $0.id == selectedInputUID }) {
             return chosen.isBluetooth
         }
         if let def = AVCaptureDevice.default(for: .audio) {
@@ -563,16 +645,14 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return false
     }
 
-    var recommendedBuiltInMic: AudioInputOption? {
-        availableInputs.first(where: { $0.isBuiltIn && !$0.isBluetooth })
+    var systemDefaultBluetoothName: String? {
+        guard let def = AVCaptureDevice.default(for: .audio),
+              Self.isDeviceBluetooth(uniqueID: def.uniqueID) else { return nil }
+        return def.localizedName
     }
 
-    var currentEffectiveMicName: String {
-        if !selectedInputUID.isEmpty,
-           let match = availableInputs.first(where: { $0.id == selectedInputUID }) {
-            return match.name
-        }
-        return AVCaptureDevice.default(for: .audio)?.localizedName ?? "Micro mặc định"
+    var recommendedBuiltInMic: AudioInputOption? {
+        availableInputs.first(where: { $0.isBuiltIn && !$0.isBluetooth })
     }
 
     func refreshInputDevices() {
@@ -582,7 +662,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             position: .unspecified
         )
         var options: [AudioInputOption] = [
-            AudioInputOption(id: "", name: "Mặc định hệ thống", isBluetooth: false, isBuiltIn: false)
+            AudioInputOption(id: "", name: "Tự động (bảo vệ tai nghe BT)", isBluetooth: false, isBuiltIn: false)
         ]
         for dev in disc.devices {
             let bt = Self.isDeviceBluetooth(uniqueID: dev.uniqueID)
@@ -624,8 +704,23 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
     }
 
-    /// Uses input-only `AVCaptureSession` (NEVER creates `AVAudioEngine.outputNode`!)
-    /// plus optional `ScreenCaptureKit` system audio → ZERO Bluetooth HFP rate-mismatch distortion!
+    /// Resolves mic device, automatically switching away from Bluetooth HFP/SCO earbuds to MacBook Built-in Mic
+    /// when `autoAvoidBluetoothMic == true` so GODA Chat NEVER causes dinosaur distortion on live calls!
+    private func resolveMicDevice() -> (device: AVCaptureDevice?, bypassedBluetoothName: String?) {
+        if !selectedInputUID.isEmpty {
+            return (AVCaptureDevice(uniqueID: selectedInputUID), nil)
+        }
+        guard let def = AVCaptureDevice.default(for: .audio) else {
+            return (nil, nil)
+        }
+        if autoAvoidBluetoothMic && Self.isDeviceBluetooth(uniqueID: def.uniqueID),
+           let builtIn = recommendedBuiltInMic,
+           let builtInDev = AVCaptureDevice(uniqueID: builtIn.id) {
+            return (builtInDev, def.localizedName)
+        }
+        return (def, nil)
+    }
+
     private func beginCapturePipeline(enableLiveSpeech: Bool, requireOnDevice: Bool) async {
         await stopInternalPipeline()
 
@@ -640,41 +735,28 @@ final class MeetingRecorder: NSObject, ObservableObject {
             return
         }
 
-        // Resolve mic device (explicit user pick or default)
-        let micDevice: AVCaptureDevice? = {
-            if !selectedInputUID.isEmpty {
-                return AVCaptureDevice(uniqueID: selectedInputUID)
-            }
-            return AVCaptureDevice.default(for: .audio)
-        }()
-
-        guard let micDevice else {
+        let resolved = resolveMicDevice()
+        guard let micDevice = resolved.device else {
             statusText = "Không tìm thấy Micro đầu vào. Hãy kiểm tra Cài đặt hệ thống › Âm thanh."
             wavMixer.finish()
             return
         }
+        self.didAutoBypassBluetooth = (resolved.bypassedBluetoothName != nil)
+        self.activeMicLabel = micDevice.localizedName
 
-        // Setup live Speech recognition fed from clean 16 kHz mono PCM mixed buffer
+        // Setup live Speech feeder using exact Int16 16kHz mono nativeAudioFormat!
         if enableLiveSpeech, let recognizer = speechRecognizer, recognizer.isAvailable {
             setupLiveSpeech(recognizer: recognizer, requireOnDevice: requireOnDevice)
+        } else {
+            speechFeeder.setRequest(nil)
         }
 
-        let fmt = self.speechFormat
-        wavMixer.onMixedPCM = { [weak self] samples in
-            guard let self, let req = self.recognitionRequest, !samples.isEmpty else { return }
-            let count = AVAudioFrameCount(samples.count)
-            guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: count),
-                  let ch0 = buf.floatChannelData?[0] else { return }
-            buf.frameLength = count
-            samples.withUnsafeBufferPointer { bp in
-                if let base = bp.baseAddress {
-                    ch0.update(from: base, count: samples.count)
-                }
-            }
-            req.append(buf)
+        let feeder = self.speechFeeder
+        wavMixer.onMic16k = { samples in
+            feeder.feed(floatSamples: samples)
         }
 
-        // 1) Start input-only AVCaptureSession (does NOT touch Bluetooth output profile!)
+        // 1) Start input-only AVCaptureSession
         let session = AVCaptureSession()
         do {
             let input = try AVCaptureDeviceInput(device: micDevice)
@@ -686,7 +768,6 @@ final class MeetingRecorder: NSObject, ObservableObject {
             session.addInput(input)
 
             let output = AVCaptureAudioDataOutput()
-            // Leave audioSettings = nil so CoreAudio delivers the device's TRUE native format (zero renegotiation!)
             let delegate = MicCaptureDelegate(mixer: wavMixer)
             output.setSampleBufferDelegate(delegate, queue: micQueue)
             guard session.canAddOutput(output) else {
@@ -725,7 +806,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 sysStarted = true
             } catch {
                 wavMixer.disableSystemAudioMixing()
-                sysNote = " • chưa thu tiếng hệ thống (cấp quyền Ghi màn hình cho GODA Chat)"
+                sysNote = " • chưa thu loa hệ thống (cấp quyền Ghi màn hình)"
             }
         }
         self.isSystemAudioActive = sysStarted
@@ -737,10 +818,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.activeSegmentID = nil
         self.isRecording = true
 
-        let modeDesc = sysStarted ? "Micro + Loa cuộc gọi" : micDevice.localizedName
+        let btNote = resolved.bypassedBluetoothName.map { " • tránh xung đột BT \($0)" } ?? ""
+        let modeDesc = sysStarted ? "\(micDevice.localizedName) + Loa" : micDevice.localizedName
         self.statusText = enableLiveSpeech
-            ? "Đang ghi âm (\(modeDesc)) — lắng nghe tiếng Việt…\(sysNote)"
-            : "Đang ghi âm (\(modeDesc))…\(sysNote)"
+            ? "Đang ghi (\(modeDesc)) — lắng nghe tiếng Việt…\(btNote)\(sysNote)"
+            : "Đang ghi (\(modeDesc))…\(btNote)\(sysNote)"
 
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -760,6 +842,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             req.requiresOnDeviceRecognition = true
         }
         self.recognitionRequest = req
+        self.speechFeeder.setRequest(req)
         self.usedOnDeviceFallback = !requireOnDevice
 
         self.recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, err in
@@ -769,8 +852,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     let full = result.bestTranscription.formattedString
                     self.liveTranscript = full
                     self.updateRealtimeSegments(from: full, isFinal: result.isFinal)
-                    let src = self.isSystemAudioActive ? "Micro + Loa cuộc gọi" : "Micro"
-                    self.statusText = "Đang ghi âm (\(src)) & chép lời trực tiếp (vi-VN)…"
+                    let src = self.isSystemAudioActive ? "\(self.activeMicLabel) + Loa" : self.activeMicLabel
+                    self.statusText = "Đang ghi (\(src)) & chép lời trực tiếp (vi-VN)…"
                 }
                 if let err {
                     let nsErr = err as NSError
@@ -778,7 +861,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         self.usedOnDeviceFallback = true
                         self.restartRecognitionOnlineOnly()
                     } else if self.isRecording {
-                        self.statusText = "Đang ghi âm file WAV (nhận dạng trực tiếp tạm dừng: \(nsErr.localizedDescription))"
+                        self.statusText = "Đang ghi WAV (Speech báo: \(nsErr.localizedDescription))"
                     }
                 }
             }
@@ -786,7 +869,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     private func restartRecognitionOnlineOnly() {
-        recognitionRequest?.endAudio()
+        speechFeeder.endAndClear()
         recognitionTask?.cancel()
         recognitionRequest = nil
         recognitionTask = nil
@@ -797,7 +880,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
         req.requiresOnDeviceRecognition = false
         req.taskHint = .dictation
         self.recognitionRequest = req
-        self.statusText = "Đang ghi âm — chuyển sang Apple Speech (vi-VN)…"
+        self.speechFeeder.setRequest(req)
+        self.statusText = "Đang ghi — chuyển sang Apple Speech (vi-VN)…"
 
         self.recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, err in
             Task { @MainActor in
@@ -806,20 +890,20 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     let full = result.bestTranscription.formattedString
                     self.liveTranscript = full
                     self.updateRealtimeSegments(from: full, isFinal: result.isFinal)
-                    let src = self.isSystemAudioActive ? "Micro + Loa cuộc gọi" : "Micro"
-                    self.statusText = "Đang ghi âm (\(src)) & chép lời trực tiếp (vi-VN)…"
+                    let src = self.isSystemAudioActive ? "\(self.activeMicLabel) + Loa" : self.activeMicLabel
+                    self.statusText = "Đang ghi (\(src)) & chép lời trực tiếp (vi-VN)…"
                 }
                 if let err, self.isRecording {
-                    self.statusText = "Đang ghi âm file WAV (Speech báo: \(err.localizedDescription))"
+                    self.statusText = "Đang ghi WAV (Speech báo: \(err.localizedDescription))"
                 }
             }
         }
     }
 
-    private func stopInternalPipeline() async {
+    private func stopSyncCapture() {
         timer?.invalidate()
         timer = nil
-        wavMixer.onMixedPCM = nil
+        wavMixer.onMic16k = nil
 
         if let session = captureSession {
             session.stopRunning()
@@ -827,18 +911,23 @@ final class MeetingRecorder: NSObject, ObservableObject {
         captureSession = nil
         micDelegate = nil
 
+        speechFeeder.endAndClear()
+        recognitionTask?.cancel()
+        recognitionRequest = nil
+        recognitionTask = nil
+
+        // Always flush WAV header synchronously so file is immediately valid!
+        wavMixer.finish()
+    }
+
+    private func stopInternalPipeline() async {
+        stopSyncCapture()
         if let grabber = systemGrabber {
             await grabber.stop()
         }
         systemGrabber = nil
         isSystemAudioActive = false
-
-        wavMixer.finish()
-
-        recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
-        recognitionRequest = nil
-        recognitionTask = nil
+        didAutoBypassBluetooth = false
     }
 
     private func updateRealtimeSegments(from fullText: String, isFinal: Bool) {
@@ -893,10 +982,15 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let savedURL = lastAudioURL
         isRecording = false
         audioLevel = 0
-        statusText = "Đã dừng & lưu bản ghi (\(formatDuration(dur)))"
-        Task { @MainActor in
-            await self.stopInternalPipeline()
+        stopSyncCapture()
+        let grabber = systemGrabber
+        systemGrabber = nil
+        isSystemAudioActive = false
+        didAutoBypassBluetooth = false
+        if let grabber {
+            Task { await grabber.stop() }
         }
+        statusText = "Đã dừng & lưu bản ghi (\(formatDuration(dur)))"
         return (savedURL, dur, savedText)
     }
 
