@@ -35,6 +35,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 final class SettingsViewModel: ObservableObject {
     @Published var section: SettingsSection = .general
     @Published var geminiKeyInput = ""
+    @Published var deepgramKeyInput = ""
     @Published var groqKeyInput = ""
     @Published var anthropicKeyInput = ""
     @Published var openAIKeyInput = ""
@@ -445,6 +446,18 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Từ điển tên riêng / nhân sự / dự án (phân tách bằng dấu phẩy)")
+                            .font(.caption.bold())
+                        TextField("vd: GODA, Nhật, Thùy Dương, FPT Chat, Agent, KPI", text: $app.config.aiSettings.godaMitGlossary)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .onChange(of: app.config.aiSettings.godaMitGlossary) { _, _ in app.saveConfig() }
+                        Text("Giúp Deepgram Diarize, Gemini Audio và AI viết biên bản giữ đúng chính tả tên người & dự án.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+
                     Toggle("Tự gộp biên bản GODA MiT vào phân tích tổng hợp của GODA AI", isOn: $app.config.aiSettings.includeMeetingsInGodaAI)
                         .font(.caption)
                         .onChange(of: app.config.aiSettings.includeMeetingsInGodaAI) { _, _ in app.saveConfig() }
@@ -478,6 +491,7 @@ struct SettingsView: View {
                     keyRow(label: "Groq", keyType: .groqAPIKey, input: $vm.groqKeyInput, model: $app.config.aiSettings.groqModel)
                     keyRow(label: "Anthropic Claude", keyType: .anthropicAPIKey, input: $vm.anthropicKeyInput, model: $app.config.aiSettings.anthropicModel)
                     keyRow(label: "OpenAI / Tương thích", keyType: .openAIAPIKey, input: $vm.openAIKeyInput, model: $app.config.aiSettings.openAIModel)
+                    keyRow(label: "Deepgram (Đa người nói)", keyType: .deepgramAPIKey, input: $vm.deepgramKeyInput, model: $app.config.aiSettings.deepgramModel)
                     HStack {
                         Text("Base URL:").font(.caption)
                         TextField("https://api.openai.com/v1", text: $app.config.aiSettings.openAIBaseURL)

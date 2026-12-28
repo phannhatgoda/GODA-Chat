@@ -354,6 +354,7 @@ struct AISettings: Codable, Hashable {
     var anthropicModel: String = "claude-sonnet-4-5"
     var openAIBaseURL: String = "https://api.openai.com/v1"
     var openAIModel: String = "gpt-4o-mini"
+    var deepgramModel: String = "nova-3"
     var retentionDays: Int = 30
     var autoCaptureOnScroll: Bool = true
     var includeMeetingsInGodaAI: Bool = true
@@ -361,6 +362,7 @@ struct AISettings: Codable, Hashable {
     var godaMitDefaultSTTMode: MeetingSTTMode = .appleSpeechLocal
     var godaMitWhisperModelPath: String = ""
     var godaMitAutoDetectMode: CallDetectMode = .suggest
+    var godaMitGlossary: String = ""
     var godaOpsBaseURL: String = ""
 
     init() {}
@@ -382,6 +384,7 @@ struct AISettings: Codable, Hashable {
         anthropicModel = (try? c.decode(String.self, forKey: .anthropicModel)) ?? "claude-sonnet-4-5"
         openAIBaseURL = (try? c.decode(String.self, forKey: .openAIBaseURL)) ?? "https://api.openai.com/v1"
         openAIModel = (try? c.decode(String.self, forKey: .openAIModel)) ?? "gpt-4o-mini"
+        deepgramModel = (try? c.decode(String.self, forKey: .deepgramModel)) ?? "nova-3"
         retentionDays = (try? c.decode(Int.self, forKey: .retentionDays)) ?? 30
         autoCaptureOnScroll = (try? c.decode(Bool.self, forKey: .autoCaptureOnScroll)) ?? true
         includeMeetingsInGodaAI = (try? c.decode(Bool.self, forKey: .includeMeetingsInGodaAI)) ?? true
@@ -389,6 +392,7 @@ struct AISettings: Codable, Hashable {
         godaMitDefaultSTTMode = (try? c.decode(MeetingSTTMode.self, forKey: .godaMitDefaultSTTMode)) ?? .appleSpeechLocal
         godaMitWhisperModelPath = (try? c.decode(String.self, forKey: .godaMitWhisperModelPath)) ?? ""
         godaMitAutoDetectMode = (try? c.decode(CallDetectMode.self, forKey: .godaMitAutoDetectMode)) ?? .suggest
+        godaMitGlossary = (try? c.decode(String.self, forKey: .godaMitGlossary)) ?? ""
         godaOpsBaseURL = (try? c.decode(String.self, forKey: .godaOpsBaseURL)) ?? ""
     }
 }
@@ -435,13 +439,14 @@ enum MeetingTemplate: String, Codable, CaseIterable, Identifiable {
 enum MeetingSTTMode: String, Codable, CaseIterable, Identifiable {
     case appleSpeechLocal = "macOS Speech (Local)"
     case whisperLocal = "Whisper CLI (Local)"
+    case deepgramDiarize = "Deepgram Diarize (Đa người nói)"
     case groqWhisper = "Groq Whisper API (Cloud)"
-    case geminiAudio = "Gemini Audio API (Cloud)"
+    case geminiAudio = "Gemini Audio (Đa người nói)"
 
     var id: String { rawValue }
 
     var isCloud: Bool {
-        self == .groqWhisper || self == .geminiAudio
+        self == .deepgramDiarize || self == .groqWhisper || self == .geminiAudio
     }
 }
 

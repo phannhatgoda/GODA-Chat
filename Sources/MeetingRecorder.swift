@@ -1415,7 +1415,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         var text: String
     }
 
-    static func mergeDiarizedUtterances(_ raw: [DiarizedUtterance], maxGapSeconds: Double = 1.3, maxMergedChars: Int = 260) -> [DiarizedUtterance] {
+    nonisolated static func mergeDiarizedUtterances(_ raw: [DiarizedUtterance], maxGapSeconds: Double = 1.3, maxMergedChars: Int = 260) -> [DiarizedUtterance] {
         let sorted = raw.sorted { $0.start < $1.start }
         var merged: [DiarizedUtterance] = []
         for u in sorted {
@@ -1574,7 +1574,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         url: URL,
         mode: MeetingSTTMode,
         whisperModelPath: String,
-        allowCloud: Bool
+        allowCloud: Bool,
+        deepgramModel: String = "nova-3",
+        geminiModel: String = "gemini-2.5-flash",
+        glossary: String = ""
     ) async -> String? {
         isTranscribing = true
         defer { isTranscribing = false }
@@ -1587,6 +1590,24 @@ final class MeetingRecorder: NSObject, ObservableObject {
         case .whisperLocal:
             statusText = "Đang chép lời bằng whisper-cli (Local)…"
             return await transcribeWithWhisperCLI(audioURL: url, modelPath: whisperModelPath)
+
+        case .deepgramDiarize:
+            guard allowCloud else {
+                statusText = "Bị chặn: Hãy bật 'Cloud OK' cho cuộc họp này trước khi gửi audio lên Deepgram."
+                return nil
+            }
+            let key = KeychainStore.load(.deepgramAPIKey)
+            guard !key.isEmpty else {
+                statusText = "Chưa nhập Deepgram API key trong Cài đặt › GODA AI & Bảo mật."
+                return nil
+            }
+            statusText = "Đang chép lời & tách đa người nói (Deepgram \(deepgramModel))…"
+            return await transcribeWithDeepgramDiarize(
+                audioURL: url,
+                apiKey: key,
+                model: deepgramModel,
+                glossary: glossary
+            )
 
         case .groqWhisper:
             guard allowCloud else {
@@ -1611,8 +1632,13 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 statusText = "Chưa nhập Gemini API key trong Cài đặt › GODA AI & Bảo mật."
                 return nil
             }
-            statusText = "Đang chép lời qua Gemini Audio API…"
-            return await transcribeWithGeminiAudio(audioURL: url, apiKey: key)
+            statusText = "Đang chép lời & tách đa người nói qua Gemini (\(geminiModel))…"
+            return await transcribeWithGeminiAudio(
+                audioURL: url,
+                apiKey: key,
+                model: geminiModel,
+                glossary: glossary
+            )
         }
     }
 
@@ -1749,10 +1775,436 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return text
     }
 
-    private func transcribeWithGeminiAudio(audioURL: URL, apiKey: String) async -> String? {
+    // MARK: - Stage 1 Multi-Speaker Diarization (Deepgram + Gemini + Glossary + Quick Rename)
+
+    struct DetectedSpeaker: Identifiable, Hashable {
+        var id: String { name }
+        let name: String
+        let turnCount: Int
+        let sampleText: String
+    }
+
+    nonisolated static func parseGlossaryTerms(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet(charactersIn: ",;\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 && $0.count <= 48 }
+            .reduce(into: [String]()) { acc, item in
+                if !acc.contains(where: { $0.caseInsensitiveCompare(item) == .orderedSame }) {
+                    acc.append(item)
+                }
+            }
+    }
+
+    nonisolated static func extractSpeakers(from transcript: String) -> [DetectedSpeaker] {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        var samples: [String: String] = [:]
+        for line in transcript.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { continue }
+            let rest = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
+            guard let colon = rest.firstIndex(of: ":") else { continue }
+            let speaker = String(rest[..<colon]).trimmingCharacters(in: .whitespaces)
+            let body = String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard !speaker.isEmpty, speaker.count <= 48 else { continue }
+            if counts[speaker] == nil {
+                order.append(speaker)
+                counts[speaker] = 0
+                samples[speaker] = String(body.prefix(80))
+            }
+            counts[speaker, default: 0] += 1
+        }
+        return order.map {
+            DetectedSpeaker(name: $0, turnCount: counts[$0] ?? 1, sampleText: samples[$0] ?? "")
+        }
+    }
+
+    /// Renames speaker labels strictly on `[MM:SS] Speaker: ...` headers without corrupting message body text.
+    nonisolated static func renameSpeakersInText(_ transcript: String, mapping: [String: String]) -> String {
+        let cleanMap = mapping.reduce(into: [String: String]()) { acc, pair in
+            let k = pair.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty && !v.isEmpty && k != v { acc[k] = v }
+        }
+        guard !cleanMap.isEmpty else { return transcript }
+        return transcript.components(separatedBy: .newlines).map { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { return line }
+            let prefix = String(trimmed[...close])
+            let rest = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
+            guard let colon = rest.firstIndex(of: ":") else { return line }
+            let spk = String(rest[..<colon]).trimmingCharacters(in: .whitespaces)
+            guard let renamed = cleanMap[spk] else { return line }
+            let body = String(rest[rest.index(after: colon)...])
+            return "\(prefix) \(renamed):\(body)"
+        }.joined(separator: "\n")
+    }
+
+    /// Single-pass collision-safe replacement (prevents `Speaker 1 -> Speaker 2` swapping bugs or `Speaker 1` hitting `Speaker 10`).
+    nonisolated static func replaceSpeakerNamesSinglePass(_ text: String, mapping: [String: String]) -> String {
+        let cleanMap = mapping.reduce(into: [String: String]()) { acc, pair in
+            let k = pair.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty && !v.isEmpty && k != v { acc[k] = v }
+        }
+        guard !cleanMap.isEmpty else { return text }
+        let keysSorted = cleanMap.keys.sorted { $0.count > $1.count }
+        let alternation = keysSorted.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = "(?<!\\p{L})(?:\(alternation))(?!\\p{L}|\\d)"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for m in matches.reversed() {
+            let matched = ns.substring(with: m.range)
+            if let rep = cleanMap[matched] {
+                mutable.replaceCharacters(in: m.range, with: rep)
+            }
+        }
+        return mutable as String
+    }
+
+    func applySpeakerMapping(_ mapping: [String: String]) {
+        let cleanMap = mapping.reduce(into: [String: String]()) { acc, pair in
+            let k = pair.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty && !v.isEmpty && k != v { acc[k] = v }
+        }
+        guard !cleanMap.isEmpty else { return }
+        if let newMy = cleanMap[mySpeakerName] ?? cleanMap["Bạn"] {
+            mySpeakerName = newMy
+            lastAppliedMyName = newMy
+        }
+        if let newRem = cleanMap[remoteSpeakerName] ?? cleanMap["Người bên kia"] {
+            remoteSpeakerName = newRem
+            lastAppliedRemoteName = newRem
+        }
+        segments = segments.map { seg in
+            guard let renamed = cleanMap[seg.speaker] else { return seg }
+            return TranscriptSegment(id: seg.id, speaker: renamed, timestampText: seg.timestampText, text: seg.text, isLive: seg.isLive)
+        }
+        liveTranscript = formattedTranscript()
+    }
+
+    nonisolated static func parseDeepgramUtterances(from data: Data, speakerPrefix: String = "Speaker ") -> [DiarizedUtterance] {
+        struct DGWord: Decodable {
+            let word: String?
+            let punctuated_word: String?
+            let start: Double
+            let end: Double
+            let speaker: Int?
+        }
+        struct DGUtterance: Decodable {
+            let start: Double
+            let end: Double
+            let transcript: String
+            let speaker: Int?
+        }
+        struct DGAlt: Decodable {
+            let transcript: String?
+            let words: [DGWord]?
+        }
+        struct DGChannel: Decodable {
+            let alternatives: [DGAlt]?
+        }
+        struct DGResults: Decodable {
+            let utterances: [DGUtterance]?
+            let channels: [DGChannel]?
+        }
+        struct DGResp: Decodable {
+            let results: DGResults?
+        }
+
+        guard let decoded = try? JSONDecoder().decode(DGResp.self, from: data),
+              let results = decoded.results else {
+            return []
+        }
+
+        if let utts = results.utterances, !utts.isEmpty {
+            let raw = utts.compactMap { u -> DiarizedUtterance? in
+                let txt = u.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !txt.isEmpty else { return nil }
+                let label = "\(speakerPrefix)\((u.speaker ?? 0) + 1)"
+                return DiarizedUtterance(start: u.start, end: u.end, speaker: label, text: txt)
+            }
+            if !raw.isEmpty { return mergeDiarizedUtterances(raw) }
+        }
+
+        // Fallback: group word-level diarization by speaker ID
+        if let words = results.channels?.first?.alternatives?.first?.words, !words.isEmpty {
+            var grouped: [DiarizedUtterance] = []
+            for w in words {
+                let token = (w.punctuated_word ?? w.word ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty else { continue }
+                let spkLabel = "\(speakerPrefix)\((w.speaker ?? 0) + 1)"
+                if let last = grouped.last, last.speaker == spkLabel, (w.start - last.end) <= 1.5 {
+                    grouped[grouped.count - 1] = DiarizedUtterance(
+                        start: last.start,
+                        end: max(last.end, w.end),
+                        speaker: spkLabel,
+                        text: "\(last.text) \(token)"
+                    )
+                } else {
+                    grouped.append(DiarizedUtterance(start: w.start, end: w.end, speaker: spkLabel, text: token))
+                }
+            }
+            return grouped
+        }
+        return []
+    }
+
+    nonisolated static func parseGeminiDiarizedResponse(_ raw: String) -> [DiarizedUtterance]? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: .newlines)
+            if lines.count >= 3 {
+                cleaned = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        struct GemTurn: Decodable {
+            let start: Double?
+            let end: Double?
+            let speaker: String
+            let text: String
+        }
+        if let startIdx = cleaned.firstIndex(of: "["),
+           let endIdx = cleaned.lastIndex(of: "]"),
+           startIdx < endIdx,
+           let jsonData = String(cleaned[startIdx...endIdx]).data(using: .utf8),
+           let turns = try? JSONDecoder().decode([GemTurn].self, from: jsonData) {
+            let valid = turns.enumerated().compactMap { idx, t -> DiarizedUtterance? in
+                let txt = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let spk = t.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !txt.isEmpty else { return nil }
+                let st = t.start ?? Double(idx * 5)
+                let en = max(st, t.end ?? (st + 3.0))
+                return DiarizedUtterance(start: st, end: en, speaker: spk.isEmpty ? "Speaker 1" : spk, text: txt)
+            }
+            if !valid.isEmpty { return mergeDiarizedUtterances(valid) }
+        }
+
+        // Fallback: parse `[MM:SS] Speaker: text` lines
+        var fallback: [DiarizedUtterance] = []
+        for (idx, line) in cleaned.components(separatedBy: .newlines).enumerated() {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            guard l.hasPrefix("["), let close = l.firstIndex(of: "]") else { continue }
+            let tsStr = String(l[l.index(after: l.startIndex)..<close])
+            let rest = l[l.index(after: close)...].trimmingCharacters(in: .whitespaces)
+            guard let colon = rest.firstIndex(of: ":") else { continue }
+            let spk = String(rest[..<colon]).trimmingCharacters(in: .whitespaces)
+            let txt = String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard !txt.isEmpty else { continue }
+            let parts = tsStr.split(separator: ":").compactMap { Double($0) }
+            let sec = parts.count == 2 ? (parts[0] * 60 + parts[1]) : Double(idx * 5)
+            fallback.append(DiarizedUtterance(start: sec, end: sec + 2.0, speaker: spk.isEmpty ? "Speaker 1" : spk, text: txt))
+        }
+        return fallback.isEmpty ? nil : mergeDiarizedUtterances(fallback)
+    }
+
+    private func audioContentType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "wav": return "audio/wav"
+        case "mp3": return "audio/mpeg"
+        case "m4a", "mp4": return "audio/mp4"
+        case "ogg": return "audio/ogg"
+        case "webm": return "audio/webm"
+        case "flac": return "audio/flac"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private func fetchDeepgramDiarizedSegments(
+        audioURL: URL,
+        apiKey: String,
+        model: String,
+        glossary: String,
+        speakerPrefix: String = "Speaker ",
+        includeGlossary: Bool = true
+    ) async -> (utterances: [DiarizedUtterance], errorMessage: String?) {
+        guard let audioData = try? Data(contentsOf: audioURL), audioData.count > 2048 else {
+            return ([], nil)
+        }
+        let chosenModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "nova-3" : model
+        var comps = URLComponents(string: "https://api.deepgram.com/v1/listen")!
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "model", value: chosenModel),
+            URLQueryItem(name: "language", value: "vi"),
+            URLQueryItem(name: "diarize", value: "true"),
+            URLQueryItem(name: "smart_format", value: "true"),
+            URLQueryItem(name: "utterances", value: "true"),
+            URLQueryItem(name: "punctuate", value: "true"),
+        ]
+        let terms = includeGlossary ? Self.parseGlossaryTerms(glossary).prefix(25) : []
+        let paramName = chosenModel.lowercased().hasPrefix("nova-3") ? "keyterm" : "keywords"
+        for t in terms {
+            items.append(URLQueryItem(name: paramName, value: t))
+        }
+        comps.queryItems = items
+        guard let url = comps.url else {
+            return ([], "URL Deepgram không hợp lệ.")
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue("Token \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue(audioContentType(for: audioURL), forHTTPHeaderField: "Content-Type")
+        req.httpBody = audioData
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return ([], "Phản hồi Deepgram không hợp lệ.")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                let errDetail: String = {
+                    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let msg = (obj["err_msg"] ?? obj["message"]) as? String else { return "" }
+                    return msg
+                }()
+                // Retry once cleanly without keyterm/keywords if Deepgram rejects glossary params on vi/nova
+                if http.statusCode == 400 && includeGlossary && !terms.isEmpty {
+                    return await fetchDeepgramDiarizedSegments(
+                        audioURL: audioURL,
+                        apiKey: apiKey,
+                        model: model,
+                        glossary: glossary,
+                        speakerPrefix: speakerPrefix,
+                        includeGlossary: false
+                    )
+                }
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    return ([], "Key Deepgram bị từ chối (HTTP \(http.statusCode)) — kiểm tra lại API key.")
+                }
+                if http.statusCode == 402 {
+                    return ([], "Tài khoản Deepgram hết hạn mức (HTTP 402).")
+                }
+                let suffix = errDetail.isEmpty ? "" : ": \(errDetail)"
+                return ([], "Lỗi Deepgram (HTTP \(http.statusCode))\(suffix)")
+            }
+            let utts = Self.parseDeepgramUtterances(from: data, speakerPrefix: speakerPrefix)
+            return (utts, nil)
+        } catch {
+            return ([], "Lỗi kết nối Deepgram: \(error.localizedDescription)")
+        }
+    }
+
+    func transcribeWithDeepgramDiarize(
+        audioURL: URL,
+        apiKey: String,
+        model: String = "nova-3",
+        glossary: String = ""
+    ) async -> String? {
+        let res = await fetchDeepgramDiarizedSegments(audioURL: audioURL, apiKey: apiKey, model: model, glossary: glossary)
+        if let err = res.errorMessage {
+            statusText = err
+            return nil
+        }
+        guard !res.utterances.isEmpty else {
+            statusText = "Deepgram không nhận dạng được lời thoại trong file này."
+            return nil
+        }
+        let uniqueSpeakers = Set(res.utterances.map(\.speaker)).count
+        applyDiarizedSegments(res.utterances)
+        statusText = "Đã tách \(uniqueSpeakers) người nói (\(res.utterances.count) lượt thoại • Deepgram \(model))!"
+        return liveTranscript
+    }
+
+    /// Hybrid Online Mode: keeps track A (`-mic.wav`) 100% locked to `mySpeakerName`,
+    /// while running Deepgram `diarize=true` on track B (`-sys.wav`) to split 2–10+ remote participants!
+    func transcribeDualTrackHybridDeepgram(
+        mergedURL: URL,
+        allowCloud: Bool,
+        model: String = "nova-3",
+        glossary: String = ""
+    ) async -> String? {
+        guard allowCloud else {
+            statusText = "Bị chặn: Hãy bật 'Cloud OK' cho cuộc họp này trước khi tách đa người nói."
+            return nil
+        }
+        let key = KeychainStore.load(.deepgramAPIKey)
+        guard !key.isEmpty else {
+            statusText = "Chưa nhập Deepgram API key trong Cài đặt › GODA AI & Bảo mật."
+            return nil
+        }
+        guard let pair = Self.dualTrackURLs(for: mergedURL) else {
+            return await transcribeFile(
+                url: mergedURL,
+                mode: .deepgramDiarize,
+                whisperModelPath: "",
+                allowCloud: allowCloud,
+                deepgramModel: model,
+                glossary: glossary
+            )
+        }
+
+        isTranscribing = true
+        statusText = "Đang tách đa người nói 2 kênh (Mic Bạn + Deepgram nhóm bên kia)…"
+        defer { isTranscribing = false }
+
+        async let micOut = fetchDeepgramDiarizedSegments(
+            audioURL: pair.mic,
+            apiKey: key,
+            model: model,
+            glossary: glossary,
+            speakerPrefix: "Bạn"
+        )
+        async let sysOut = fetchDeepgramDiarizedSegments(
+            audioURL: pair.sys,
+            apiKey: key,
+            model: model,
+            glossary: glossary,
+            speakerPrefix: "Speaker "
+        )
+        let (mRes, sRes) = await (micOut, sysOut)
+
+        if mRes.utterances.isEmpty && sRes.utterances.isEmpty,
+           let err = mRes.errorMessage ?? sRes.errorMessage {
+            statusText = err
+            return nil
+        }
+
+        let myName = mySpeakerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Bạn" : mySpeakerName
+        var combined: [DiarizedUtterance] = []
+        for u in mRes.utterances {
+            combined.append(DiarizedUtterance(start: u.start, end: u.end, speaker: myName, text: u.text))
+        }
+        combined.append(contentsOf: sRes.utterances)
+        let merged = Self.mergeDiarizedUtterances(combined)
+        guard !merged.isEmpty else {
+            statusText = "Không nhận dạng được lời thoại trong 2 kênh âm thanh."
+            return nil
+        }
+        let remoteCount = Set(sRes.utterances.map(\.speaker)).count
+        applyDiarizedSegments(merged)
+        statusText = "Đã tách chuẩn: \(myName) + \(remoteCount) người bên kia (\(merged.count) lượt thoại)!"
+        return liveTranscript
+    }
+
+    private func applyDiarizedSegments(_ merged: [DiarizedUtterance]) {
+        self.segments = merged.map {
+            TranscriptSegment(
+                id: UUID(),
+                speaker: $0.speaker,
+                timestampText: formatDuration($0.start),
+                text: $0.text,
+                isLive: false
+            )
+        }
+        self.liveTranscript = formattedTranscript()
+    }
+
+    private func transcribeWithGeminiAudio(
+        audioURL: URL,
+        apiKey: String,
+        model: String = "gemini-2.5-flash",
+        glossary: String = ""
+    ) async -> String? {
+        let chosenModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gemini-2.5-flash" : model
         guard let audioData = try? Data(contentsOf: audioURL), audioData.count < 18_000_000,
-              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\(apiKey)") else {
-            statusText = "File quá lớn (>18MB) hoặc lỗi đọc audio cho Gemini"
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(chosenModel):generateContent?key=\(apiKey)") else {
+            statusText = "File quá lớn (>18MB) hoặc lỗi đọc audio cho Gemini — dùng Deepgram cho file dài hơn."
             return nil
         }
         let mime: String
@@ -1762,32 +2214,66 @@ final class MeetingRecorder: NSObject, ObservableObject {
         case "caf": mime = "audio/x-caf"
         default: mime = "audio/mp4"
         }
+        let terms = Self.parseGlossaryTerms(glossary)
+        let glossaryHint = terms.isEmpty ? "" : "\nCác tên riêng/từ khóa có thể xuất hiện: \(terms.joined(separator: ", "))."
+        let prompt = """
+        Hãy chép lại chính xác toàn bộ cuộc họp tiếng Việt và TÁCH RÕ từng người nói (Speaker 1, Speaker 2, Speaker 3...).\(glossaryHint)
+        Trả về DUY NHẤT JSON array hợp lệ theo schema (không kèm markdown):
+        [{"start": 0.0, "end": 4.2, "speaker": "Speaker 1", "text": "Lời thoại chính xác"}]
+        """
         let payload: [String: Any] = [
             "contents": [[
                 "parts": [
-                    ["text": "Hãy chép lại chính xác toàn bộ nội dung cuộc họp bằng tiếng Việt, tách đoạn theo người nói nếu nhận ra. Chỉ trả về phần lời thoại."],
+                    ["text": prompt],
                     ["inline_data": ["mime_type": mime, "data": audioData.base64EncodedString()]],
                 ]
-            ]]
+            ]],
+            "generationConfig": ["responseMimeType": "application/json"]
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 120
+        req.timeoutInterval = 180
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let candidates = json["candidates"] as? [[String: Any]],
-              let content = candidates.first?["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]],
-              let text = parts.first?["text"] as? String else {
-            statusText = "Lỗi gọi Gemini Audio API"
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                statusText = "Phản hồi Gemini Audio không hợp lệ."
+                return nil
+            }
+            guard (200...299).contains(http.statusCode) else {
+                let errMsg: String = {
+                    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let errObj = obj["error"] as? [String: Any],
+                          let msg = errObj["message"] as? String else { return "" }
+                    return msg
+                }()
+                statusText = errMsg.isEmpty
+                    ? "Lỗi Gemini Audio API (HTTP \(http.statusCode))."
+                    : "Lỗi Gemini Audio API (HTTP \(http.statusCode)): \(errMsg)"
+                return nil
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = json["candidates"] as? [[String: Any]],
+                  let content = candidates.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]],
+                  let text = parts.first?["text"] as? String else {
+                statusText = "Không đọc được kết quả từ Gemini Audio."
+                return nil
+            }
+            if let parsed = Self.parseGeminiDiarizedResponse(text), !parsed.isEmpty {
+                let uniqueSpeakers = Set(parsed.map(\.speaker)).count
+                applyDiarizedSegments(parsed)
+                statusText = "Đã tách \(uniqueSpeakers) người nói (\(parsed.count) lượt thoại • Gemini Audio)!"
+                return liveTranscript
+            }
+            statusText = "Đã chép lời xong (Gemini Audio)"
+            return text
+        } catch {
+            statusText = "Lỗi kết nối Gemini Audio: \(error.localizedDescription)"
             return nil
         }
-        statusText = "Đã chép lời xong (Gemini Audio)"
-        return text
     }
 
     func formatDuration(_ seconds: Double) -> String {

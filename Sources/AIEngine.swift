@@ -92,6 +92,8 @@ enum AIEngine {
             return ["claude-sonnet-4-5", "claude-opus-4-5", "claude-3-5-haiku-latest"]
         case .openAIAPIKey:
             return ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"]
+        case .deepgramAPIKey:
+            return ["nova-3", "nova-2"]
         case .godaOpsToken, .licenseKey, .trialStartTimestamp:
             return []
         }
@@ -157,6 +159,27 @@ enum AIEngine {
             }
             let models = arr.compactMap { $0["id"] as? String }.sorted()
             return (true, models.isEmpty ? defaultModels(for: keyType) : models, "Key hợp lệ — đã tải \(models.count) model Claude.")
+
+        case .deepgramAPIKey:
+            guard let url = URL(string: "https://api.deepgram.com/v1/projects") else {
+                return (false, [], "URL Deepgram không hợp lệ.")
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            req.setValue("Token \(apiKey)", forHTTPHeaderField: "Authorization")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                return (false, [], "Không kết nối được máy chủ Deepgram.")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return (false, [], "Key Deepgram không hợp lệ (HTTP \(http.statusCode)).")
+            }
+            let projCount: Int = {
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let arr = json["projects"] as? [[String: Any]] else { return 0 }
+                return arr.count
+            }()
+            return (true, defaultModels(for: keyType), "Key Deepgram hợp lệ (\(projCount) project) — sẵn sàng tách đa người nói!")
 
         case .godaOpsToken, .licenseKey, .trialStartTimestamp:
             return (true, [], "Đã lưu.")
@@ -483,10 +506,15 @@ enum AIEngine {
         - **Mẫu biên bản:** \(meeting.template.rawValue)
         """
 
+        let glossaryTerms = MeetingRecorder.parseGlossaryTerms(settings.godaMitGlossary)
+        let glossaryNote = glossaryTerms.isEmpty
+            ? ""
+            : "\nTừ điển tên riêng / nhân sự / dự án cần giữ ĐÚNG chính tả: \(glossaryTerms.joined(separator: ", ")).\n"
+
         let systemPrompt = """
         Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & GODA OPS).
         Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối và soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
-        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "2 không 17" / "2.027" -> "2027").
+        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "2 không 17" / "2.027" -> "2027").\(glossaryNote)
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:

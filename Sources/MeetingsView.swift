@@ -6,6 +6,7 @@ final class MeetingsViewModel: ObservableObject {
     @Published var meetings: [MeetingRecord] = []
     @Published var selectedMeetingID: UUID?
     @Published var recordingMeetingID: UUID?
+    @Published var lastSegmentsMeetingID: UUID?
     @Published var draft: MeetingRecord?
     @Published var activeTab: Int = 0 // 0 = Ghi âm & Audio (FIRST!), 1 = Transcript gốc, 2 = Biên bản (Sửa như Docs)
     @Published var sttMode: MeetingSTTMode = .appleSpeechLocal
@@ -14,6 +15,10 @@ final class MeetingsViewModel: ObservableObject {
     @Published var deleteCandidate: MeetingRecord?
     @Published var showSendPicker: Bool = false
     @Published var transcriptFilter: String = ""
+    @Published var showSpeakerRenamePopover: Bool = false
+    @Published var speakerRenameDraft: [String: String] = [:]
+    @Published var syncAttendeesOnRename: Bool = true
+    @Published var syncMinutesOnRename: Bool = false
 
     func reload() {
         meetings = DatabaseStore.shared.fetchMeetings()
@@ -712,6 +717,33 @@ struct MeetingsView: View {
                                 ForEach(MeetingSTTMode.allCases) { m in Text(m.rawValue).tag(m) }
                             }
 
+                            if vm.sttMode == .deepgramDiarize {
+                                let hasDG = !KeychainStore.load(.deepgramAPIKey).isEmpty
+                                HStack(spacing: 6) {
+                                    Image(systemName: hasDG ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .font(.caption2)
+                                        .foregroundColor(hasDG ? .green : .orange)
+                                    Text(hasDG
+                                         ? "Deepgram \(app.config.aiSettings.deepgramModel) sẵn sàng — tách 2–10+ người (cả online & offline)."
+                                         : "Chưa nhập Deepgram key (vào Cài đặt AI › Deepgram).")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                    if !hasDG {
+                                        Spacer()
+                                        Button("Nhập key…") { app.activeScreen = .settings }
+                                            .font(.caption2)
+                                            .controlSize(.mini)
+                                    }
+                                }
+                            } else if vm.sttMode == .geminiAudio {
+                                let hasGem = !KeychainStore.load(.geminiAPIKey).isEmpty
+                                Text(hasGem
+                                     ? "Gemini \(app.config.aiSettings.geminiModel) sẵn sàng — tự tách người nói (<18MB audio)."
+                                     : "Chưa nhập Gemini key (vào Cài đặt AI › Google Gemini).")
+                                    .font(.caption2)
+                                    .foregroundColor(hasGem ? .green : .orange)
+                            }
+
                             if vm.sttMode == .whisperLocal {
                                 HStack {
                                     TextField("Đường dẫn model ggml-*.bin", text: $vm.whisperModelPath)
@@ -738,11 +770,20 @@ struct MeetingsView: View {
                                 if let path = vm.draft?.audioFilePath, FileManager.default.fileExists(atPath: path) {
                                     let audioURL = URL(fileURLWithPath: path)
                                     if MeetingRecorder.dualTrackURLs(for: audioURL) != nil {
-                                        Button("Chép chuẩn 2 kênh (Mic + Loa)") {
+                                        Button("Chép 2 kênh (Groq)") {
                                             Task { await runDualTrackRefine(url: audioURL) }
                                         }
                                         .buttonStyle(.borderedProminent)
                                         .tint(GodaTheme.royalBlue)
+                                        .controlSize(.small)
+                                        .disabled(recorder.isTranscribing)
+                                    }
+                                    if !KeychainStore.load(.deepgramAPIKey).isEmpty {
+                                        Button("Tách đa người nói") {
+                                            Task { await runMultiSpeakerRefine(url: audioURL) }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(Color(hex: "#C9853E"))
                                         .controlSize(.small)
                                         .disabled(recorder.isTranscribing)
                                     }
@@ -790,6 +831,21 @@ struct MeetingsView: View {
                             .foregroundColor(.red)
                     }
                     Spacer()
+                    let detectedSpeakers = currentDetectedSpeakers()
+                    if !detectedSpeakers.isEmpty {
+                        Button {
+                            prepareSpeakerRenamePopover(detectedSpeakers)
+                        } label: {
+                            Label("Gán tên (\(detectedSpeakers.count))", systemImage: "person.2.badge.gearshape")
+                                .font(.caption2.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Color(hex: "#C9853E"))
+                        .controlSize(.small)
+                        .popover(isPresented: $vm.showSpeakerRenamePopover) {
+                            speakerRenamePopover(detectedSpeakers)
+                        }
+                    }
                     TextField("Tìm trong transcript…", text: $vm.transcriptFilter)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 190)
@@ -912,7 +968,11 @@ struct MeetingsView: View {
 
     private func buildDisplaySegments() -> [TranscriptSegment] {
         let base: [TranscriptSegment]
-        if !recorder.segments.isEmpty {
+        let isViewingLiveOrOwnedSegments = !recorder.segments.isEmpty && (
+            (recorder.isRecording && vm.recordingMeetingID == vm.draft?.id)
+            || (!recorder.isRecording && vm.lastSegmentsMeetingID == vm.draft?.id)
+        )
+        if isViewingLiveOrOwnedSegments {
             base = recorder.segments
         } else {
             let saved = (vm.draft?.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1003,6 +1063,120 @@ struct MeetingsView: View {
                     vm.saveDraft()
                 }
         }
+    }
+
+    private func currentDetectedSpeakers() -> [MeetingRecorder.DetectedSpeaker] {
+        let source = (recorder.isRecording && vm.recordingMeetingID == vm.draft?.id && !recorder.segments.isEmpty)
+            ? recorder.formattedTranscript()
+            : (vm.draft?.transcript ?? "")
+        return MeetingRecorder.extractSpeakers(from: source)
+    }
+
+    private func prepareSpeakerRenamePopover(_ speakers: [MeetingRecorder.DetectedSpeaker]) {
+        var map: [String: String] = [:]
+        for spk in speakers {
+            map[spk.name] = spk.name
+        }
+        vm.speakerRenameDraft = map
+        vm.showSpeakerRenamePopover = true
+    }
+
+    private func speakerRenamePopover(_ speakers: [MeetingRecorder.DetectedSpeaker]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Gán tên nhanh từng người nói", systemImage: "person.2.fill")
+                    .font(.headline)
+                    .foregroundColor(GodaTheme.navy)
+                Spacer()
+                Text("\(speakers.count) người")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            Text("Đổi nhãn `Speaker 1/2/3...` thành tên thật — chỉ sửa nhãn đầu dòng, không làm sai nội dung lời thoại.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(speakers) { spk in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text(spk.name)
+                                    .font(.caption.bold())
+                                    .foregroundColor(Color(hex: "#1E40AF"))
+                                    .frame(width: 96, alignment: .leading)
+                                    .lineLimit(1)
+                                TextField("Tên thật…", text: Binding(
+                                    get: { vm.speakerRenameDraft[spk.name] ?? spk.name },
+                                    set: { vm.speakerRenameDraft[spk.name] = $0 }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                Text("\(spk.turnCount) lượt")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 44, alignment: .trailing)
+                            }
+                            if !spk.sampleText.isEmpty {
+                                Text("“\(spk.sampleText)”")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .padding(.leading, 104)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 240)
+
+            Divider()
+            Toggle("Tự điền danh sách vào mục 'Người tham dự'", isOn: $vm.syncAttendeesOnRename)
+                .font(.caption)
+            Toggle("Thay tên tương ứng trong Biên bản đã soạn", isOn: $vm.syncMinutesOnRename)
+                .font(.caption)
+
+            HStack {
+                Spacer()
+                Button("Đóng") { vm.showSpeakerRenamePopover = false }
+                    .controlSize(.small)
+                Button("Áp dụng tất cả") {
+                    applyQuickSpeakerRename(speakers)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#C9853E"))
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 410)
+    }
+
+    private func applyQuickSpeakerRename(_ speakers: [MeetingRecorder.DetectedSpeaker]) {
+        let mapping = vm.speakerRenameDraft
+        let targetID = vm.recordingMeetingID ?? vm.draft?.id
+        recorder.applySpeakerMapping(mapping)
+        if let targetID {
+            _ = vm.updateMeeting(id: targetID) { rec in
+                rec.transcript = MeetingRecorder.renameSpeakersInText(rec.transcript, mapping: mapping)
+                if vm.syncAttendeesOnRename {
+                    let finalNames = speakers.map { spk -> String in
+                        let candidate = (mapping[spk.name] ?? spk.name).trimmingCharacters(in: .whitespacesAndNewlines)
+                        return candidate.isEmpty ? spk.name : candidate
+                    }
+                    let unique = finalNames.reduce(into: [String]()) { acc, n in
+                        if !acc.contains(where: { $0.caseInsensitiveCompare(n) == .orderedSame }) { acc.append(n) }
+                    }
+                    rec.attendees = unique.joined(separator: ", ")
+                }
+                if vm.syncMinutesOnRename {
+                    rec.minutesMarkdown = MeetingRecorder.replaceSpeakerNamesSinglePass(rec.minutesMarkdown, mapping: mapping)
+                }
+            }
+        }
+        vm.showSpeakerRenamePopover = false
+        app.showToast("Đã cập nhật tên người nói trong transcript")
     }
 
     private var sendToAccountPopover: some View {
@@ -1096,6 +1270,7 @@ struct MeetingsView: View {
 
     private func startMeetingRecording() {
         vm.recordingMeetingID = vm.draft?.id
+        vm.lastSegmentsMeetingID = vm.draft?.id
         recorder.startRecording(enableLiveSpeech: true)
         if recorder.showFloatingMiniBar {
             showMiniBar()
@@ -1107,6 +1282,7 @@ struct MeetingsView: View {
         let targetID = vm.recordingMeetingID ?? vm.draft?.id
         let res = recorder.stopRecording()
         vm.recordingMeetingID = nil
+        vm.lastSegmentsMeetingID = targetID
 
         var updatedRecord: MeetingRecord?
         if let targetID {
@@ -1123,9 +1299,12 @@ struct MeetingsView: View {
            let audioURL = res.audioURL,
            MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
            let targetID,
-           (updatedRecord?.allowCloudAI ?? false),
-           !KeychainStore.load(.groqAPIKey).isEmpty {
-            Task { await runDualTrackRefine(url: audioURL, meetingID: targetID) }
+           (updatedRecord?.allowCloudAI ?? false) {
+            if vm.sttMode == .deepgramDiarize && !KeychainStore.load(.deepgramAPIKey).isEmpty {
+                Task { await runMultiSpeakerRefine(url: audioURL, meetingID: targetID) }
+            } else if !KeychainStore.load(.groqAPIKey).isEmpty {
+                Task { await runDualTrackRefine(url: audioURL, meetingID: targetID) }
+            }
         }
     }
 
@@ -1156,6 +1335,7 @@ struct MeetingsView: View {
             allowCloud: allowCloud
         ) {
             if let targetID {
+                vm.lastSegmentsMeetingID = targetID
                 _ = vm.updateMeeting(id: targetID) { rec in
                     rec.transcript = text
                 }
@@ -1166,16 +1346,47 @@ struct MeetingsView: View {
         }
     }
 
+    private func runMultiSpeakerRefine(url: URL, meetingID: UUID? = nil) async {
+        let targetID = meetingID ?? vm.draft?.id
+        let allowCloud = targetID.flatMap { id in
+            DatabaseStore.shared.fetchMeetings().first(where: { $0.id == id })?.allowCloudAI
+        } ?? (vm.draft?.allowCloudAI ?? false)
+        if let text = await recorder.transcribeDualTrackHybridDeepgram(
+            mergedURL: url,
+            allowCloud: allowCloud,
+            model: app.config.aiSettings.deepgramModel,
+            glossary: app.config.aiSettings.godaMitGlossary
+        ) {
+            if let targetID {
+                vm.lastSegmentsMeetingID = targetID
+                _ = vm.updateMeeting(id: targetID) { rec in
+                    rec.transcript = text
+                }
+            }
+            app.showToast("Đã tách đa người nói — bấm 'Gán tên' để đặt tên thật!")
+        } else {
+            app.showToast(recorder.statusText)
+        }
+    }
+
     private func runTranscribe(url: URL) async {
+        let targetID = vm.draft?.id
         if let text = await recorder.transcribeFile(
             url: url,
             mode: vm.sttMode,
             whisperModelPath: vm.whisperModelPath,
-            allowCloud: vm.draft?.allowCloudAI ?? false
+            allowCloud: vm.draft?.allowCloudAI ?? false,
+            deepgramModel: app.config.aiSettings.deepgramModel,
+            geminiModel: app.config.aiSettings.geminiModel,
+            glossary: app.config.aiSettings.godaMitGlossary
         ) {
-            vm.draft?.transcript = text
-            vm.saveDraft()
-            app.showToast("Đã chép lời xong — bấm 'AI Viết biên bản' để tổng hợp")
+            if let targetID {
+                if !recorder.segments.isEmpty { vm.lastSegmentsMeetingID = targetID }
+                _ = vm.updateMeeting(id: targetID) { rec in
+                    rec.transcript = text
+                }
+            }
+            app.showToast("Đã chép lời xong — bấm 'Gán tên' hoặc 'AI Viết biên bản'")
         } else {
             app.showToast(recorder.statusText)
         }
