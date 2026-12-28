@@ -423,7 +423,6 @@ struct MeetingsView: View {
                                 }
                                 vm.saveDraft()
                                 app.showToast("Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
-                                // Fireflies-style Live -> Final auto-refinement when Groq key + Cloud OK are active!
                                 if recorder.autoRefineDualTrack,
                                    let audioURL = res.audioURL,
                                    MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
@@ -433,6 +432,9 @@ struct MeetingsView: View {
                                 }
                             } else {
                                 recorder.startRecording(enableLiveSpeech: true)
+                                if recorder.showFloatingMiniBar {
+                                    showMiniBar()
+                                }
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -535,11 +537,92 @@ struct MeetingsView: View {
                                 .controlSize(.mini)
                                 .disabled(recorder.isRecording)
 
+                            Toggle("Ưu tiên CoreAudio Process Tap (cách ly app gọi)", isOn: $recorder.preferCoreAudioTap)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .disabled(recorder.isRecording)
+                                .help("Tách riêng âm thanh của ZaloCall/Zoom/Teams mà không cần Ghi màn hình hay bị lọt tiếng YouTube (tự fallback sang ScreenCaptureKit nếu cần).")
+
                             Toggle("Tự chuẩn hóa 2 kênh sau khi dừng (Groq Whisper)", isOn: $recorder.autoRefineDualTrack)
                                 .font(.caption)
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
                                 .help("Ghi tách riêng file Mic & Loa, xong cuộc gọi tự ghép timestamp từng câu chính xác như Fireflies (cần bật Cloud OK & Groq key).")
+
+                            Toggle("Hiện thanh ghi âm nổi trên cùng (Floating Bar)", isOn: $recorder.showFloatingMiniBar)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+
+                            if !recorder.activeSystemAudioEngine.isEmpty && recorder.isRecording {
+                                Text("Nguồn Loa: \(recorder.activeSystemAudioEngine)")
+                                    .font(.caption2)
+                                    .foregroundColor(GodaTheme.royalBlue)
+                            }
+
+                            // Accessibility Active Speaker + Consent snippet (inspired by Fireflies!)
+                            HStack(spacing: 6) {
+                                let axOK = ActiveSpeakerReader.shared.hasAccessibilityPermission
+                                Button {
+                                    if axOK {
+                                        ActiveSpeakerReader.shared.sampleNow()
+                                        app.showToast(ActiveSpeakerReader.shared.currentRemoteSpeaker.map { "Người đang nói: \($0)" } ?? "Chưa thấy tên người nói trong cửa sổ họp")
+                                    } else {
+                                        ActiveSpeakerReader.shared.requestAccessibilityPermission()
+                                    }
+                                } label: {
+                                    Label(axOK ? "Đọc tên người nói (AX ✓)" : "Cấp quyền AX đọc tên", systemImage: axOK ? "person.text.rectangle.fill" : "person.badge.shield.checkmark")
+                                        .font(.caption2)
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+
+                                Button {
+                                    let msg = "Xin chào mọi người, cuộc họp này đang được ghi âm & tóm tắt bằng GODA MiT để lưu biên bản công việc nhé."
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(msg, forType: .string)
+                                    app.showToast("Đã copy câu thông báo ghi âm lịch sự")
+                                } label: {
+                                    Label("Copy thông báo", systemImage: "hand.raised.fill")
+                                        .font(.caption2)
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+
+                                Button {
+                                    if MiniRecorderPanelController.shared.isVisible {
+                                        MiniRecorderPanelController.shared.hide()
+                                    } else {
+                                        showMiniBar()
+                                    }
+                                } label: {
+                                    Label("Thanh nổi", systemImage: "pip")
+                                        .font(.caption2)
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+                            }
+
+                            // Quick Rename Speakers
+                            HStack(spacing: 6) {
+                                TextField("Tên bạn", text: $recorder.mySpeakerName)
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.mini)
+                                TextField("Tên đối tác", text: $recorder.remoteSpeakerName)
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.mini)
+                                Button("Áp dụng") {
+                                    recorder.renameSpeaker(oldName: "Bạn", to: recorder.mySpeakerName)
+                                    recorder.renameSpeaker(oldName: "Người bên kia", to: recorder.remoteSpeakerName)
+                                    if !recorder.segments.isEmpty {
+                                        vm.draft?.transcript = recorder.formattedTranscript()
+                                        vm.saveDraft()
+                                    }
+                                    app.showToast("Đã cập nhật tên người nói")
+                                }
+                                .controlSize(.mini)
+                            }
 
                             if recorder.didAutoBypassBluetooth, let btName = recorder.systemDefaultBluetoothName {
                                 HStack(spacing: 6) {
@@ -738,7 +821,7 @@ struct MeetingsView: View {
     }
 
     private func transcriptBubbleCard(_ seg: TranscriptSegment) -> some View {
-        let isRemote = (seg.speaker == "Người bên kia")
+        let isRemote = (seg.speaker != "Bạn" && seg.speaker != recorder.mySpeakerName)
         let speakerAccent = isRemote ? Color(hex: "#C9853E") : Color(hex: "#1E40AF")
         return HStack(alignment: .top, spacing: 10) {
             Circle()
@@ -987,6 +1070,39 @@ struct MeetingsView: View {
             vm.saveDraft()
             Task { await runTranscribe(url: url) }
         }
+    }
+
+    private func showMiniBar() {
+        MiniRecorderPanelController.shared.show(
+            recorder: recorder,
+            speakerReader: ActiveSpeakerReader.shared,
+            onOpenMiT: {
+                NSApp.activate(ignoringOtherApps: true)
+                app.activeScreen = .meetings
+                if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                    win.makeKeyAndOrderFront(nil)
+                }
+            },
+            onStop: {
+                guard recorder.isRecording else { return }
+                let res = recorder.stopRecording()
+                vm.draft?.audioFilePath = res.audioURL?.path
+                vm.draft?.durationSeconds = res.duration
+                if !res.liveText.isEmpty {
+                    let existing = vm.draft?.transcript ?? ""
+                    vm.draft?.transcript = existing.isEmpty ? res.liveText : (existing + "\n" + res.liveText)
+                }
+                vm.saveDraft()
+                app.showToast("Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
+                if recorder.autoRefineDualTrack,
+                   let audioURL = res.audioURL,
+                   MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
+                   (vm.draft?.allowCloudAI ?? false),
+                   !KeychainStore.load(.groqAPIKey).isEmpty {
+                    Task { await runDualTrackRefine(url: audioURL) }
+                }
+            }
+        )
     }
 
     private func runDualTrackRefine(url: URL) async {

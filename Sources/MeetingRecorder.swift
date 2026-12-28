@@ -802,11 +802,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var activeMicLabel: String = ""
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
+    @Published var preferCoreAudioTap: Bool = true
     @Published var autoRefineDualTrack: Bool = true
+    @Published var showFloatingMiniBar: Bool = true
     @Published var isSystemAudioActive: Bool = false
+    @Published var activeSystemAudioEngine: String = ""
     @Published var speechStatusLine: String = ""
     @Published var lastMicTrackURL: URL?
     @Published var lastSysTrackURL: URL?
+    @Published var mySpeakerName: String = "Bạn"
+    @Published var remoteSpeakerName: String = "Người bên kia"
 
     static func dualTrackURLs(for mergedURL: URL) -> (mic: URL, sys: URL)? {
         guard mergedURL.pathExtension.lowercased() == "wav" else { return nil }
@@ -825,6 +830,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var micDelegate: MicCaptureDelegate?
     private let micQueue = DispatchQueue(label: "com.goda.chat.miccapture")
     private var systemGrabber: SystemAudioGrabber?
+    private var processTapCapture: Any? // CoreAudioProcessTapCapture (macOS 14.2+)
+    private let speakerReader = ActiveSpeakerReader.shared
 
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -1013,29 +1020,54 @@ final class MeetingRecorder: NSObject, ObservableObject {
             return
         }
 
-        // 2) Optionally capture System Audio (Người bên kia) via ScreenCaptureKit
+        // 2) Optionally capture System Audio (prefer native CoreAudio Process Tap — zero replayd/Screen Recording needed! — with SCStream fallback)
         var sysStarted = false
         var sysNote = ""
+        activeSystemAudioEngine = ""
         if captureSystemAudio {
-            let grabber = SystemAudioGrabber(mixer: wavMixer)
-            grabber.onError = { [weak self] errMsg in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.isSystemAudioActive = false
-                    self.wavMixer.disableSystemAudioMixing()
-                    self.statusText = "Đang ghi âm Micro (Loa dừng: \(errMsg))"
+            if preferCoreAudioTap, #available(macOS 14.2, *) {
+                let mixerRef = self.wavMixer
+                let tap = CoreAudioProcessTapCapture { samples, count, sr in
+                    mixerRef.appendSystem(samples, count: count, inputSampleRate: sr)
+                }
+                do {
+                    try tap.start()
+                    self.processTapCapture = tap
+                    sysStarted = true
+                    activeSystemAudioEngine = "CoreAudio Tap • \(tap.targetDescription)"
+                } catch {
+                    // Graceful fallback to ScreenCaptureKit if CoreAudio Tap permission isn't ready
+                    self.processTapCapture = nil
                 }
             }
-            do {
-                try await grabber.start()
-                self.systemGrabber = grabber
-                sysStarted = true
-            } catch {
-                wavMixer.disableSystemAudioMixing()
-                sysNote = " • chưa thu loa hệ thống (cấp quyền Ghi màn hình)"
+
+            if !sysStarted {
+                let grabber = SystemAudioGrabber(mixer: wavMixer)
+                grabber.onError = { [weak self] errMsg in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.isSystemAudioActive = false
+                        self.wavMixer.disableSystemAudioMixing()
+                        self.statusText = "Đang ghi âm Micro (Loa dừng: \(errMsg))"
+                    }
+                }
+                do {
+                    try await grabber.start()
+                    self.systemGrabber = grabber
+                    sysStarted = true
+                    activeSystemAudioEngine = "ScreenCaptureKit"
+                } catch {
+                    wavMixer.disableSystemAudioMixing()
+                    sysNote = " • chưa thu loa hệ thống (cấp quyền Âm thanh hệ thống / Ghi màn hình)"
+                }
             }
         }
         self.isSystemAudioActive = sysStarted
+
+        // Start read-only Accessibility + Window Title Active Speaker Tracker (Fireflies style!)
+        speakerReader.startTracking { [weak self] in
+            self?.elapsedSeconds ?? 0
+        }
 
         // 3) Launch ONE single Online vi-VN Speech recognition task (zero dual-task throttling!)
         if enableLiveSpeech, let rec = speechRecognizer, rec.isAvailable {
@@ -1177,11 +1209,17 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
     private func stopInternalPipeline() async {
         stopSyncCapture()
+        speakerReader.stopTracking()
+        if #available(macOS 14.2, *), let tap = processTapCapture as? CoreAudioProcessTapCapture {
+            tap.stop()
+        }
+        processTapCapture = nil
         if let grabber = systemGrabber {
             await grabber.stop()
         }
         systemGrabber = nil
         isSystemAudioActive = false
+        activeSystemAudioEngine = ""
         didAutoBypassBluetooth = false
     }
 
@@ -1273,15 +1311,34 @@ final class MeetingRecorder: NSObject, ObservableObject {
         isRecording = false
         audioLevel = 0
         stopSyncCapture()
+        speakerReader.stopTracking()
+        if #available(macOS 14.2, *), let tap = processTapCapture as? CoreAudioProcessTapCapture {
+            tap.stop()
+        }
+        processTapCapture = nil
         let grabber = systemGrabber
         systemGrabber = nil
         isSystemAudioActive = false
+        activeSystemAudioEngine = ""
         didAutoBypassBluetooth = false
         if let grabber {
             Task { await grabber.stop() }
         }
+        MiniRecorderPanelController.shared.hide()
         statusText = "Đã dừng & lưu bản ghi (\(formatDuration(dur)))"
         return (savedURL, dur, savedText)
+    }
+
+    func renameSpeaker(oldName: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, oldName != trimmed else { return }
+        if oldName == mySpeakerName || oldName == "Bạn" { mySpeakerName = trimmed }
+        if oldName == remoteSpeakerName || oldName == "Người bên kia" { remoteSpeakerName = trimmed }
+        segments = segments.map { seg in
+            guard seg.speaker == oldName else { return seg }
+            return TranscriptSegment(id: seg.id, speaker: trimmed, timestampText: seg.timestampText, text: seg.text, isLive: seg.isLive)
+        }
+        liveTranscript = formattedTranscript()
     }
 
     // MARK: - Fireflies-style Dual-Track Timestamp Diarization via Groq Whisper verbose_json
@@ -1324,14 +1381,18 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let (mList, sList) = await (micSegs, sysSegs)
 
         var combined: [DiarizedUtterance] = []
+        let myName = mySpeakerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Bạn" : mySpeakerName
+        let fallbackRemote = remoteSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Người bên kia" : remoteSpeakerName
         for s in mList {
             if let cleaned = Self.cleanWhisperSegment(s) {
-                combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: "Bạn", text: cleaned))
+                combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: myName, text: cleaned))
             }
         }
         for s in sList {
             if let cleaned = Self.cleanWhisperSegment(s) {
-                combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: "Người bên kia", text: cleaned))
+                // Use real participant name detected via AX / window title at timestamp `s.start`!
+                let realSpeaker = speakerReader.remoteSpeaker(at: s.start, fallback: fallbackRemote)
+                combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: realSpeaker, text: cleaned))
             }
         }
 
