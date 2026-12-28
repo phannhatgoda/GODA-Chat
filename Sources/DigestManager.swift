@@ -1,0 +1,235 @@
+import Foundation
+
+@MainActor
+final class DigestManager: ObservableObject {
+    @Published var isRunning: Bool = false
+    @Published var statusText: String = ""
+    @Published var reports: [DigestReport] = []
+    @Published var selectedReportID: UUID?
+
+    init() {
+        reports = DatabaseStore.shared.fetchDigestReports()
+        selectedReportID = reports.first?.id
+    }
+
+    var selectedReport: DigestReport? {
+        reports.first(where: { $0.id == selectedReportID }) ?? reports.first
+    }
+
+    func refreshReports() {
+        reports = DatabaseStore.shared.fetchDigestReports()
+        if selectedReportID == nil || !reports.contains(where: { $0.id == selectedReportID }) {
+            selectedReportID = reports.first?.id
+        }
+    }
+
+    func deleteReport(_ id: UUID) {
+        DatabaseStore.shared.deleteDigestReport(id: id)
+        refreshReports()
+    }
+
+    /// Captures visible messages from a single account's currently open chat/email thread
+    func captureAccountNow(_ account: ChatAccount, pool: WebViewPool) async -> Int {
+        let session = pool.session(for: account)
+        let wasSleeping = session.isSleeping
+        if wasSleeping {
+            session.wakeIfNeeded()
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+        }
+        let msgs = await session.extractCurrentMessages()
+        DatabaseStore.shared.saveMessages(msgs)
+        if wasSleeping && !account.alwaysAwake {
+            session.sleep()
+        }
+        return msgs.count
+    }
+
+    /// Sweeps multiple accounts & their pinned threads silently (wakes temporarily if sleeping)
+    func runDigest(
+        accounts: [ChatAccount],
+        watchedThreads: [WatchedThread],
+        pool: WebViewPool,
+        aiSettings: AISettings,
+        periodLabel: String,
+        lookbackHours: Int,
+        includeOnlyPinned: Bool,
+        sweepLiveWebViews: Bool = true
+    ) async -> DigestReport {
+        isRunning = true
+        defer {
+            isRunning = false
+            statusText = ""
+        }
+
+        let targetAccounts = accounts.filter(\.includeInDigest)
+        var capturedCount = 0
+
+        if sweepLiveWebViews {
+            for acc in targetAccounts {
+                statusText = "Đang quét \(acc.name)…"
+                let session = pool.session(for: acc)
+                let wasSleeping = session.isSleeping
+                if wasSleeping {
+                    session.wakeIfNeeded()
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                }
+
+                // Always grab currently open thread
+                let curMsgs = await session.extractCurrentMessages()
+                DatabaseStore.shared.saveMessages(curMsgs)
+                capturedCount += curMsgs.count
+
+                // Visit pinned threads for this account to sweep fresh content
+                let pinned = watchedThreads.filter { $0.accountID == acc.id && $0.pinnedForDigest }
+                for wt in pinned.prefix(6) {
+                    statusText = "Đang đọc \(acc.name) › \(wt.threadTitle)…"
+                    let clicked = await session.openThreadByTitle(wt.threadTitle)
+                    if clicked {
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        let msgs = await session.extractCurrentMessages()
+                        DatabaseStore.shared.saveMessages(msgs)
+                        capturedCount += msgs.count
+                    }
+                }
+
+                if wasSleeping && !acc.alwaysAwake {
+                    session.sleep()
+                }
+            }
+        }
+
+        statusText = "Đang phân tích bằng AI (\(aiSettings.preferredMode.rawValue))…"
+        let since = Date().addingTimeInterval(-Double(lookbackHours) * 3600)
+        var msgs = DatabaseStore.shared.fetchMessages(accountIDs: targetAccounts.map(\.id), since: since, limit: 400)
+
+        if includeOnlyPinned {
+            let pinnedKeys = Set(watchedThreads.filter(\.pinnedForDigest).map { "\($0.accountID.uuidString)::\($0.threadTitle.lowercased())" })
+            if !pinnedKeys.isEmpty {
+                msgs = msgs.filter { pinnedKeys.contains("\($0.accountID.uuidString)::\($0.threadTitle.lowercased())") }
+            }
+        }
+
+        let allAllowCloud = !targetAccounts.isEmpty && targetAccounts.allSatisfy(\.allowCloudAI)
+        let scopeLabel = targetAccounts.map(\.name).joined(separator: ", ")
+
+        let report = await AIEngine.generateDigest(
+            messages: msgs,
+            periodLabel: periodLabel,
+            settings: aiSettings,
+            allAccountsAllowCloud: allAllowCloud,
+            accountScopeLabel: scopeLabel
+        )
+
+        DatabaseStore.shared.saveDigestReport(report)
+        refreshReports()
+        selectedReportID = report.id
+        statusText = "Hoàn tất (đã quét \(capturedCount) tin mới)"
+        return report
+    }
+
+    /// Checks whether any schedule is due now
+    func checkDueSchedules(
+        schedules: inout [DigestSchedule],
+        accounts: [ChatAccount],
+        watchedThreads: [WatchedThread],
+        pool: WebViewPool,
+        aiSettings: AISettings
+    ) async -> Bool {
+        guard !isRunning else { return false }
+        let now = Date()
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: now)
+        var updated = false
+
+        for idx in schedules.indices {
+            let sch = schedules[idx]
+            guard sch.enabled else { continue }
+
+            let isDue: Bool
+            switch sch.frequency {
+            case .dailyMorning, .dailyEvening:
+                let matchTime = (comps.hour == sch.hour && (comps.minute ?? 0) >= sch.minute && (comps.minute ?? 0) <= sch.minute + 10)
+                let ranToday = sch.lastRunAt.map { cal.isDate($0, inSameDayAs: now) } ?? false
+                isDue = matchTime && !ranToday
+            case .weeklyMonday:
+                // weekday 2 == Monday in Calendar.current
+                let isMonday = (comps.weekday == 2)
+                let matchTime = (comps.hour == sch.hour && (comps.minute ?? 0) >= sch.minute && (comps.minute ?? 0) <= sch.minute + 10)
+                let ranToday = sch.lastRunAt.map { cal.isDate($0, inSameDayAs: now) } ?? false
+                isDue = isMonday && matchTime && !ranToday
+            case .everyHours:
+                let hours = max(1, sch.intervalHours)
+                let elapsed = now.timeIntervalSince(sch.lastRunAt ?? .distantPast)
+                isDue = elapsed >= Double(hours * 3600)
+            }
+
+            if isDue {
+                schedules[idx].lastRunAt = now
+                updated = true
+                let scoped = sch.accountIDs.isEmpty ? accounts : accounts.filter { sch.accountIDs.contains($0.id) }
+                let report = await runDigest(
+                    accounts: scoped,
+                    watchedThreads: watchedThreads,
+                    pool: pool,
+                    aiSettings: aiSettings,
+                    periodLabel: sch.name,
+                    lookbackHours: sch.lookbackHours,
+                    includeOnlyPinned: sch.includeOnlyPinned,
+                    sweepLiveWebViews: true
+                )
+                if sch.notifyWhenDone {
+                    NotificationManager.shared.postBriefingNotification(
+                        title: "GODA Chat — \(sch.name)",
+                        body: report.headline
+                    )
+                }
+            }
+        }
+        return updated
+    }
+
+    /// Optional push to GODA OPS `/api/zalo/ingest` reusing the user's existing contract
+    func pushToGodaOps(baseURL: String, groupName: String, messages: [CapturedMessage]) async -> (ok: Bool, info: String) {
+        let token = KeychainStore.load(.godaOpsToken)
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !cleanBase.isEmpty, !token.isEmpty else {
+            return (false, "Chưa cấu hình URL GODA OPS hoặc Ingest Token trong Cài đặt › GODA OPS.")
+        }
+        guard let url = URL(string: "\(cleanBase)/api/zalo/ingest") else {
+            return (false, "URL GODA OPS không hợp lệ.")
+        }
+
+        let payloadMsgs: [[String: Any]] = messages.suffix(80).map { m in
+            [
+                "externalMsgId": m.id,
+                "senderName": m.isMe ? "Tôi (GODA)" : m.sender,
+                "senderRole": m.isMe ? "team" : "unknown",
+                "msgType": m.links.isEmpty ? "text" : "link",
+                "content": m.content,
+                "attachments": m.links.map { ["name": String($0.prefix(80)), "url": $0] },
+            ]
+        }
+        let body: [String: Any] = [
+            "groupId": "godachat:" + groupName.lowercased().replacingOccurrences(of: " ", with: "_"),
+            "groupName": groupName,
+            "messages": payloadMsgs,
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return (false, "Không kết nối được tới máy chủ GODA OPS.")
+        }
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        if (200...299).contains(http.statusCode) {
+            let inserted = json["inserted"] as? Int ?? 0
+            return (true, "Đã gửi \(inserted) tin mới của \"\(groupName)\" sang GODA OPS.")
+        }
+        return (false, (json["error"] as? String) ?? "HTTP \(http.statusCode)")
+    }
+}

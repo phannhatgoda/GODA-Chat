@@ -1,0 +1,885 @@
+import AppKit
+import SwiftUI
+import WebKit
+
+struct WebViewContainer: NSViewRepresentable {
+    @ObservedObject var session: AccountWebSession
+
+    func makeNSView(context: Context) -> NSView {
+        let holder = NSView()
+        holder.wantsLayer = true
+        attach(session.webView, to: holder)
+        return holder
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if nsView.subviews.first !== session.webView {
+            nsView.subviews.forEach { $0.removeFromSuperview() }
+            attach(session.webView, to: nsView)
+        }
+    }
+
+    private func attach(_ wv: WKWebView, to holder: NSView) {
+        wv.removeFromSuperview()
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            wv.topAnchor.constraint(equalTo: holder.topAnchor),
+            wv.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+        ])
+    }
+}
+
+/// Reusable tactile vertical drag divider with resize cursor & double-click reset.
+final class DragDividerVM: ObservableObject {
+    @Published var isHovering = false
+    var dragStartValue: CGFloat?
+}
+
+struct VerticalDragDivider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let resetValue: Double
+    var inverted: Bool = false
+    var onEnded: (() -> Void)?
+    @StateObject private var vm = DragDividerVM()
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(vm.isHovering ? Color(hex: "#1D4ED8").opacity(0.65) : Color.secondary.opacity(0.18))
+                .frame(width: vm.isHovering ? 2.5 : 1)
+            // Wider invisible hit zone so grabbing is effortless
+            Rectangle()
+                .fill(Color.clear)
+                .frame(width: 9)
+        }
+        .frame(width: 9)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            vm.isHovering = hovering
+            if hovering {
+                NSCursor.resizeLeftRight.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { gesture in
+                    if vm.dragStartValue == nil {
+                        vm.dragStartValue = CGFloat(value)
+                    }
+                    let delta = inverted ? -gesture.translation.width : gesture.translation.width
+                    let next = Double((vm.dragStartValue ?? CGFloat(value)) + delta)
+                    value = min(range.upperBound, max(range.lowerBound, next))
+                }
+                .onEnded { _ in
+                    vm.dragStartValue = nil
+                    onEnded?()
+                }
+        )
+        .onTapGesture(count: 2) {
+            value = resetValue
+            onEnded?()
+        }
+        .help("Kéo qua lại để đổi độ rộng (bấm đúp để đặt lại)")
+    }
+}
+
+final class HoverStateVM: ObservableObject {
+    @Published var isHovering = false
+}
+
+struct MainView: View {
+    @EnvironmentObject var app: AppState
+
+    private var sidebarExpanded: Bool {
+        app.config.sidebarWidth >= 136
+    }
+
+    var body: some View {
+        ZStack {
+            if app.isLocked {
+                lockScreen
+            } else {
+                HStack(spacing: 0) {
+                    if !app.isSidebarCollapsed {
+                        sidebarRail
+                            .frame(width: CGFloat(app.config.sidebarWidth))
+                        VerticalDragDivider(
+                            value: $app.config.sidebarWidth,
+                            range: 68...240,
+                            resetValue: 84,
+                            onEnded: { app.saveConfig() }
+                        )
+                    }
+
+                    VStack(spacing: 0) {
+                        topToolbar
+                        if app.config.showAddressBar, let acc = app.activeAccount {
+                            addressBar(for: acc)
+                        }
+                        Divider()
+                        mainContent
+                    }
+                }
+                .overlay(alignment: .trailing) {
+                    if app.showNotificationsDrawer {
+                        HStack(spacing: 0) {
+                            VerticalDragDivider(
+                                value: $app.config.notificationsDrawerWidth,
+                                range: 280...540,
+                                resetValue: 340,
+                                inverted: true,
+                                onEnded: { app.saveConfig() }
+                            )
+                            NotificationsDrawer()
+                                .frame(width: CGFloat(app.config.notificationsDrawerWidth))
+                        }
+                        .shadow(color: .black.opacity(0.18), radius: 14, x: -4, y: 0)
+                        .transition(.move(edge: .trailing))
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if let toast = app.toastMessage {
+                        Text(toast)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color(hex: "#0F172A").opacity(0.92), in: Capsule())
+                            .padding(.bottom, 16)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.16), value: app.isSidebarCollapsed)
+        .animation(.easeInOut(duration: 0.16), value: app.showNotificationsDrawer)
+        .animation(.easeInOut(duration: 0.16), value: app.toastMessage)
+        .sheet(isPresented: $app.showAddAccountSheet) {
+            AccountEditorSheet(existing: nil)
+                .environmentObject(app)
+        }
+        .sheet(item: $app.editingAccount) { acc in
+            AccountEditorSheet(existing: acc)
+                .environmentObject(app)
+        }
+        .sheet(isPresented: $app.showCommandPalette) {
+            CommandPaletteView()
+                .environmentObject(app)
+        }
+    }
+
+    // MARK: - Sidebar Rail
+    private var sidebarRail: some View {
+        VStack(spacing: 6) {
+            SidebarActionTile(
+                title: "GODA AI",
+                symbol: "sparkles.rectangle.stack.fill",
+                isActive: app.activeScreen == .godaAI,
+                expanded: sidebarExpanded,
+                tint: Color(hex: "#1D4ED8"),
+                iconColor: app.activeScreen == .godaAI ? Color(hex: "#FCD34D") : .primary
+            ) {
+                app.activeScreen = .godaAI
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 10)
+            .help("Trung tâm GODA AI — Tóm tắt & Lịch định kỳ (⌘⇧B)")
+
+            Divider().padding(.horizontal, 10)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 6) {
+                    ForEach(app.config.accounts) { acc in
+                        SidebarAccountTile(
+                            account: acc,
+                            session: app.pool.session(for: acc),
+                            isSelected: app.activeScreen == .account(acc.id),
+                            isSecondary: app.isSplitView && app.secondaryAccountID == acc.id,
+                            expanded: sidebarExpanded
+                        ) {
+                            app.selectAccount(acc.id)
+                        }
+                        .padding(.horizontal, 6)
+                        .contextMenu {
+                            Button(app.pool.session(for: acc).isSleeping ? "Đánh thức" : "Cho ngủ (giải phóng RAM)") {
+                                let s = app.pool.session(for: acc)
+                                if s.isSleeping { s.wakeIfNeeded() } else { s.sleep() }
+                            }
+                            Button("Tải lại") { app.pool.session(for: acc).reload() }
+                            Divider()
+                            Button("Về trang chủ") { app.pool.session(for: acc).loadHome() }
+                            Button("Đặt trang này làm trang chủ") { app.setCurrentPageAsHome(acc) }
+                            Divider()
+                            Button("Tóm tắt riêng bằng GODA AI") { app.summarizeAccount(acc) }
+                            Button("Mở cạnh nhau (Split View)") {
+                                app.secondaryAccountID = acc.id
+                                app.isSplitView = true
+                            }
+                            Button(acc.isMuted ? "Bật âm thanh" : "Tắt âm thanh") {
+                                var copy = acc; copy.isMuted.toggle(); app.updateAccount(copy)
+                            }
+                            Button(acc.allowCloudAI ? "Khóa Chỉ AI Local" : "Cho phép AI Cloud (lọc PII)") {
+                                var copy = acc; copy.allowCloudAI.toggle(); app.updateAccount(copy)
+                            }
+                            Divider()
+                            Button("Nhân bản tài khoản…") { app.duplicateAccount(acc) }
+                            Button("Chuyển lên trên") { app.moveAccount(from: acc.id, offset: -1) }
+                            Button("Chuyển xuống dưới") { app.moveAccount(from: acc.id, offset: 1) }
+                            Button("Cài đặt tài khoản…") { app.editingAccount = acc }
+                            Divider()
+                            Button("Gỡ khỏi GODA Chat…", role: .destructive) { app.deleteAccount(acc.id) }
+                        }
+                    }
+
+                    // Full-box Add button
+                    Button {
+                        app.showAddAccountSheet = true
+                    } label: {
+                        Group {
+                            if sidebarExpanded {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                                    Text("Thêm tài khoản")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                            } else {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.10))
+                                    .frame(height: 42)
+                                    .frame(maxWidth: .infinity)
+                                    .overlay(
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 17, weight: .medium))
+                                            .foregroundColor(.secondary)
+                                    )
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .contentShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 6)
+                    .help("Thêm tài khoản không giới hạn (⌘N)")
+                }
+                .padding(.vertical, 4)
+            }
+
+            Spacer(minLength: 4)
+            Divider().padding(.horizontal, 10)
+
+            // Bottom utility rail (Bell, Focus/DND, Gear) with full-box hit area
+            VStack(spacing: 4) {
+                SidebarUtilityButton(
+                    icon: app.unreadNotificationsCount > 0 ? "bell.badge.fill" : "bell",
+                    label: "Thông báo",
+                    badge: app.unreadNotificationsCount,
+                    isActive: app.showNotificationsDrawer,
+                    expanded: sidebarExpanded
+                ) {
+                    app.showNotificationsDrawer.toggle()
+                }
+                .help("Hộp thông báo chung (⌘⇧I)")
+
+                SidebarUtilityButton(
+                    icon: app.isFocusQuietNow ? "moon.fill" : "clock",
+                    label: app.isFocusQuietNow ? "Đang yên tĩnh" : "Lịch & Tập trung",
+                    badge: 0,
+                    isActive: app.activeScreen == .godaAI,
+                    expanded: sidebarExpanded
+                ) {
+                    app.activeScreen = .godaAI
+                }
+                .help("Lịch tóm tắt định kỳ & GODA AI")
+
+                SidebarUtilityButton(
+                    icon: app.updateManager.hasUpdateAvailable ? "arrow.down.circle.fill" : "gearshape",
+                    label: app.updateManager.hasUpdateAvailable ? "Có bản mới!" : "Cài đặt",
+                    badge: 0,
+                    isActive: app.activeScreen == .settings,
+                    expanded: sidebarExpanded,
+                    tint: app.updateManager.hasUpdateAvailable ? .green : nil
+                ) {
+                    app.activeScreen = .settings
+                }
+                .help(app.updateManager.hasUpdateAvailable ? "Đã có bản cập nhật mới — mở Cài đặt" : "Cài đặt & Bảo mật AI")
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 10)
+        }
+        .background(.ultraThinMaterial)
+    }
+
+    // MARK: - Top Toolbar
+    private var topToolbar: some View {
+        HStack(spacing: 10) {
+            Button {
+                app.isSidebarCollapsed.toggle()
+            } label: {
+                Image(systemName: "sidebar.left")
+            }
+            .buttonStyle(.borderless)
+            .help("Ẩn/hiện thanh bên")
+
+            if let acc = app.activeAccount {
+                HStack(spacing: 7) {
+                    if let img = app.pool.session(for: acc).favicon {
+                        Image(nsImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 19, height: 19)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    } else {
+                        Circle()
+                            .fill(Color(hex: acc.colorHex))
+                            .frame(width: 19, height: 19)
+                            .overlay(
+                                Image(systemName: acc.symbolName)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.white)
+                            )
+                    }
+                    Text(acc.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                    if !acc.allowCloudAI {
+                        Label("Local", systemImage: "lock.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.12), in: Capsule())
+                            .help("Tài khoản này chỉ dùng AI Local — không gửi dữ liệu lên Cloud API")
+                    }
+                    if app.pool.session(for: acc).isLoading {
+                        ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
+                    }
+                }
+            } else if app.activeScreen == .godaAI {
+                Label("GODA AI — Tóm tắt đa nguồn & Lịch định kỳ", systemImage: "sparkles")
+                    .font(.system(size: 13.5, weight: .semibold))
+            } else {
+                Label("Cài đặt", systemImage: "gearshape.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+            }
+
+            Spacer()
+
+            if app.digest.isRunning {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.6).frame(width: 14, height: 14)
+                    Text(app.digest.statusText.isEmpty ? "Đang tóm tắt…" : app.digest.statusText)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color(hex: "#1D4ED8").opacity(0.08), in: Capsule())
+            }
+
+            if let acc = app.activeAccount {
+                Button {
+                    app.summarizeAccount(acc)
+                } label: {
+                    Label("Tóm tắt AI", systemImage: "sparkles")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#1D4ED8"))
+                .controlSize(.small)
+                .help("Đọc và tóm tắt riêng tài khoản \(acc.name) (⌘⇧S)")
+
+                Button {
+                    app.showQuickRepliesPopover.toggle()
+                } label: {
+                    Image(systemName: "text.bubble")
+                }
+                .buttonStyle(.borderless)
+                .help("Mẫu câu trả lời nhanh")
+                .popover(isPresented: $app.showQuickRepliesPopover) {
+                    QuickRepliesPopover(targetAccount: acc)
+                        .environmentObject(app)
+                }
+
+                Button {
+                    app.toggleSplitView()
+                } label: {
+                    Image(systemName: "rectangle.split.2x1")
+                        .foregroundColor(app.isSplitView ? Color(hex: "#1D4ED8") : .primary)
+                }
+                .buttonStyle(.borderless)
+                .help("Mở 2 tài khoản song song (⌘D)")
+
+                Button {
+                    app.pool.session(for: acc).reload()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Tải lại trang (⌘R)")
+
+                Button {
+                    var copy = acc; copy.isMuted.toggle(); app.updateAccount(copy)
+                } label: {
+                    Image(systemName: acc.isMuted ? "speaker.slash.fill" : "speaker.wave.2")
+                        .foregroundColor(acc.isMuted ? .orange : .primary)
+                }
+                .buttonStyle(.borderless)
+                .help(acc.isMuted ? "Đang tắt tiếng" : "Tắt tiếng tab này")
+
+                Button {
+                    let s = app.pool.session(for: acc)
+                    if s.isSleeping { s.wakeIfNeeded() } else { s.sleep() }
+                } label: {
+                    Image(systemName: app.pool.session(for: acc).isSleeping ? "sun.max.fill" : "moon.zzz")
+                }
+                .buttonStyle(.borderless)
+                .help("Ngủ / Đánh thức để tiết kiệm RAM")
+            }
+
+            Button {
+                app.showDownloadsPopover.toggle()
+            } label: {
+                Image(systemName: "arrow.down.circle")
+            }
+            .buttonStyle(.borderless)
+            .help("Tệp đã tải về")
+            .popover(isPresented: $app.showDownloadsPopover) {
+                DownloadsPopover()
+                    .environmentObject(app)
+            }
+
+            Button {
+                app.showCommandPalette = true
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "magnifyingglass")
+                    Text("⌘K").font(.system(size: 10.5, weight: .medium))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("Bảng lệnh nhanh (⌘K)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(NSColor.windowBackgroundColor))
+    }
+
+    private func addressBar(for acc: ChatAccount) -> some View {
+        let session = app.pool.session(for: acc)
+        return HStack(spacing: 8) {
+            Button { session.webView.goBack() } label: { Image(systemName: "chevron.left") }
+                .buttonStyle(.borderless)
+            Button { session.webView.goForward() } label: { Image(systemName: "chevron.right") }
+                .buttonStyle(.borderless)
+            Text(session.webView.url?.absoluteString ?? acc.urlString)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            Button("Đặt làm trang chủ") { app.setCurrentPageAsHome(acc) }
+                .controlSize(.mini)
+            Button {
+                app.config.showAddressBar = false
+                app.saveConfig()
+            } label: {
+                Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+    }
+
+    // MARK: - Main Content Area
+    @ViewBuilder
+    private var mainContent: some View {
+        switch app.activeScreen {
+        case .account(let id):
+            if let acc = app.config.accounts.first(where: { $0.id == id }) {
+                if app.isSplitView, let sec = app.secondaryAccount, sec.id != acc.id {
+                    GeometryReader { geo in
+                        let leftWidth = max(280, min(geo.size.width - 289, geo.size.width * CGFloat(app.config.splitViewRatio)))
+                        HStack(spacing: 0) {
+                            WebViewContainer(session: app.pool.session(for: acc))
+                                .frame(width: leftWidth)
+
+                            SplitRatioDivider(ratio: $app.config.splitViewRatio, totalWidth: geo.size.width) {
+                                app.saveConfig()
+                            }
+
+                            VStack(spacing: 0) {
+                                HStack(spacing: 6) {
+                                    Picker("", selection: Binding(
+                                        get: { app.secondaryAccountID ?? sec.id },
+                                        set: { app.secondaryAccountID = $0 }
+                                    )) {
+                                        ForEach(app.config.accounts.filter { $0.id != acc.id }) { item in
+                                            Text(item.name).tag(item.id)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(maxWidth: 190)
+                                    Spacer()
+                                    Button {
+                                        app.isSplitView = false
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(NSColor.controlBackgroundColor))
+                                Divider()
+                                WebViewContainer(session: app.pool.session(for: sec))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                } else {
+                    WebViewContainer(session: app.pool.session(for: acc))
+                }
+            } else {
+                BriefingView()
+            }
+        case .godaAI:
+            BriefingView()
+        case .settings:
+            SettingsView()
+        }
+    }
+
+    private var lockScreen: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 48))
+                .foregroundColor(Color(hex: "#1D4ED8"))
+            Text("GODA Chat đang khóa")
+                .font(.title2.bold())
+            Text("Xác thực bằng Touch ID hoặc mật khẩu máy để tiếp tục.")
+                .foregroundColor(.secondary)
+            Button("Mở khóa bằng Touch ID") {
+                app.unlockWithTouchID()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(hex: "#1D4ED8"))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(NSColor.windowBackgroundColor))
+    }
+}
+
+struct SplitRatioDivider: View {
+    @Binding var ratio: Double
+    let totalWidth: CGFloat
+    var onEnded: (() -> Void)?
+    @StateObject private var vm = DragDividerVM()
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(vm.isHovering ? Color(hex: "#1D4ED8").opacity(0.65) : Color.secondary.opacity(0.2))
+                .frame(width: vm.isHovering ? 3 : 1)
+            Rectangle()
+                .fill(Color.clear)
+                .frame(width: 9)
+        }
+        .frame(width: 9)
+        .contentShape(Rectangle())
+        .onHover { h in
+            vm.isHovering = h
+            if h { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { g in
+                    if vm.dragStartValue == nil { vm.dragStartValue = CGFloat(ratio) }
+                    guard totalWidth > 0 else { return }
+                    let next = Double((vm.dragStartValue ?? 0.5) + (g.translation.width / totalWidth))
+                    ratio = min(0.75, max(0.25, next))
+                }
+                .onEnded { _ in
+                    vm.dragStartValue = nil
+                    onEnded?()
+                }
+        )
+        .onTapGesture(count: 2) {
+            ratio = 0.5
+            onEnded?()
+        }
+    }
+}
+
+struct SidebarActionTile: View {
+    let title: String
+    let symbol: String
+    let isActive: Bool
+    let expanded: Bool
+    let tint: Color
+    let iconColor: Color
+    let action: () -> Void
+    @StateObject private var hover = HoverStateVM()
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if expanded {
+                    HStack(spacing: 9) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(isActive
+                                      ? LinearGradient(colors: [tint, Color(hex: "#0284C7")], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                      : LinearGradient(colors: [Color.secondary.opacity(0.14), Color.secondary.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+                                .frame(width: 34, height: 34)
+                            Image(systemName: symbol)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(iconColor)
+                        }
+                        Text(title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(isActive ? tint : .primary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                } else {
+                    VStack(spacing: 3) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(isActive
+                                      ? LinearGradient(colors: [tint, Color(hex: "#0284C7")], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                      : LinearGradient(colors: [Color.secondary.opacity(0.14), Color.secondary.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: symbol)
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundColor(iconColor)
+                        }
+                        Text(title)
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(isActive ? tint : .secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(hover.isHovering ? Color.primary.opacity(0.06) : Color.clear)
+            )
+            .frame(maxWidth: .infinity)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.isHovering = $0 }
+    }
+}
+
+struct SidebarAccountTile: View {
+    let account: ChatAccount
+    @ObservedObject var session: AccountWebSession
+    let isSelected: Bool
+    let isSecondary: Bool
+    let expanded: Bool
+    let action: () -> Void
+    @StateObject private var hover = HoverStateVM()
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if expanded {
+                    HStack(spacing: 9) {
+                        avatarIcon(size: 34)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(account.name)
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                .foregroundColor(isSelected ? .primary : .secondary)
+                                .lineLimit(1)
+                            Text(session.isSleeping ? "Đang ngủ" : (account.allowCloudAI ? "Cloud OK" : "Local"))
+                                .font(.system(size: 9.5))
+                                .foregroundColor(session.isSleeping ? .secondary : (account.allowCloudAI ? .orange : .green))
+                        }
+                        Spacer(minLength: 2)
+                        if session.unreadCount > 0 {
+                            Text(session.unreadCount > 99 ? "99+" : "\(session.unreadCount)")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(hex: "#0068FF"), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                } else {
+                    VStack(spacing: 3) {
+                        avatarIcon(size: 46)
+                        Text(account.name)
+                            .font(.system(size: 9.5, weight: isSelected ? .semibold : .regular))
+                            .foregroundColor(isSelected ? .primary : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 2)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected
+                          ? Color(hex: account.colorHex).opacity(0.16)
+                          : (hover.isHovering ? Color.primary.opacity(0.06) : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color(hex: account.colorHex).opacity(0.85) : (isSecondary ? Color(hex: "#F59E0B") : Color.clear),
+                        lineWidth: 1.5
+                    )
+            )
+            .frame(maxWidth: .infinity)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.isHovering = $0 }
+        .help("\(account.name) \(session.isSleeping ? "(Đang ngủ)" : "(Đang chạy)") • \(account.allowCloudAI ? "AI Cloud cho phép" : "Chỉ AI Local")")
+    }
+
+    private func avatarIcon(size: CGFloat) -> some View {
+        ZStack {
+            Group {
+                if let img = session.favicon {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: size * 0.72, height: size * 0.72)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(hex: account.colorHex))
+                        .frame(width: size * 0.82, height: size * 0.82)
+                        .overlay(
+                            Image(systemName: account.symbolName)
+                                .font(.system(size: size * 0.36, weight: .semibold))
+                                .foregroundColor(.white)
+                        )
+                }
+            }
+            .saturation(session.isSleeping ? 0.12 : 1.0)
+            .opacity(session.isSleeping ? 0.62 : 1.0)
+
+            if !expanded && session.unreadCount > 0 {
+                Text(session.unreadCount > 99 ? "99+" : "\(session.unreadCount)")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color(hex: "#0068FF"), in: Capsule())
+                    .offset(x: size * 0.35, y: -size * 0.35)
+            }
+
+            if session.isSleeping {
+                Circle()
+                    .fill(Color(NSColor.windowBackgroundColor))
+                    .frame(width: 15, height: 15)
+                    .overlay(
+                        Image(systemName: "moon.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundColor(.secondary)
+                    )
+                    .offset(x: size * 0.32, y: size * 0.32)
+            }
+
+            if !account.allowCloudAI {
+                Circle()
+                    .fill(Color(hex: "#F59E0B"))
+                    .frame(width: 8, height: 8)
+                    .overlay(Circle().stroke(Color(NSColor.windowBackgroundColor), lineWidth: 1.5))
+                    .offset(x: -size * 0.32, y: size * 0.32)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct SidebarUtilityButton: View {
+    let icon: String
+    let label: String
+    let badge: Int
+    let isActive: Bool
+    let expanded: Bool
+    var tint: Color?
+    let action: () -> Void
+    @StateObject private var hover = HoverStateVM()
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: icon)
+                        .font(.system(size: 15.5))
+                        .foregroundColor(tint ?? (isActive ? Color(hex: "#1D4ED8") : .secondary))
+                        .frame(width: 28, height: 26)
+                    if !expanded && badge > 0 {
+                        Text(badge > 99 ? "99+" : "\(badge)")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color(hex: "#1D4ED8"), in: Capsule())
+                            .offset(x: 6, y: -2)
+                    }
+                }
+                if expanded {
+                    Text(label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(tint ?? (isActive ? Color(hex: "#1D4ED8") : .secondary))
+                        .lineLimit(1)
+                    Spacer()
+                    if badge > 0 {
+                        Text(badge > 99 ? "99+" : "\(badge)")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color(hex: "#1D4ED8"), in: Capsule())
+                    }
+                }
+            }
+            .padding(.horizontal, expanded ? 8 : 0)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(hover.isHovering ? Color.primary.opacity(0.06) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.isHovering = $0 }
+    }
+}

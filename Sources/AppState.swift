@@ -1,0 +1,473 @@
+import AppKit
+import Foundation
+import LocalAuthentication
+import ServiceManagement
+import SwiftUI
+
+enum MainScreen: Equatable {
+    case account(UUID)
+    case godaAI
+    case settings
+}
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var config: AppConfig
+    @Published var activeScreen: MainScreen = .godaAI
+    @Published var isSidebarCollapsed: Bool = false
+    @Published var isSplitView: Bool = false
+    @Published var secondaryAccountID: UUID?
+
+    @Published var notifications: [NotificationItem] = []
+    @Published var downloads: [DownloadRecord] = []
+    @Published var totalUnread: Int = 0
+    @Published var isLocked: Bool = false
+
+    @Published var showAddAccountSheet: Bool = false
+    @Published var editingAccount: ChatAccount?
+    @Published var showCommandPalette: Bool = false
+    @Published var showNotificationsDrawer: Bool = false
+    @Published var showDownloadsPopover: Bool = false
+    @Published var showQuickRepliesPopover: Bool = false
+    @Published var toastMessage: String?
+
+    let pool = WebViewPool()
+    let digest = DigestManager()
+    let updateManager = UpdateManager.shared
+
+    private let configURL: URL
+    private var sleepTimer: Timer?
+    private var scheduleTimer: Timer?
+    private var autoCaptureTimer: Timer?
+
+    init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("GODA Chat", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        configURL = dir.appendingPathComponent("config.json")
+
+        if let data = try? Data(contentsOf: configURL),
+           let loaded = try? JSONDecoder().decode(AppConfig.self, from: data) {
+            config = loaded
+        } else {
+            let workWS = Workspace(name: "Tất cả", symbol: "square.grid.2x2", colorHex: "#1D4ED8")
+            let fptWS = Workspace(name: "FPT & Mail", symbol: "building.2", colorHex: "#F37021")
+            let starter = ServiceCatalog.starterAccounts()
+            config = AppConfig(
+                workspaces: [workWS, fptWS],
+                accounts: starter,
+                selectedWorkspaceID: workWS.id,
+                selectedAccountID: starter.first?.id,
+                schedules: [
+                    DigestSchedule(name: "Bản tin đầu ngày", enabled: true, frequency: .dailyMorning, hour: 8, minute: 0, lookbackHours: 16),
+                    DigestSchedule(name: "Tổng kết cuối ngày", enabled: false, frequency: .dailyEvening, hour: 17, minute: 30, lookbackHours: 10),
+                    DigestSchedule(name: "Báo cáo đầu tuần", enabled: true, frequency: .weeklyMonday, hour: 8, minute: 15, lookbackHours: 72),
+                ]
+            )
+            saveConfig()
+        }
+
+        if let first = config.selectedAccountID ?? config.accounts.first?.id {
+            activeScreen = .account(first)
+        } else {
+            activeScreen = .godaAI
+        }
+
+        notifications = DatabaseStore.shared.fetchNotifications()
+        isLocked = config.enableTouchIDLock
+
+        updateManager.autoCheckEnabled = { [weak self] in self?.config.autoCheckUpdates ?? true }
+        updateManager.autoInstallEnabled = { [weak self] in self?.config.autoInstallUpdates ?? false }
+
+        wireCallbacks()
+        startTimers()
+        observeScreenSleep()
+        DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
+
+        Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            self.updateManager.checkSilentlyIfDue()
+        }
+    }
+
+    var unreadNotificationsCount: Int {
+        notifications.filter { !$0.isRead }.count
+    }
+
+    var activeAccount: ChatAccount? {
+        guard case .account(let id) = activeScreen else { return nil }
+        return config.accounts.first(where: { $0.id == id })
+    }
+
+    var secondaryAccount: ChatAccount? {
+        guard let sid = secondaryAccountID else { return nil }
+        return config.accounts.first(where: { $0.id == sid })
+    }
+
+    var isFocusQuietNow: Bool {
+        if config.manualDoNotDisturb { return true }
+        guard config.enableFocusQuietHours else { return false }
+        let cal = Calendar.current
+        let weekday = cal.component(.weekday, from: Date())
+        if !config.focusDays.contains(weekday) { return false }
+        let hour = cal.component(.hour, from: Date())
+        if config.focusStartHour > config.focusEndHour {
+            return hour >= config.focusStartHour || hour < config.focusEndHour
+        }
+        return hour >= config.focusStartHour && hour < config.focusEndHour
+    }
+
+    private func observeScreenSleep() {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.config.enableTouchIDLock, self.config.lockOnScreenSleep else { return }
+                self.isLocked = true
+            }
+        }
+        DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.config.enableTouchIDLock, self.config.lockOnScreenSleep else { return }
+                self.isLocked = true
+            }
+        }
+    }
+
+    private func wireCallbacks() {
+        pool.openFilesAfterDownload = config.openFilesAfterDownload
+
+        pool.onNotification = { [weak self] account, title, body in
+            guard let self else { return }
+            let item = NotificationItem(
+                accountID: account.id,
+                accountName: account.name,
+                threadID: nil,
+                title: title.isEmpty ? account.name : title,
+                body: body,
+                receivedAt: Date(),
+                isRead: false
+            )
+            self.notifications.insert(item, at: 0)
+            if self.notifications.count > 200 { self.notifications.removeLast() }
+            DatabaseStore.shared.saveNotification(item)
+
+            if account.includeInDigest && (!title.isEmpty || !body.isEmpty) {
+                let msg = CapturedMessage(
+                    id: "notif_\(item.id.uuidString)",
+                    accountID: account.id,
+                    accountName: account.name,
+                    adapter: account.adapter.rawValue,
+                    threadID: "notif:" + title.lowercased().prefix(40),
+                    threadTitle: title.isEmpty ? account.name : title,
+                    sender: title.isEmpty ? account.name : title,
+                    isMe: false,
+                    content: body,
+                    links: Self.extractLinks(from: body),
+                    capturedAt: item.receivedAt,
+                    source: "notification"
+                )
+                DatabaseStore.shared.saveMessages([msg])
+            }
+
+            if !self.isFocusQuietNow {
+                let allowPreview = self.config.showNotificationPreviewGlobally && !(self.isLocked && self.config.hidePreviewWhenLocked)
+                NotificationManager.shared.postChatNotification(
+                    account: account,
+                    title: title,
+                    body: body,
+                    showPreviewGlobally: allowPreview,
+                    soundEnabled: self.config.notificationSoundEnabled
+                )
+            }
+        }
+
+        pool.onBadgeChanged = { [weak self] _, _ in
+            guard let self else { return }
+            let total = self.pool.totalUnread()
+            self.totalUnread = total
+            NotificationManager.shared.updateDockBadge(total: self.config.showDockBadge ? total : 0)
+        }
+
+        pool.onDownloadStarted = { [weak self] record in
+            self?.downloads.insert(record, at: 0)
+        }
+
+        pool.onDownloadFinished = { [weak self] id, url, failed in
+            guard let self, let idx = self.downloads.firstIndex(where: { $0.id == id }) else { return }
+            self.downloads[idx].finishedAt = Date()
+            self.downloads[idx].destinationURL = url
+            self.downloads[idx].isFailed = failed
+            self.showToast(failed ? "Tải file thất bại: \(url.lastPathComponent)" : "Đã tải: \(url.lastPathComponent)")
+        }
+
+        NotificationManager.shared.onOpenAccount = { [weak self] id in
+            self?.selectAccount(id)
+        }
+        NotificationManager.shared.onOpenBriefing = { [weak self] in
+            self?.activeScreen = .godaAI
+        }
+    }
+
+    private func startTimers() {
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let activeID = self.activeAccount?.id
+                self.pool.checkAutoSleep(
+                    activeAccountID: activeID,
+                    defaultMinutes: self.config.defaultAutoSleepMinutes,
+                    maxAwake: self.config.maxAwakeAccounts
+                )
+            }
+        }
+
+        scheduleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                var copy = self.config.schedules
+                let changed = await self.digest.checkDueSchedules(
+                    schedules: &copy,
+                    accounts: self.config.accounts,
+                    watchedThreads: self.config.watchedThreads,
+                    pool: self.pool,
+                    aiSettings: self.config.aiSettings
+                )
+                if changed {
+                    self.config.schedules = copy
+                    self.saveConfig()
+                }
+            }
+        }
+
+        autoCaptureTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.config.aiSettings.autoCaptureOnScroll, let acc = self.activeAccount, acc.includeInDigest else { return }
+                let session = self.pool.session(for: acc)
+                let msgs = await session.extractCurrentMessages()
+                DatabaseStore.shared.saveMessages(msgs)
+            }
+        }
+    }
+
+    func saveConfig() {
+        pool.openFilesAfterDownload = config.openFilesAfterDownload
+        pool.syncAccounts(config.accounts)
+        NotificationManager.shared.updateDockBadge(total: config.showDockBadge ? totalUnread : 0)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(config) {
+            try? data.write(to: configURL, options: .atomic)
+        }
+    }
+
+    func selectAccount(_ id: UUID) {
+        guard let acc = config.accounts.first(where: { $0.id == id }) else { return }
+        config.selectedAccountID = id
+        activeScreen = .account(id)
+        pool.session(for: acc).wakeIfNeeded()
+        saveConfig()
+    }
+
+    func addAccount(_ acc: ChatAccount) {
+        var next = acc
+        next.sortOrder = config.accounts.count
+        config.accounts.append(next)
+        selectAccount(next.id)
+        showToast("Đã thêm \(next.name)")
+    }
+
+    func duplicateAccount(_ acc: ChatAccount) {
+        var copy = acc
+        copy.id = UUID()
+        copy.storeUUID = UUID() // Fresh isolated login session!
+        copy.name = "\(acc.name) (2)"
+        copy.createdAt = Date()
+        copy.sortOrder = config.accounts.count
+        config.accounts.append(copy)
+        selectAccount(copy.id)
+        showToast("Đã nhân bản tài khoản \(copy.name) (phiên đăng nhập riêng)")
+    }
+
+    func setCurrentPageAsHome(_ acc: ChatAccount) {
+        let session = pool.session(for: acc)
+        guard let url = session.webView.url?.absoluteString, url.hasPrefix("http") else {
+            showToast("Chưa có URL trang hiện tại")
+            return
+        }
+        var copy = acc
+        copy.urlString = url
+        updateAccount(copy)
+        showToast("Đã đặt trang hiện tại làm trang chủ của \(acc.name)")
+    }
+
+    func updateAccount(_ updated: ChatAccount) {
+        guard let idx = config.accounts.firstIndex(where: { $0.id == updated.id }) else { return }
+        config.accounts[idx] = updated
+        saveConfig()
+    }
+
+    func deleteAccount(_ id: UUID) {
+        pool.removeSession(for: id)
+        config.accounts.removeAll { $0.id == id }
+        config.watchedThreads.removeAll { $0.accountID == id }
+        if case .account(let cur) = activeScreen, cur == id {
+            if let first = config.accounts.first {
+                activeScreen = .account(first.id)
+            } else {
+                activeScreen = .godaAI
+            }
+        }
+        if secondaryAccountID == id {
+            secondaryAccountID = nil
+            isSplitView = false
+        }
+        saveConfig()
+    }
+
+    func moveAccount(from id: UUID, offset: Int) {
+        guard let idx = config.accounts.firstIndex(where: { $0.id == id }) else { return }
+        let newIdx = max(0, min(config.accounts.count - 1, idx + offset))
+        guard newIdx != idx else { return }
+        let item = config.accounts.remove(at: idx)
+        config.accounts.insert(item, at: newIdx)
+        for i in config.accounts.indices { config.accounts[i].sortOrder = i }
+        saveConfig()
+    }
+
+    func toggleSplitView() {
+        isSplitView.toggle()
+        if isSplitView && secondaryAccountID == nil {
+            secondaryAccountID = config.accounts.first(where: { $0.id != activeAccount?.id })?.id
+        }
+    }
+
+    func togglePinThread(accountID: UUID, threadID: String, threadTitle: String) {
+        if let idx = config.watchedThreads.firstIndex(where: { $0.accountID == accountID && $0.threadID == threadID }) {
+            config.watchedThreads.remove(at: idx)
+        } else {
+            config.watchedThreads.append(WatchedThread(accountID: accountID, threadID: threadID, threadTitle: threadTitle, pinnedForDigest: true))
+        }
+        saveConfig()
+    }
+
+    func summarizeAccount(_ acc: ChatAccount, lookbackHours: Int = 48) {
+        activeScreen = .godaAI
+        Task {
+            _ = await digest.runDigest(
+                accounts: [acc],
+                watchedThreads: config.watchedThreads,
+                pool: pool,
+                aiSettings: config.aiSettings,
+                periodLabel: "\(acc.name) (tức thời)",
+                lookbackHours: lookbackHours,
+                includeOnlyPinned: false,
+                sweepLiveWebViews: true
+            )
+        }
+    }
+
+    func summarizeActiveAccountNow() {
+        guard let acc = activeAccount else {
+            activeScreen = .godaAI
+            return
+        }
+        summarizeAccount(acc)
+    }
+
+    func markAllNotificationsRead() {
+        for i in notifications.indices { notifications[i].isRead = true }
+        DatabaseStore.shared.markAllNotificationsRead()
+    }
+
+    func updateLaunchAtLogin(_ enabled: Bool) {
+        config.launchAtLogin = enabled
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            showToast("Không cập nhật được mở cùng macOS: \(error.localizedDescription)")
+        }
+        saveConfig()
+    }
+
+    func unlockWithTouchID() {
+        let ctx = LAContext()
+        var err: NSError?
+        if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
+            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Mở khóa GODA Chat") { success, _ in
+                Task { @MainActor in
+                    if success { self.isLocked = false }
+                }
+            }
+        } else {
+            isLocked = false
+        }
+    }
+
+    func resetDefaultsKeepAccounts() {
+        let keptAccounts = config.accounts
+        let keptWS = config.workspaces
+        let keptSchedules = config.schedules
+        let keptThreads = config.watchedThreads
+        config = AppConfig(
+            workspaces: keptWS,
+            accounts: keptAccounts,
+            selectedWorkspaceID: keptWS.first?.id,
+            selectedAccountID: keptAccounts.first?.id,
+            schedules: keptSchedules,
+            watchedThreads: keptThreads
+        )
+        saveConfig()
+        showToast("Đã đặt lại cài đặt mặc định (giữ nguyên tài khoản & phiên đăng nhập)")
+    }
+
+    func exportConfigJSON() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "goda-chat-backup.json"
+        panel.allowedContentTypes = [.json]
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url, let self else { return }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(self.config) {
+                try? data.write(to: url)
+                self.showToast("Đã xuất cấu hình (không gồm API key)")
+            }
+        }
+    }
+
+    func importConfigJSON() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url, let self else { return }
+            if let data = try? Data(contentsOf: url),
+               let imported = try? JSONDecoder().decode(AppConfig.self, from: data) {
+                self.config = imported
+                self.saveConfig()
+                self.showToast("Đã khôi phục cấu hình thành công")
+            } else {
+                self.showToast("File cấu hình không hợp lệ")
+            }
+        }
+    }
+
+    func showToast(_ msg: String) {
+        toastMessage = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if self.toastMessage == msg { self.toastMessage = nil }
+        }
+    }
+
+    private static func extractLinks(from text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>"')]+"#, options: [.caseInsensitive]) else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, range: range).compactMap {
+            Range($0.range, in: text).map { String(text[$0]) }
+        }.prefix(8).map { $0 }
+    }
+}

@@ -1,0 +1,6 @@
+.DS_Store
+build/
+dist/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

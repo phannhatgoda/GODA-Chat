@@ -1,0 +1,386 @@
+import Foundation
+import SwiftUI
+
+enum ServiceCategory: String, Codable, CaseIterable, Identifiable {
+    case messaging = "Nhắn tin"
+    case work = "Công việc & Mail"
+    case sales = "Bán hàng & Marketing"
+    case ai = "Trợ lý AI"
+    case custom = "Tùy chỉnh"
+
+    var id: String { rawValue }
+}
+
+enum AdapterKind: String, Codable, CaseIterable {
+    case zalo
+    case telegram
+    case messenger
+    case fptChat
+    case outlook
+    case gmail
+    case slack
+    case teams
+    case discord
+    case whatsapp
+    case generic
+}
+
+struct ServicePreset: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let shortName: String
+    let category: ServiceCategory
+    let urlString: String
+    let allowedAuthHosts: [String]
+    let adapter: AdapterKind
+    let symbolName: String
+    let colorHex: String
+    let defaultAlwaysAwake: Bool
+    let userAgentHint: String?
+    let notes: String?
+}
+
+struct Workspace: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var symbol: String = "square.grid.2x2"
+    var colorHex: String = "#1D4ED8"
+}
+
+struct ChatAccount: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var storeUUID: UUID = UUID()
+    var serviceID: String
+    var name: String
+    var urlString: String
+    var adapter: AdapterKind
+    var category: ServiceCategory
+    var workspaceID: UUID?
+    var colorHex: String
+    var symbolName: String
+    var alwaysAwake: Bool = false
+    var autoSleepMinutes: Int = 25
+    var isMuted: Bool = false
+    var hideNotificationPreview: Bool = false
+    var includeInDigest: Bool = true
+    var allowCloudAI: Bool = false // Local-only by default
+    var zoomLevel: Double = 1.0
+    var customCSS: String = ""
+    var customUserAgent: String = ""
+    var notificationsEnabled: Bool = true
+    var godaOpsGroupSync: Bool = false
+    var createdAt: Date = Date()
+    var sortOrder: Int = 0
+}
+
+struct NotificationItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var accountID: UUID
+    var accountName: String
+    var threadID: String?
+    var title: String
+    var body: String
+    var receivedAt: Date
+    var isRead: Bool
+}
+
+struct CapturedMessage: Identifiable, Codable, Hashable {
+    var id: String
+    var accountID: UUID
+    var accountName: String
+    var adapter: String
+    var threadID: String
+    var threadTitle: String
+    var sender: String
+    var isMe: Bool
+    var content: String
+    var links: [String]
+    var capturedAt: Date
+    var source: String
+}
+
+struct WatchedThread: Identifiable, Codable, Hashable {
+    var id: String { "\(accountID.uuidString)::\(threadID)" }
+    var accountID: UUID
+    var threadID: String
+    var threadTitle: String
+    var pinnedForDigest: Bool = true
+    var lastMessageAt: Date?
+    var unreadHint: Int = 0
+}
+
+struct DigestActionItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var owner: String
+    var dueDate: String?
+    var priority: String
+    var sourceThread: String
+    var accountName: String
+    var isDone: Bool = false
+}
+
+struct DigestThreadSummary: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var accountName: String
+    var threadTitle: String
+    var tldr: String
+    var keyPoints: [String]
+    var needsReply: Bool
+    var messageCount: Int
+}
+
+struct DigestRiskItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var detail: String
+    var sourceThread: String
+}
+
+struct DigestSuggestedReply: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var sourceThread: String
+    var tone: String
+    var text: String
+}
+
+struct DigestReport: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var generatedAt: Date
+    var periodLabel: String
+    var engineUsed: String
+    var redactedForCloud: Bool
+    var messageCount: Int
+    var accountNames: [String]
+    var headline: String
+    var executiveSummary: String
+    var threadSummaries: [DigestThreadSummary]
+    var actionItems: [DigestActionItem]
+    var risks: [DigestRiskItem]
+    var collectedLinks: [String]
+    var suggestedReplies: [DigestSuggestedReply]
+    var rawMarkdown: String
+}
+
+enum ScheduleFrequency: String, Codable, CaseIterable, Identifiable {
+    case dailyMorning = "Đầu ngày"
+    case dailyEvening = "Cuối ngày"
+    case weeklyMonday = "Đầu tuần (Thứ 2)"
+    case everyHours = "Mỗi N giờ"
+
+    var id: String { rawValue }
+}
+
+struct DigestSchedule: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var enabled: Bool = true
+    var frequency: ScheduleFrequency
+    var hour: Int = 8
+    var minute: Int = 0
+    var intervalHours: Int = 4
+    var lookbackHours: Int = 24
+    var includeOnlyPinned: Bool = false
+    var accountIDs: [UUID] = []
+    var lastRunAt: Date?
+    var notifyWhenDone: Bool = true
+}
+
+enum AIProviderMode: String, Codable, CaseIterable, Identifiable {
+    case localFirst = "Tự động Local trước"
+    case appleLocal = "Apple Intelligence (Local)"
+    case ollama = "Ollama (Local)"
+    case gemini = "Google Gemini API"
+    case groq = "Groq API"
+    case anthropic = "Anthropic Claude API"
+    case openAICompat = "OpenAI / Tương thích"
+    case offlineRule = "Phân tích Offline (Không AI)"
+
+    var id: String { rawValue }
+
+    var isCloud: Bool {
+        switch self {
+        case .gemini, .groq, .anthropic, .openAICompat: return true
+        default: return false
+        }
+    }
+}
+
+struct AISettings: Codable, Hashable {
+    var preferredMode: AIProviderMode = .localFirst
+    var allowFallbackToCloud: Bool = false
+    var redactPIIBeforeCloud: Bool = true
+    var redactPhones: Bool = true
+    var redactEmails: Bool = true
+    var redactIDNumbers: Bool = true
+    var redactBankAndOTP: Bool = true
+    var redactTokensInURLs: Bool = true
+    var ollamaEndpoint: String = "http://127.0.0.1:11434"
+    var ollamaModel: String = "qwen2.5:7b"
+    var geminiModel: String = "gemini-2.5-flash"
+    var groqModel: String = "llama-3.3-70b-versatile"
+    var anthropicModel: String = "claude-sonnet-4-5"
+    var openAIBaseURL: String = "https://api.openai.com/v1"
+    var openAIModel: String = "gpt-4o-mini"
+    var retentionDays: Int = 30
+    var autoCaptureOnScroll: Bool = true
+    var godaOpsBaseURL: String = ""
+}
+
+struct CloudAuditEntry: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var timestamp: Date
+    var provider: String
+    var model: String
+    var accountScope: String
+    var charCount: Int
+    var wasRedacted: Bool
+    var status: String
+}
+
+struct QuickReplySnippet: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var shortcut: String
+    var title: String
+    var body: String
+}
+
+struct DownloadRecord: Identifiable, Hashable {
+    var id: UUID = UUID()
+    var fileName: String
+    var destinationURL: URL
+    var accountName: String
+    var startedAt: Date
+    var finishedAt: Date?
+    var isFailed: Bool = false
+}
+
+struct AppConfig: Codable {
+    var workspaces: [Workspace] = []
+    var accounts: [ChatAccount] = []
+    var selectedWorkspaceID: UUID?
+    var selectedAccountID: UUID?
+    var schedules: [DigestSchedule] = []
+    var watchedThreads: [WatchedThread] = []
+    var aiSettings: AISettings = AISettings()
+    var quickReplies: [QuickReplySnippet] = QuickReplySnippet.defaults
+
+    // General & Window UX
+    var defaultAutoSleepMinutes: Int = 25
+    var maxAwakeAccounts: Int = 0 // 0 = unlimited
+    var sidebarWidth: Double = 84
+    var aiPanelWidth: Double = 330
+    var splitViewRatio: Double = 0.5
+    var notificationsDrawerWidth: Double = 340
+    var showAddressBar: Bool = false
+    var showMenuBarIcon: Bool = true
+    var showMenuBarUnread: Bool = true
+    var showDockBadge: Bool = true
+    var askBeforeQuit: Bool = false
+    var launchAtLogin: Bool = false
+    var openFilesAfterDownload: Bool = false
+    var autoCheckUpdates: Bool = true
+    var autoInstallUpdates: Bool = false
+
+    // Notifications & Privacy
+    var showNotificationPreviewGlobally: Bool = true
+    var notificationSoundEnabled: Bool = true
+    var hidePreviewWhenLocked: Bool = true
+
+    // Lock
+    var enableTouchIDLock: Bool = false
+    var lockOnScreenSleep: Bool = true
+
+    // Focus / Do Not Disturb
+    var manualDoNotDisturb: Bool = false
+    var enableFocusQuietHours: Bool = false
+    var focusStartHour: Int = 22
+    var focusEndHour: Int = 7
+    var focusDays: [Int] = [1, 2, 3, 4, 5, 6, 7] // 1=Sun, 2=Mon...7=Sat
+
+    // Resilient decoding so v1.0 config.json upgrades seamlessly to v1.1+
+    init(
+        workspaces: [Workspace] = [],
+        accounts: [ChatAccount] = [],
+        selectedWorkspaceID: UUID? = nil,
+        selectedAccountID: UUID? = nil,
+        schedules: [DigestSchedule] = [],
+        watchedThreads: [WatchedThread] = [],
+        aiSettings: AISettings = AISettings(),
+        quickReplies: [QuickReplySnippet] = QuickReplySnippet.defaults
+    ) {
+        self.workspaces = workspaces
+        self.accounts = accounts
+        self.selectedWorkspaceID = selectedWorkspaceID
+        self.selectedAccountID = selectedAccountID
+        self.schedules = schedules
+        self.watchedThreads = watchedThreads
+        self.aiSettings = aiSettings
+        self.quickReplies = quickReplies
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workspaces = (try? c.decode([Workspace].self, forKey: .workspaces)) ?? []
+        accounts = (try? c.decode([ChatAccount].self, forKey: .accounts)) ?? []
+        selectedWorkspaceID = try? c.decode(UUID?.self, forKey: .selectedWorkspaceID)
+        selectedAccountID = try? c.decode(UUID?.self, forKey: .selectedAccountID)
+        schedules = (try? c.decode([DigestSchedule].self, forKey: .schedules)) ?? []
+        watchedThreads = (try? c.decode([WatchedThread].self, forKey: .watchedThreads)) ?? []
+        aiSettings = (try? c.decode(AISettings.self, forKey: .aiSettings)) ?? AISettings()
+        quickReplies = (try? c.decode([QuickReplySnippet].self, forKey: .quickReplies)) ?? QuickReplySnippet.defaults
+        defaultAutoSleepMinutes = (try? c.decode(Int.self, forKey: .defaultAutoSleepMinutes)) ?? 25
+        maxAwakeAccounts = (try? c.decode(Int.self, forKey: .maxAwakeAccounts)) ?? 0
+        sidebarWidth = (try? c.decode(Double.self, forKey: .sidebarWidth)) ?? 84
+        aiPanelWidth = (try? c.decode(Double.self, forKey: .aiPanelWidth)) ?? 330
+        splitViewRatio = (try? c.decode(Double.self, forKey: .splitViewRatio)) ?? 0.5
+        notificationsDrawerWidth = (try? c.decode(Double.self, forKey: .notificationsDrawerWidth)) ?? 340
+        showAddressBar = (try? c.decode(Bool.self, forKey: .showAddressBar)) ?? false
+        showMenuBarIcon = (try? c.decode(Bool.self, forKey: .showMenuBarIcon)) ?? true
+        showMenuBarUnread = (try? c.decode(Bool.self, forKey: .showMenuBarUnread)) ?? true
+        showDockBadge = (try? c.decode(Bool.self, forKey: .showDockBadge)) ?? true
+        askBeforeQuit = (try? c.decode(Bool.self, forKey: .askBeforeQuit)) ?? false
+        launchAtLogin = (try? c.decode(Bool.self, forKey: .launchAtLogin)) ?? false
+        openFilesAfterDownload = (try? c.decode(Bool.self, forKey: .openFilesAfterDownload)) ?? false
+        autoCheckUpdates = (try? c.decode(Bool.self, forKey: .autoCheckUpdates)) ?? true
+        autoInstallUpdates = (try? c.decode(Bool.self, forKey: .autoInstallUpdates)) ?? false
+        showNotificationPreviewGlobally = (try? c.decode(Bool.self, forKey: .showNotificationPreviewGlobally)) ?? true
+        notificationSoundEnabled = (try? c.decode(Bool.self, forKey: .notificationSoundEnabled)) ?? true
+        hidePreviewWhenLocked = (try? c.decode(Bool.self, forKey: .hidePreviewWhenLocked)) ?? true
+        enableTouchIDLock = (try? c.decode(Bool.self, forKey: .enableTouchIDLock)) ?? false
+        lockOnScreenSleep = (try? c.decode(Bool.self, forKey: .lockOnScreenSleep)) ?? true
+        manualDoNotDisturb = (try? c.decode(Bool.self, forKey: .manualDoNotDisturb)) ?? false
+        enableFocusQuietHours = (try? c.decode(Bool.self, forKey: .enableFocusQuietHours)) ?? false
+        focusStartHour = (try? c.decode(Int.self, forKey: .focusStartHour)) ?? 22
+        focusEndHour = (try? c.decode(Int.self, forKey: .focusEndHour)) ?? 7
+        focusDays = (try? c.decode([Int].self, forKey: .focusDays)) ?? [1, 2, 3, 4, 5, 6, 7]
+    }
+}
+
+extension QuickReplySnippet {
+    static let defaults: [QuickReplySnippet] = [
+        QuickReplySnippet(shortcut: "/chao", title: "Chào & xác nhận", body: "Dạ chào anh/chị, em đã nhận được thông tin và sẽ phản hồi chi tiết ngay ạ."),
+        QuickReplySnippet(shortcut: "/ok", title: "Đã ghi nhận", body: "Dạ em đã ghi nhận và triển khai theo yêu cầu ạ."),
+        QuickReplySnippet(shortcut: "/hen", title: "Hẹn gửi lại", body: "Dạ phần này em đang tổng hợp và sẽ gửi lại anh/chị trong hôm nay ạ."),
+        QuickReplySnippet(shortcut: "/goda", title: "Chữ ký GODA", body: "Trân trọng,\nĐội ngũ GODA Media"),
+    ]
+}
+
+extension Color {
+    init(hex: String) {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&int)
+        let r, g, b: Double
+        switch cleaned.count {
+        case 6:
+            r = Double((int >> 16) & 0xFF) / 255.0
+            g = Double((int >> 8) & 0xFF) / 255.0
+            b = Double(int & 0xFF) / 255.0
+        default:
+            r = 0.11; g = 0.31; b = 0.85
+        }
+        self.init(red: r, green: g, blue: b)
+    }
+}
