@@ -198,6 +198,14 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         return res
     }
 
+    func markAllReadInWeb() {
+        unreadCount = 0
+        onBadgeChanged?(accountID, 0)
+        guard !isSleeping else { return }
+        let script = BridgeScripts.markAllReadScript(adapter: account.adapter)
+        webView.evaluateJavaScript(script)
+    }
+
     // MARK: - WKScriptMessageHandler
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         switch message.name {

@@ -259,8 +259,26 @@ final class DatabaseStore {
     }
 
     func markAllNotificationsRead() {
-        queue.async { [weak self] in
-            self?.exec("UPDATE notifications SET is_read = 1;")
+        queue.sync {
+            exec("UPDATE notifications SET is_read = 1;")
+        }
+    }
+
+    func markNotificationsRead(accountID: UUID) {
+        queue.sync {
+            exec("UPDATE notifications SET is_read = 1 WHERE account_id = '\(accountID.uuidString)';")
+        }
+    }
+
+    func clearAllNotifications() {
+        queue.sync {
+            exec("DELETE FROM notifications;")
+        }
+    }
+
+    func clearNotifications(accountID: UUID) {
+        queue.sync {
+            exec("DELETE FROM notifications WHERE account_id = '\(accountID.uuidString)';")
         }
     }
 

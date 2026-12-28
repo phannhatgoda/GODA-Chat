@@ -6,12 +6,13 @@ final class MeetingsViewModel: ObservableObject {
     @Published var meetings: [MeetingRecord] = []
     @Published var selectedMeetingID: UUID?
     @Published var draft: MeetingRecord?
-    @Published var activeTab: Int = 0 // 0 = Biên bản (Docs), 1 = Transcript gốc, 2 = Ghi âm / Audio
+    @Published var activeTab: Int = 0 // 0 = Ghi âm & Audio (FIRST!), 1 = Transcript gốc, 2 = Biên bản (Sửa như Docs)
     @Published var sttMode: MeetingSTTMode = .appleSpeechLocal
     @Published var whisperModelPath: String = ""
     @Published var isGenerating: Bool = false
     @Published var deleteCandidate: MeetingRecord?
     @Published var showSendPicker: Bool = false
+    @Published var transcriptFilter: String = ""
 
     func reload() {
         meetings = DatabaseStore.shared.fetchMeetings()
@@ -31,6 +32,7 @@ final class MeetingsViewModel: ObservableObject {
         let m = MeetingRecord(title: "Cuộc họp \(fmt.string(from: Date()))")
         DatabaseStore.shared.saveMeeting(m)
         selectedMeetingID = m.id
+        activeTab = 0 // Always land on Ghi âm & Audio first!
         reload()
     }
 
@@ -74,7 +76,7 @@ struct MeetingsView: View {
                         Label("Mới", systemImage: "plus")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#1D4ED8"))
+                    .tint(Color(hex: "#0F766E"))
                     .controlSize(.small)
                 }
                 .padding(12)
@@ -130,7 +132,7 @@ struct MeetingsView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
                                 .background(
-                                    vm.selectedMeetingID == m.id ? Color(hex: "#1D4ED8").opacity(0.12) : Color.secondary.opacity(0.05),
+                                    vm.selectedMeetingID == m.id ? Color(hex: "#0F766E").opacity(0.12) : Color.secondary.opacity(0.05),
                                     in: RoundedRectangle(cornerRadius: 10)
                                 )
                             }
@@ -139,30 +141,29 @@ struct MeetingsView: View {
                     .padding(10)
                 }
             }
-            .frame(width: 265)
+            .frame(width: 255)
             .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
 
             Divider()
 
-            // Right workspace: Metadata + Record/Transcript/Docs Editor + Export/Send
             if vm.draft != nil {
                 meetingWorkspace
             } else {
                 VStack(spacing: 14) {
                     Image(systemName: "waveform.and.doc")
                         .font(.system(size: 46))
-                        .foregroundColor(Color(hex: "#1D4ED8").opacity(0.75))
+                        .foregroundColor(Color(hex: "#0F766E").opacity(0.78))
                     Text("GODA MiT — AI Ghi biên bản cuộc họp")
                         .font(.title3.bold())
-                    Text("Ghi âm trực tiếp hoặc tải file âm thanh, chép lời tiếng Việt Local (macOS Speech / Whisper CLI) hoặc Cloud, sinh biên bản bằng GODA AI, sửa như Docs, xuất file .docx chuẩn và gửi thẳng qua Zalo / FPT Chat / Outlook.")
+                    Text("Ghi âm cuộc họp với transcript nhảy realtime, sinh biên bản bằng AI Local (Ollama/macOS Speech) hoặc Cloud API, sửa như Docs, xuất file .docx chuẩn và gửi nhanh qua Zalo / FPT Chat / Outlook.")
                         .multilineTextAlignment(.center)
                         .foregroundColor(.secondary)
-                        .frame(maxWidth: 460)
+                        .frame(maxWidth: 480)
                     Button("+ Tạo cuộc họp đầu tiên") {
                         vm.createNew()
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#1D4ED8"))
+                    .tint(Color(hex: "#0F766E"))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -187,7 +188,6 @@ struct MeetingsView: View {
 
     private var meetingWorkspace: some View {
         VStack(spacing: 0) {
-            // Top bar: Title + Actions
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     TextField("Tiêu đề cuộc họp", text: binding(\.title))
@@ -195,7 +195,6 @@ struct MeetingsView: View {
                         .textFieldStyle(.plain)
                     Spacer()
 
-                    // Quick privacy switch
                     Toggle(isOn: binding(\.allowCloudAI)) {
                         Label(vm.draft?.allowCloudAI == true ? "Cloud OK" : "Chỉ Local", systemImage: vm.draft?.allowCloudAI == true ? "cloud" : "lock.fill")
                             .font(.caption.bold())
@@ -204,7 +203,6 @@ struct MeetingsView: View {
                     .controlSize(.mini)
                     .onChange(of: vm.draft?.allowCloudAI) { _, _ in vm.saveDraft() }
 
-                    // Generate AI minutes button
                     Button {
                         Task { await runGenerateMinutes() }
                     } label: {
@@ -223,7 +221,6 @@ struct MeetingsView: View {
                     .disabled(vm.isGenerating)
                 }
 
-                // Compact metadata row + explicit AI Engine selector for GODA MiT
                 HStack(spacing: 10) {
                     Picker("", selection: binding(\.template)) {
                         ForEach(MeetingTemplate.allCases) { t in Text(t.rawValue).tag(t) }
@@ -242,7 +239,7 @@ struct MeetingsView: View {
                         .controlSize(.small)
                 }
 
-                // Explicit AI & STT engine configuration bar right inside GODA MiT
+                // Explicit AI engine selector right inside GODA MiT
                 HStack(spacing: 8) {
                     Image(systemName: vm.draft?.aiMode.isCloud == true ? "cloud.fill" : "desktopcomputer")
                         .font(.caption)
@@ -276,51 +273,45 @@ struct MeetingsView: View {
                             }
                         }()
                         if !hasKey {
-                            Button("Nhập API key…") {
-                                app.activeScreen = .settings
-                            }
-                            .font(.caption2)
-                            .buttonStyle(.bordered)
-                            .tint(.orange)
-                            .controlSize(.mini)
-                        } else {
-                            Text("Đã có key (Keychain)")
+                            Button("Nhập API key…") { app.activeScreen = .settings }
                                 .font(.caption2)
-                                .foregroundColor(.green)
+                                .buttonStyle(.bordered)
+                                .tint(.orange)
+                                .controlSize(.mini)
+                        } else {
+                            Text("Đã có key (Keychain)").font(.caption2).foregroundColor(.green)
                         }
                     } else if vm.draft?.aiMode == .ollama {
                         Text("Model: \(app.config.aiSettings.ollamaModel)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
+                            .font(.caption2).foregroundColor(.secondary)
                     }
 
                     Spacer()
-                    Button("Cài đặt AI") {
-                        app.activeScreen = .settings
-                    }
-                    .font(.caption2)
-                    .buttonStyle(.borderless)
-                    .foregroundColor(Color(hex: "#1D4ED8"))
+                    Button("Cài đặt AI") { app.activeScreen = .settings }
+                        .font(.caption2)
+                        .buttonStyle(.borderless)
+                        .foregroundColor(Color(hex: "#1D4ED8"))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
 
-                // Tabs + Copy / Export / Send toolbar
+                // Reordered Tabs: Ghi âm & Audio FIRST!
                 HStack(spacing: 8) {
                     Picker("", selection: $vm.activeTab) {
-                        Text("Biên bản (Sửa như Docs)").tag(0)
+                        Text("Ghi âm & Audio").tag(0)
                         Text("Transcript gốc").tag(1)
-                        Text("Ghi âm & Audio").tag(2)
+                        Text("Biên bản (Sửa như Docs)").tag(2)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 390)
+                    .frame(width: 400)
 
                     Spacer()
 
                     Button("Copy Transcript") {
+                        let txt = recorder.isRecording ? recorder.formattedTranscript() : (vm.draft?.transcript ?? "")
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(vm.draft?.transcript ?? "", forType: .string)
+                        NSPasteboard.general.setString(txt, forType: .string)
                         app.showToast("Đã copy transcript cuộc họp")
                     }
                     .controlSize(.small)
@@ -357,22 +348,368 @@ struct MeetingsView: View {
 
             Divider()
 
-            // Tab Body
             switch vm.activeTab {
             case 0:
-                docsEditorTab
+                audioRecorderAndRealtimeTab
             case 1:
                 transcriptTab
             default:
-                audioRecorderTab
+                docsEditorTab
             }
         }
     }
 
-    // MARK: - Tab 0: Docs-style Editor
+    // MARK: - Tab 0 (FIRST): Big Tactile Recorder + Realtime Fireflies-style Transcript!
+    private var audioRecorderAndRealtimeTab: some View {
+        HStack(spacing: 0) {
+            // Left control column
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Hero Recorder Card
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            if recorder.isRecording {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 9, height: 9)
+                                Text("ĐANG GHI ÂM")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(.red)
+                            } else {
+                                Text("Ghi âm trực tiếp từ Micro")
+                                    .font(.subheadline.bold())
+                            }
+                            Spacer()
+                            Text(recorder.formatDuration(recorder.elapsedSeconds))
+                                .font(.system(size: 22, weight: .bold, design: .monospaced))
+                                .foregroundColor(recorder.isRecording ? .red : .primary)
+                        }
+
+                        // Big, gorgeous, effortless-to-click button!
+                        Button {
+                            if recorder.isRecording {
+                                let res = recorder.stopRecording()
+                                vm.draft?.audioFilePath = res.audioURL?.path
+                                vm.draft?.durationSeconds = res.duration
+                                if !res.liveText.isEmpty {
+                                    let existing = vm.draft?.transcript ?? ""
+                                    vm.draft?.transcript = existing.isEmpty ? res.liveText : (existing + "\n" + res.liveText)
+                                }
+                                vm.saveDraft()
+                                app.showToast("Đã dừng & lưu transcript cuộc họp")
+                            } else {
+                                recorder.startRecording(enableLiveSpeech: true)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.24))
+                                        .frame(width: 34, height: 34)
+                                    Image(systemName: recorder.isRecording ? "stop.fill" : "mic.fill")
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundColor(.white)
+                                }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(recorder.isRecording ? "Đang ghi âm cuộc họp" : "Ghi âm cuộc họp")
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundColor(.white)
+                                    Text(recorder.isRecording ? "Bấm để dừng & lưu bản ghi" : "Tự chép lời tiếng Việt realtime")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.white.opacity(0.85))
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity)
+                            .background(
+                                LinearGradient(
+                                    colors: recorder.isRecording
+                                        ? [Color(hex: "#DC2626"), Color(hex: "#EF4444")]
+                                        : [Color(hex: "#1D4ED8"), Color(hex: "#0F766E")],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                ),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            )
+                            .shadow(color: (recorder.isRecording ? Color.red : Color(hex: "#1D4ED8")).opacity(0.28), radius: 8, y: 3)
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        // Simple live waveform level bar
+                        HStack(spacing: 3) {
+                            ForEach(0..<22, id: \.self) { i in
+                                let threshold = Float(i) / 22.0
+                                let active = recorder.isRecording && recorder.audioLevel >= threshold * 0.85
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(active ? (i > 16 ? Color.red : Color(hex: "#0F766E")) : Color.secondary.opacity(0.18))
+                                    .frame(height: active ? CGFloat(8 + (i % 4) * 5) : 5)
+                                    .animation(.easeOut(duration: 0.14), value: recorder.audioLevel)
+                            }
+                        }
+                        .frame(height: 24)
+
+                        Text(recorder.statusText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(16)
+                    .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(recorder.isRecording ? Color.red.opacity(0.35) : Color.secondary.opacity(0.16)))
+
+                    // Import Audio & STT Card
+                    GroupBox("Chép lời từ file ghi âm (STT)") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("Engine STT", selection: $vm.sttMode) {
+                                ForEach(MeetingSTTMode.allCases) { m in Text(m.rawValue).tag(m) }
+                            }
+
+                            if vm.sttMode == .whisperLocal {
+                                HStack {
+                                    TextField("Đường dẫn model ggml-*.bin", text: $vm.whisperModelPath)
+                                        .textFieldStyle(.roundedBorder)
+                                    Button("Chọn…") {
+                                        let panel = NSOpenPanel()
+                                        panel.allowedContentTypes = [.data]
+                                        panel.begin { resp in
+                                            if resp == .OK, let u = panel.url { vm.whisperModelPath = u.path }
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Text("Máy có sẵn `/opt/homebrew/bin/whisper-cli` và `ffmpeg`.")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+
+                            HStack {
+                                Button("Nhập file audio/video & chép lời…") {
+                                    importAndTranscribeAudio()
+                                }
+                                .disabled(recorder.isTranscribing)
+
+                                if let path = vm.draft?.audioFilePath, FileManager.default.fileExists(atPath: path) {
+                                    Button("Chép lại file vừa ghi") {
+                                        Task { await runTranscribe(url: URL(fileURLWithPath: path)) }
+                                    }
+                                    .disabled(recorder.isTranscribing)
+                                }
+
+                                if recorder.isTranscribing {
+                                    ProgressView().scaleEffect(0.7)
+                                }
+                            }
+                        }
+                        .padding(8)
+                    }
+
+                    // Quick AI filter legend (inspired by Fireflies UI)
+                    GroupBox("Gợi ý lọc nhanh trong Transcript") {
+                        HStack(spacing: 6) {
+                            filterChip("Tất cả", value: "", tint: .secondary)
+                            filterChip("Việc cần làm", value: "cần", tint: Color(hex: "#1D4ED8"))
+                            filterChip("Câu hỏi", value: "?", tint: .orange)
+                            filterChip("Chốt / Quyết định", value: "chốt", tint: Color(hex: "#0F766E"))
+                        }
+                        .padding(6)
+                    }
+                }
+                .padding(16)
+            }
+            .frame(minWidth: 320, idealWidth: 370, maxWidth: 430)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.4))
+
+            Divider()
+
+            // Right column: Realtime Speaker Transcript Feed (inspired by Fireflies screenshot!)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Label("Transcript trực tiếp", systemImage: "text.bubble.fill")
+                        .font(.subheadline.bold())
+                        .foregroundColor(Color(hex: "#0F766E"))
+                    if recorder.isRecording {
+                        Text("• LIVE")
+                            .font(.caption.bold())
+                            .foregroundColor(.red)
+                    }
+                    Spacer()
+                    TextField("Tìm trong transcript…", text: $vm.transcriptFilter)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 190)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(NSColor.windowBackgroundColor))
+
+                Divider()
+
+                let displaySegments = buildDisplaySegments()
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if displaySegments.isEmpty {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 32))
+                                        .foregroundColor(.secondary.opacity(0.5))
+                                    Text(recorder.isRecording
+                                         ? "Đang lắng nghe… hãy nói để chữ hiện ra ngay tại đây!"
+                                         : "Bấm \"Ghi âm cuộc họp\" bên trái để xem chữ nhảy theo thời gian thực.")
+                                        .font(.callout)
+                                        .foregroundColor(.secondary)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 70)
+                            } else {
+                                ForEach(displaySegments) { seg in
+                                    transcriptBubbleCard(seg)
+                                        .id(seg.id)
+                                }
+                            }
+                        }
+                        .padding(16)
+                    }
+                    .onChange(of: recorder.segments.count) { _, _ in
+                        if let last = recorder.segments.last {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(last.id, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(Color(NSColor.windowBackgroundColor))
+        }
+    }
+
+    private func transcriptBubbleCard(_ seg: TranscriptSegment) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(seg.isLive ? Color.red.opacity(0.16) : Color(hex: "#1D4ED8").opacity(0.14))
+                .frame(width: 30, height: 30)
+                .overlay(
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(seg.isLive ? .red : Color(hex: "#1D4ED8"))
+                )
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(seg.speaker)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                    Text(seg.timestampText)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                    if seg.isLive {
+                        Text("đang nói…")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.red)
+                    }
+                }
+                Text(seg.text)
+                    .font(.system(size: 13))
+                    .foregroundColor(.primary.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(seg.isLive ? 8 : 0)
+                    .background(seg.isLive ? Color(hex: "#FCE7F3").opacity(0.7) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(
+            seg.isLive ? Color(NSColor.windowBackgroundColor) : Color(NSColor.controlBackgroundColor).opacity(0.55),
+            in: RoundedRectangle(cornerRadius: 12)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(seg.isLive ? Color.red.opacity(0.35) : Color.secondary.opacity(0.12), lineWidth: seg.isLive ? 1.5 : 1)
+        )
+        .shadow(color: seg.isLive ? .black.opacity(0.06) : .clear, radius: 6, y: 2)
+    }
+
+    private func filterChip(_ title: String, value: String, tint: Color) -> some View {
+        let selected = vm.transcriptFilter == value
+        return Button {
+            vm.transcriptFilter = value
+        } label: {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(selected ? .white : tint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(selected ? tint : tint.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func buildDisplaySegments() -> [TranscriptSegment] {
+        let base: [TranscriptSegment]
+        if !recorder.segments.isEmpty {
+            base = recorder.segments
+        } else {
+            let saved = (vm.draft?.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !saved.isEmpty else { return [] }
+            let lines = saved.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            base = lines.enumerated().map { idx, line in
+                // Parse `[MM:SS] Speaker: Text` when present
+                if line.hasPrefix("["), let close = line.firstIndex(of: "]") {
+                    let ts = String(line[line.index(after: line.startIndex)..<close])
+                    let rest = line[line.index(after: close)...].trimmingCharacters(in: .whitespaces)
+                    if let colon = rest.firstIndex(of: ":") {
+                        return TranscriptSegment(
+                            id: UUID(),
+                            speaker: String(rest[..<colon]).trimmingCharacters(in: .whitespaces),
+                            timestampText: ts,
+                            text: String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces),
+                            isLive: false
+                        )
+                    }
+                    return TranscriptSegment(id: UUID(), speaker: "Speaker 1", timestampText: ts, text: rest, isLive: false)
+                }
+                return TranscriptSegment(
+                    id: UUID(),
+                    speaker: "Speaker \((idx % 2) + 1)",
+                    timestampText: String(format: "%02d:%02d", (idx * 25) / 60, (idx * 25) % 60),
+                    text: line,
+                    isLive: false
+                )
+            }
+        }
+        let q = vm.transcriptFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return base }
+        return base.filter { $0.text.lowercased().contains(q) || $0.speaker.lowercased().contains(q) }
+    }
+
+    // MARK: - Tab 1: Raw Transcript Editor
+    private var transcriptTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Transcript gốc (có thể dán trực tiếp từ Zoom/Meet/Teams hoặc sửa lại trước khi bấm AI Viết biên bản)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text("\(vm.draft?.transcript.count ?? 0) ký tự")
+                    .font(.caption2).foregroundColor(.secondary)
+            }
+            TextEditor(text: binding(\.transcript))
+                .font(.system(size: 13))
+                .padding(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
+                .onChange(of: vm.draft?.transcript) { _, _ in
+                    vm.saveDraft()
+                }
+        }
+        .padding(14)
+    }
+
+    // MARK: - Tab 2: Docs-style Editor
     private var docsEditorTab: some View {
         VStack(spacing: 0) {
-            // Simple Docs Formatting Toolbar
             HStack(spacing: 6) {
                 fmtButton("H2") { appendSnippet("\n## Tiêu đề mục\n") }
                 fmtButton("B") { appendSnippet("**chữ đậm**") }
@@ -402,126 +739,6 @@ struct MeetingsView: View {
                 .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
                     vm.saveDraft()
                 }
-        }
-    }
-
-    // MARK: - Tab 1: Raw Transcript
-    private var transcriptTab: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Transcript gốc (có thể dán trực tiếp từ Zoom/Meet/Teams hoặc chỉnh sửa trước khi bấm AI Viết biên bản)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text("\(vm.draft?.transcript.count ?? 0) ký tự")
-                    .font(.caption2).foregroundColor(.secondary)
-            }
-            TextEditor(text: binding(\.transcript))
-                .font(.system(size: 13))
-                .padding(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
-                .onChange(of: vm.draft?.transcript) { _, _ in
-                    vm.saveDraft()
-                }
-        }
-        .padding(14)
-    }
-
-    // MARK: - Tab 2: Recorder & File Import
-    private var audioRecorderTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                GroupBox("Ghi âm trực tiếp từ Micro") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 12) {
-                            Button {
-                                if recorder.isRecording {
-                                    let res = recorder.stopRecording()
-                                    vm.draft?.audioFilePath = res.audioURL?.path
-                                    vm.draft?.durationSeconds = res.duration
-                                    if !res.liveText.isEmpty {
-                                        let existing = vm.draft?.transcript ?? ""
-                                        vm.draft?.transcript = existing.isEmpty ? res.liveText : (existing + "\n" + res.liveText)
-                                    }
-                                    vm.saveDraft()
-                                    app.showToast("Đã dừng ghi âm & lưu transcript")
-                                } else {
-                                    recorder.startRecording(enableLiveSpeech: true)
-                                }
-                            } label: {
-                                Label(recorder.isRecording ? "Dừng ghi âm" : "Bắt đầu ghi âm", systemImage: recorder.isRecording ? "stop.circle.fill" : "mic.circle.fill")
-                                    .font(.headline)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(recorder.isRecording ? .red : Color(hex: "#1D4ED8"))
-
-                            Text(recorder.formatDuration(recorder.elapsedSeconds))
-                                .font(.system(size: 20, weight: .bold, design: .monospaced))
-                                .foregroundColor(recorder.isRecording ? .red : .primary)
-
-                            Spacer()
-                        }
-
-                        Text(recorder.statusText)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        if recorder.isRecording && !recorder.liveTranscript.isEmpty {
-                            Text(recorder.liveTranscript)
-                                .font(.callout)
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                    .padding(8)
-                }
-
-                GroupBox("Chép lời từ file ghi âm (STT)") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Picker("Engine nhận dạng giọng nói", selection: $vm.sttMode) {
-                            ForEach(MeetingSTTMode.allCases) { m in Text(m.rawValue).tag(m) }
-                        }
-
-                        if vm.sttMode == .whisperLocal {
-                            HStack {
-                                TextField("Đường dẫn model ggml-*.bin", text: $vm.whisperModelPath)
-                                    .textFieldStyle(.roundedBorder)
-                                Button("Chọn file…") {
-                                    let panel = NSOpenPanel()
-                                    panel.allowedContentTypes = [.data]
-                                    panel.begin { resp in
-                                        if resp == .OK, let u = panel.url { vm.whisperModelPath = u.path }
-                                    }
-                                }
-                                .controlSize(.small)
-                            }
-                            Text("Máy bạn đã có sẵn `/opt/homebrew/bin/whisper-cli` và `ffmpeg` — chỉ cần chọn model `ggml-base.bin` hoặc `ggml-small.bin`.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-
-                        HStack {
-                            Button("Nhập file audio/video & chép lời…") {
-                                importAndTranscribeAudio()
-                            }
-                            .disabled(recorder.isTranscribing)
-
-                            if let path = vm.draft?.audioFilePath, FileManager.default.fileExists(atPath: path) {
-                                Button("Chép lời lại file vừa ghi") {
-                                    Task { await runTranscribe(url: URL(fileURLWithPath: path)) }
-                                }
-                                .disabled(recorder.isTranscribing)
-                            }
-
-                            if recorder.isTranscribing {
-                                ProgressView().scaleEffect(0.7)
-                            }
-                        }
-                    }
-                    .padding(8)
-                }
-            }
-            .padding(16)
         }
     }
 
@@ -557,7 +774,6 @@ struct MeetingsView: View {
         .frame(width: 310)
     }
 
-    // MARK: - Helpers
     private func fmtButton(_ label: String, action: @escaping () -> Void) -> some View {
         Button(label, action: action)
             .buttonStyle(.bordered)
@@ -578,6 +794,9 @@ struct MeetingsView: View {
 
     private func runGenerateMinutes() async {
         guard var d = vm.draft else { return }
+        if recorder.isRecording {
+            d.transcript = recorder.formattedTranscript()
+        }
         guard !d.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             app.showToast("Chưa có transcript — hãy ghi âm hoặc dán nội dung họp trước")
             return
@@ -591,7 +810,7 @@ struct MeetingsView: View {
         d.updatedAt = Date()
         vm.draft = d
         vm.saveDraft()
-        vm.activeTab = 0
+        vm.activeTab = 2 // Jump to Docs editor once generated!
         app.showToast("Đã soạn biên bản xong (\(res.engineUsed))")
     }
 
@@ -616,7 +835,6 @@ struct MeetingsView: View {
         ) {
             vm.draft?.transcript = text
             vm.saveDraft()
-            vm.activeTab = 1
             app.showToast("Đã chép lời xong — bấm 'AI Viết biên bản' để tổng hợp")
         } else {
             app.showToast(recorder.statusText)

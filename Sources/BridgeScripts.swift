@@ -230,6 +230,13 @@ enum BridgeScripts {
           };
           window.addEventListener('load', () => setTimeout(reportFavicon, 2000));
 
+          window.__GODA_RESET_BADGE__ = () => {
+            stableBadge = 0;
+            zeroStreak = 0;
+            lastReportedCount = 0;
+            post('godaBadge', { count: 0, title: document.title || '' });
+          };
+
           // Keep track of text insertion target for Quick Replies
           window.__GODA_INSERT_TEXT__ = (text) => {
             const active = document.activeElement;
@@ -557,6 +564,63 @@ enum BridgeScripts {
             });
           }
           return JSON.stringify(items.slice(0, 60));
+        })();
+        """
+    }
+
+    /// Best-effort "Mark all as read" inside the web app (clicks native mark-all button if present,
+    /// or gently clears visible unread rows/dots).
+    static func markAllReadScript(adapter: AdapterKind) -> String {
+        return """
+        (function() {
+          const ad = "\(adapter.rawValue)";
+          let clicked = 0;
+
+          // 1) Try explicit "Mark all as read" / "Đánh dấu tất cả là đã đọc" buttons first
+          const allButtons = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], a'));
+          const markAllBtn = allButtons.find(el => {
+            const t = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+            return t.includes('đánh dấu tất cả') || t.includes('đọc tất cả') || t.includes('mark all as read') || t.includes('mark all read');
+          });
+          if (markAllBtn) {
+            markAllBtn.click();
+            clicked += 1;
+          }
+
+          // 2) Service-specific gentle unread item clearing
+          if (ad === 'zalo') {
+            document.querySelectorAll('.conv-item-unread, .conv-item:has(.badge), .conv-item:has(.z-noti-badge)').forEach((el, idx) => {
+              if (idx < 15) {
+                setTimeout(() => { el.click(); }, idx * 140);
+                clicked += 1;
+              }
+            });
+          } else if (ad === 'fptChat') {
+            document.querySelectorAll('[class*="unread" i], [class*="sidebar" i] [class*="badge" i]').forEach((el, idx) => {
+              const row = el.closest('a, [role="listitem"], [class*="item" i], [class*="room" i]');
+              if (row && idx < 15) {
+                setTimeout(() => { row.click(); }, idx * 140);
+                clicked += 1;
+              }
+            });
+          } else if (ad === 'messenger') {
+            document.querySelectorAll('[role="navigation"] [role="row"] [aria-label*="Đánh dấu là đã đọc" i], [role="navigation"] [role="row"] [aria-label*="Mark as read" i]').forEach((el, idx) => {
+              if (idx < 15) {
+                setTimeout(() => { el.click(); }, idx * 120);
+                clicked += 1;
+              }
+            });
+          } else if (ad === 'telegram') {
+            document.querySelectorAll('.chatlist-chat:has(.badge)').forEach((el, idx) => {
+              if (idx < 15) {
+                setTimeout(() => { el.click(); }, idx * 140);
+                clicked += 1;
+              }
+            });
+          }
+
+          window.__GODA_RESET_BADGE__?.();
+          return clicked;
         })();
         """
     }

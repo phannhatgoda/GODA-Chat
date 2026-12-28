@@ -2,13 +2,23 @@ import AVFoundation
 import Foundation
 import Speech
 
+struct TranscriptSegment: Identifiable, Hashable {
+    let id: UUID
+    let speaker: String
+    let timestampText: String
+    var text: String
+    let isLive: Bool
+}
+
 @MainActor
 final class MeetingRecorder: NSObject, ObservableObject {
     @Published var isRecording: Bool = false
     @Published var isTranscribing: Bool = false
     @Published var elapsedSeconds: Double = 0
     @Published var liveTranscript: String = ""
-    @Published var statusText: String = "Sẵn sàng ghi âm"
+    @Published var segments: [TranscriptSegment] = []
+    @Published var audioLevel: Float = 0
+    @Published var statusText: String = "Sẵn sàng ghi âm cuộc họp"
     @Published var lastAudioURL: URL?
 
     private var recorder: AVAudioRecorder?
@@ -17,6 +27,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var committedPrefixLength: Int = 0
+    private var activeSegmentID: UUID?
     private let recordingsDir: URL
 
     override init() {
@@ -56,15 +68,26 @@ final class MeetingRecorder: NSObject, ObservableObject {
             rec.prepareToRecord()
             rec.record()
             recorder = rec
+            recorder?.isMeteringEnabled = true
             lastAudioURL = outURL
             elapsedSeconds = 0
             liveTranscript = ""
+            segments = []
+            committedPrefixLength = 0
+            activeSegmentID = nil
             isRecording = true
-            statusText = "Đang ghi âm micro…"
+            statusText = "Đang ghi âm cuộc họp…"
 
             timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.elapsedSeconds += 1 }
+            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.elapsedSeconds += 0.25
+                    self.recorder?.updateMeters()
+                    let db = self.recorder?.averagePower(forChannel: 0) ?? -60
+                    let norm = max(0, min(1, (db + 52) / 52))
+                    self.audioLevel = norm
+                }
             }
 
             if enableLiveSpeech {
@@ -100,14 +123,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         Task { @MainActor in
                             guard let self else { return }
                             if let result {
-                                self.liveTranscript = result.bestTranscription.formattedString
+                                let full = result.bestTranscription.formattedString
+                                self.liveTranscript = full
+                                self.updateRealtimeSegments(from: full, isFinal: result.isFinal)
                             }
                             if err != nil {
                                 self.stopLiveSpeech()
                             }
                         }
                     }
-                    self.statusText = "Đang ghi âm & chép lời trực tiếp (tiếng Việt)…"
+                    self.statusText = "Đang ghi âm cuộc họp & chép lời trực tiếp…"
                 } catch {
                     // Recording .m4a still continues smoothly even if live speech fails
                 }
@@ -125,16 +150,64 @@ final class MeetingRecorder: NSObject, ObservableObject {
         recognitionTask = nil
     }
 
+    private func updateRealtimeSegments(from fullText: String, isFinal: Bool) {
+        let trimmed = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // Split into readable speaker-style chunks (~140 chars or sentence endings)
+        let tailStart = trimmed.index(trimmed.startIndex, offsetBy: min(committedPrefixLength, trimmed.count))
+        let chunk = String(trimmed[tailStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !chunk.isEmpty else { return }
+
+        if let activeID = activeSegmentID, let idx = segments.firstIndex(where: { $0.id == activeID }) {
+            segments[idx].text = chunk
+        } else {
+            let newSeg = TranscriptSegment(
+                id: UUID(),
+                speaker: "Speaker 1",
+                timestampText: formatDuration(elapsedSeconds),
+                text: chunk,
+                isLive: !isFinal
+            )
+            segments.append(newSeg)
+            activeSegmentID = newSeg.id
+        }
+
+        // Rotate to a new timestamped bubble when chunk grows past ~135 chars or ends a sentence
+        let endsSentence = chunk.hasSuffix(".") || chunk.hasSuffix("?") || chunk.hasSuffix("!")
+        if isFinal || chunk.count >= 135 || (endsSentence && chunk.count >= 45) {
+            if let activeID = activeSegmentID, let idx = segments.firstIndex(where: { $0.id == activeID }) {
+                segments[idx] = TranscriptSegment(
+                    id: segments[idx].id,
+                    speaker: segments[idx].speaker,
+                    timestampText: segments[idx].timestampText,
+                    text: segments[idx].text,
+                    isLive: false
+                )
+            }
+            committedPrefixLength = trimmed.count
+            activeSegmentID = nil
+        }
+    }
+
+    func formattedTranscript() -> String {
+        if !segments.isEmpty {
+            return segments.map { "[\($0.timestampText)] \($0.speaker): \($0.text)" }.joined(separator: "\n")
+        }
+        return liveTranscript
+    }
+
     func stopRecording() -> (audioURL: URL?, duration: Double, liveText: String) {
         timer?.invalidate()
         timer = nil
         stopLiveSpeech()
+        audioLevel = 0
         let dur = elapsedSeconds
         recorder?.stop()
         recorder = nil
         isRecording = false
-        statusText = "Đã lưu bản ghi (\(formatDuration(dur)))"
-        return (lastAudioURL, dur, liveTranscript)
+        statusText = "Đã dừng & lưu bản ghi (\(formatDuration(dur)))"
+        return (lastAudioURL, dur, formattedTranscript())
     }
 
     /// Transcribe an audio file via selected STT engine (Local macOS Speech, Local whisper-cli, Groq Whisper, or Gemini).

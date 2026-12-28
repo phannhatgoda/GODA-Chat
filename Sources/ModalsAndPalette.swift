@@ -241,9 +241,11 @@ struct NotificationsDrawer: View {
             HStack {
                 Text("Hộp thông báo chung").font(.headline)
                 Spacer()
-                Button("Đọc tất cả") { app.markAllNotificationsRead() }
-                    .font(.caption)
+                Button("Đã đọc hết") { app.markEverythingAllRead() }
+                    .font(.caption.bold())
+                    .foregroundColor(Color(hex: "#1D4ED8"))
                     .buttonStyle(.borderless)
+                    .help("Xóa toàn bộ thông báo & tự đánh dấu đã đọc hết các tài khoản")
                 Button {
                     app.showNotificationsDrawer = false
                 } label: {

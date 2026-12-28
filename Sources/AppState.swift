@@ -379,6 +379,26 @@ final class AppState: ObservableObject {
         DatabaseStore.shared.markAllNotificationsRead()
     }
 
+    func markAccountAllRead(_ acc: ChatAccount) {
+        notifications.removeAll { $0.accountID == acc.id }
+        DatabaseStore.shared.clearNotifications(accountID: acc.id)
+        pool.session(for: acc).markAllReadInWeb()
+        totalUnread = pool.totalUnread()
+        NotificationManager.shared.updateDockBadge(total: config.showDockBadge ? totalUnread : 0)
+        showToast("Đã đánh dấu đã đọc hết cho \(acc.name)")
+    }
+
+    func markEverythingAllRead() {
+        notifications.removeAll()
+        DatabaseStore.shared.clearAllNotifications()
+        for acc in config.accounts {
+            pool.session(for: acc).markAllReadInWeb()
+        }
+        totalUnread = 0
+        NotificationManager.shared.updateDockBadge(total: 0)
+        showToast("Đã xóa sạch thông báo & đánh dấu đã đọc hết")
+    }
+
     func updateLaunchAtLogin(_ enabled: Bool) {
         config.launchAtLogin = enabled
         do {

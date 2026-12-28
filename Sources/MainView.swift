@@ -230,6 +230,7 @@ struct MainView: View {
                             Button("Đặt trang này làm trang chủ") { app.setCurrentPageAsHome(acc) }
                             Divider()
                             Button("Tóm tắt riêng bằng GODA AI") { app.summarizeAccount(acc) }
+                            Button("Đánh dấu đã đọc hết") { app.markAccountAllRead(acc) }
                             Button("Mở cạnh nhau (Split View)") {
                                 app.secondaryAccountID = acc.id
                                 app.isSplitView = true
@@ -417,6 +418,16 @@ struct MainView: View {
                 .tint(Color(hex: "#1D4ED8"))
                 .controlSize(.small)
                 .help("Đọc và tóm tắt riêng tài khoản \(acc.name) (⌘⇧S)")
+
+                Button {
+                    app.markAccountAllRead(acc)
+                } label: {
+                    Label("Đọc hết", systemImage: "checkmark.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Xóa toàn bộ thông báo & đánh dấu đã đọc hết các nhóm/chat của \(acc.name)")
 
                 Button {
                     app.showQuickRepliesPopover.toggle()

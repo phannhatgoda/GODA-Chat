@@ -174,26 +174,24 @@ final class UpdateManager: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Đã có phiên bản mới: GODA Chat v\(remoteVersion)"
-        alert.informativeText = "Phiên bản hiện tại: v\(currentVersion)\n\n\(String(availableReleaseNotes.prefix(500)))"
+        // Strip basic markdown symbols so alert reads cleanly
+        let cleanNotes = availableReleaseNotes
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "## ", with: "")
+            .replacingOccurrences(of: "* ", with: "• ")
+            .replacingOccurrences(of: "- ", with: "• ")
+        alert.informativeText = "Phiên bản hiện tại: v\(currentVersion)\n\n\(String(cleanNotes.prefix(520)))"
 
         if availableZipURL != nil {
             alert.addButton(withTitle: "Cập nhật ngay")
-            alert.addButton(withTitle: "Xem chi tiết")
             alert.addButton(withTitle: "Để sau")
-        } else {
-            alert.addButton(withTitle: "Mở trang tải về")
-            alert.addButton(withTitle: "Để sau")
-        }
-
-        let resp = alert.runModal()
-        if availableZipURL != nil {
-            if resp == .alertFirstButtonReturn {
+            if alert.runModal() == .alertFirstButtonReturn {
                 installAvailableUpdate()
-            } else if resp == .alertSecondButtonReturn, let u = availableReleaseURL {
-                NSWorkspace.shared.open(u)
             }
-        } else if resp == .alertFirstButtonReturn, let u = availableReleaseURL {
-            NSWorkspace.shared.open(u)
+        } else {
+            alert.addButton(withTitle: "Đóng")
+            alert.runModal()
         }
     }
 
