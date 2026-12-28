@@ -352,7 +352,28 @@ struct SettingsView: View {
                     Picker("Tự phát hiện cuộc họp (Mic + Loa)", selection: $app.config.aiSettings.godaMitAutoDetectMode) {
                         ForEach(CallDetectMode.allCases) { m in Text(m.rawValue).tag(m) }
                     }
-                    .onChange(of: app.config.aiSettings.godaMitAutoDetectMode) { _, _ in app.saveConfig() }
+                    .onChange(of: app.config.aiSettings.godaMitAutoDetectMode) { _, _ in
+                        app.saveConfig()
+                        app.meetingDetector.checkNow()
+                    }
+
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(app.meetingDetector.detectedLabel != nil ? Color.green : Color.secondary.opacity(0.45))
+                            .frame(width: 8, height: 8)
+                        Text(app.meetingDetector.statusSummary)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Button("Kiểm tra ngay") {
+                            app.meetingDetector.checkNow()
+                        }
+                        .controlSize(.mini)
+                    }
+
+                    Text("Mẹo: Chọn \"Tự động ghi âm\" để tự bật ghi khi có cuộc gọi Zalo/Zoom/Teams/Meet; mặc định \"Gợi ý ghi âm\" chỉ hiện thông báo & banner trong app.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
 
                     Toggle("Tự gộp biên bản GODA MiT vào phân tích tổng hợp của GODA AI", isOn: $app.config.aiSettings.includeMeetingsInGodaAI)
                         .font(.caption)

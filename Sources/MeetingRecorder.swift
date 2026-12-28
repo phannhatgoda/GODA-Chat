@@ -1,5 +1,8 @@
 import AVFoundation
+import CoreAudio
+import CoreMedia
 import Foundation
+import ScreenCaptureKit
 import Speech
 
 struct TranscriptSegment: Identifiable, Hashable {
@@ -9,6 +12,504 @@ struct TranscriptSegment: Identifiable, Hashable {
     var text: String
     let isLive: Bool
 }
+
+struct AudioInputOption: Identifiable, Hashable {
+    let id: String // uniqueID ("" = system default)
+    let name: String
+    let isBluetooth: Bool
+    let isBuiltIn: Bool
+}
+
+// MARK: - Thread-safe 16 kHz 16-bit Mono WAV Dual-Source Mixer (Mic + System Audio)
+
+private final class MeetingWavMixer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let targetRate: Double = 16_000
+    private var fileHandle: FileHandle?
+    private var currentURL: URL?
+    private var dataBytes: UInt32 = 0
+
+    private var micFracPos: Double = 0
+    private var sysFracPos: Double = 0
+    private var micFIFO: [Float] = []
+    private var sysFIFO: [Float] = []
+    private var sysEnabled: Bool = false
+
+    private var lastMicLevel: Float = 0
+    private var lastSysLevel: Float = 0
+
+    var onMixedPCM: (([Float]) -> Void)?
+
+    func startFile(at url: URL, mixSystemAudio: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        closeLocked()
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: url)
+        fh.write(Self.makeWavHeader(sampleRate: UInt32(targetRate), channels: 1, bitsPerSample: 16, dataSize: 0))
+        fileHandle = fh
+        currentURL = url
+        dataBytes = 0
+        micFracPos = 0
+        sysFracPos = 0
+        micFIFO.removeAll(keepingCapacity: true)
+        sysFIFO.removeAll(keepingCapacity: true)
+        sysEnabled = mixSystemAudio
+        lastMicLevel = 0
+        lastSysLevel = 0
+    }
+
+    func disableSystemAudioMixing() {
+        lock.lock()
+        sysEnabled = false
+        flushAvailableLocked()
+        lock.unlock()
+    }
+
+    func consumePeakLevel() -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        let level = max(lastMicLevel, lastSysLevel)
+        lastMicLevel = 0
+        lastSysLevel = 0
+        return level
+    }
+
+    func appendMic(_ samples: UnsafePointer<Float>, count: Int, inputSampleRate: Double) {
+        guard count > 0, inputSampleRate > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard fileHandle != nil else { return }
+        let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &micFracPos)
+        lastMicLevel = max(lastMicLevel, Self.computeLevel(resampled))
+        micFIFO.append(contentsOf: resampled)
+        flushAvailableLocked()
+    }
+
+    func appendSystem(_ samples: UnsafePointer<Float>, count: Int, inputSampleRate: Double) {
+        guard count > 0, inputSampleRate > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard fileHandle != nil else { return }
+        sysEnabled = true
+        let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &sysFracPos)
+        lastSysLevel = max(lastSysLevel, Self.computeLevel(resampled))
+        sysFIFO.append(contentsOf: resampled)
+        flushAvailableLocked()
+    }
+
+    private func flushAvailableLocked() {
+        if !sysEnabled {
+            if !micFIFO.isEmpty {
+                writeChunkLocked(micFIFO)
+                micFIFO.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+
+        let common = min(micFIFO.count, sysFIFO.count)
+        if common > 0 {
+            var mixed = [Float](repeating: 0, count: common)
+            for i in 0..<common {
+                // Soft mix so both voices stay natural without clipping
+                mixed[i] = max(-1.0, min(1.0, micFIFO[i] * 0.92 + sysFIFO[i] * 0.92))
+            }
+            micFIFO.removeFirst(common)
+            sysFIFO.removeFirst(common)
+            writeChunkLocked(mixed)
+        }
+
+        // ScreenCaptureKit may skip emitting audio during total silence — keep latency tight (< 250ms)
+        let maxLag = 4000 // 0.25s at 16 kHz
+        if micFIFO.count > maxLag {
+            let drainCount = micFIFO.count - 1600
+            let chunk = Array(micFIFO.prefix(drainCount))
+            micFIFO.removeFirst(drainCount)
+            writeChunkLocked(chunk)
+        }
+        if sysFIFO.count > maxLag {
+            let drainCount = sysFIFO.count - 1600
+            let chunk = Array(sysFIFO.prefix(drainCount))
+            sysFIFO.removeFirst(drainCount)
+            writeChunkLocked(chunk)
+        }
+    }
+
+    private func writeChunkLocked(_ samples: [Float]) {
+        guard let fh = fileHandle, !samples.isEmpty else { return }
+        var int16Samples = [Int16](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let clamped = max(-1.0, min(1.0, samples[i]))
+            int16Samples[i] = Int16(clamped * 32767.0)
+        }
+        int16Samples.withUnsafeBytes { raw in
+            fh.write(Data(raw))
+            dataBytes = dataBytes &+ UInt32(raw.count)
+        }
+        onMixedPCM?(samples)
+    }
+
+    func finish() {
+        lock.lock()
+        defer { lock.unlock() }
+        // Flush any remaining tail
+        if !micFIFO.isEmpty || !sysFIFO.isEmpty {
+            let total = max(micFIFO.count, sysFIFO.count)
+            var tail = [Float](repeating: 0, count: total)
+            for i in 0..<total {
+                let m = i < micFIFO.count ? micFIFO[i] : 0
+                let s = i < sysFIFO.count ? sysFIFO[i] : 0
+                tail[i] = max(-1.0, min(1.0, m * 0.92 + s * 0.92))
+            }
+            micFIFO.removeAll()
+            sysFIFO.removeAll()
+            writeChunkLocked(tail)
+        }
+        closeLocked()
+    }
+
+    private func closeLocked() {
+        guard let fh = fileHandle else { return }
+        let total = dataBytes
+        do {
+            try fh.seek(toOffset: 0)
+            fh.write(Self.makeWavHeader(sampleRate: UInt32(targetRate), channels: 1, bitsPerSample: 16, dataSize: total))
+            try fh.close()
+        } catch {}
+        fileHandle = nil
+        currentURL = nil
+        dataBytes = 0
+    }
+
+    private func resample(_ samples: UnsafePointer<Float>, count: Int, inputRate: Double, fracPos: inout Double) -> [Float] {
+        let ratio = inputRate / targetRate
+        var out: [Float] = []
+        out.reserveCapacity(Int(Double(count) / max(ratio, 0.1)) + 4)
+        var pos = fracPos
+        while pos < Double(count) {
+            let idx = Int(pos)
+            let s: Float
+            if idx + 1 < count {
+                let frac = Float(pos - Double(idx))
+                s = samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
+            } else {
+                s = samples[idx]
+            }
+            out.append(s)
+            pos += ratio
+        }
+        fracPos = pos - Double(count)
+        return out
+    }
+
+    private static func computeLevel(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var sum: Float = 0
+        for s in samples { sum += s * s }
+        let rms = sqrt(sum / Float(samples.count))
+        let db = 20 * log10(max(rms, 0.00001))
+        return max(0, min(1, (db + 55) / 55))
+    }
+
+    private static func makeWavHeader(sampleRate: UInt32, channels: UInt16, bitsPerSample: UInt16, dataSize: UInt32) -> Data {
+        var header = Data()
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+        let chunkSize: UInt32 = 36 &+ dataSize
+        func appendLE<T: FixedWidthInteger>(_ val: T) {
+            var le = val.littleEndian
+            header.append(Data(bytes: &le, count: MemoryLayout<T>.size))
+        }
+        header.append(contentsOf: [0x52, 0x49, 0x46, 0x46])
+        appendLE(chunkSize)
+        header.append(contentsOf: [0x57, 0x41, 0x56, 0x45])
+        header.append(contentsOf: [0x66, 0x6D, 0x74, 0x20])
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(channels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        header.append(contentsOf: [0x64, 0x61, 0x74, 0x61])
+        appendLE(dataSize)
+        return header
+    }
+}
+
+// MARK: - System Audio Capture via ScreenCaptureKit (captures remote caller without touching Bluetooth!)
+
+private final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private var stream: SCStream?
+    private let mixer: MeetingWavMixer
+    private let queue = DispatchQueue(label: "com.goda.chat.sysaudio")
+    var onError: ((String) -> Void)?
+
+    init(mixer: MeetingWavMixer) {
+        self.mixer = mixer
+        super.init()
+    }
+
+    func start() async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first else {
+            throw NSError(domain: "GODAMiT", code: 1, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy màn hình để thu âm thanh hệ thống."])
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+        let cfg = SCStreamConfiguration()
+        cfg.capturesAudio = true
+        cfg.excludesCurrentProcessAudio = true
+        cfg.sampleRate = 48_000
+        cfg.channelCount = 2
+        cfg.width = 64
+        cfg.height = 64
+        cfg.showsCursor = false
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        cfg.queueDepth = 3
+
+        let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+        try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+        try? s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await s.startCapture()
+        self.stream = s
+    }
+
+    func stop() async {
+        if let s = stream {
+            try? await s.stopCapture()
+        }
+        stream = nil
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onError?(error.localizedDescription)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return }
+        let asbd = asbdPtr.pointee
+        let sampleRate = asbd.mSampleRate
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        guard isFloat, sampleRate > 0 else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var neededSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard neededSize > 0 else { return }
+
+        let rawMem = UnsafeMutableRawPointer.allocate(byteCount: neededSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawMem.deallocate() }
+        let ablPtr = rawMem.bindMemory(to: AudioBufferList.self, capacity: 1)
+
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        if isNonInterleaved {
+            guard let first = buffers.first, let d0 = first.mData else { return }
+            let frameCount = Int(first.mDataByteSize) / MemoryLayout<Float>.size
+            guard frameCount > 0 else { return }
+            if buffers.count == 1 {
+                mixer.appendSystem(d0.assumingMemoryBound(to: Float.self), count: frameCount, inputSampleRate: sampleRate)
+            } else {
+                var mono = [Float](repeating: 0, count: frameCount)
+                let scale = 1.0 / Float(buffers.count)
+                for b in buffers {
+                    guard let ptr = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                    let n = min(frameCount, Int(b.mDataByteSize) / MemoryLayout<Float>.size)
+                    for i in 0..<n { mono[i] += ptr[i] * scale }
+                }
+                mono.withUnsafeBufferPointer { bp in
+                    if let base = bp.baseAddress {
+                        mixer.appendSystem(base, count: frameCount, inputSampleRate: sampleRate)
+                    }
+                }
+            }
+        } else {
+            guard let first = buffers.first, let dataPtr = first.mData else { return }
+            let totalFloats = Int(first.mDataByteSize) / MemoryLayout<Float>.size
+            let frameCount = totalFloats / channels
+            guard frameCount > 0 else { return }
+            let floats = dataPtr.assumingMemoryBound(to: Float.self)
+            if channels == 1 {
+                mixer.appendSystem(floats, count: frameCount, inputSampleRate: sampleRate)
+            } else {
+                var mono = [Float](repeating: 0, count: frameCount)
+                let scale = 1.0 / Float(channels)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    for c in 0..<channels { sum += floats[i * channels + c] }
+                    mono[i] = sum * scale
+                }
+                mono.withUnsafeBufferPointer { bp in
+                    if let base = bp.baseAddress {
+                        mixer.appendSystem(base, count: frameCount, inputSampleRate: sampleRate)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Input-only Mic Capture via AVCaptureSession (NO AVAudioEngine duplex IOProc → zero Bluetooth dinosaur voice!)
+
+private final class MicCaptureDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let mixer: MeetingWavMixer
+    init(mixer: MeetingWavMixer) {
+        self.mixer = mixer
+        super.init()
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer),
+              let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return }
+        let asbd = asbdPtr.pointee
+        let sr = asbd.mSampleRate
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let bits = Int(asbd.mBitsPerChannel)
+        guard sr > 0 else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var neededSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard neededSize > 0 else { return }
+
+        let rawMem = UnsafeMutableRawPointer.allocate(byteCount: neededSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawMem.deallocate() }
+        let ablPtr = rawMem.bindMemory(to: AudioBufferList.self, capacity: 1)
+
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        if isFloat {
+            if isNonInterleaved {
+                guard let first = buffers.first, let d0 = first.mData else { return }
+                let frames = Int(first.mDataByteSize) / MemoryLayout<Float>.size
+                guard frames > 0 else { return }
+                if buffers.count == 1 {
+                    mixer.appendMic(d0.assumingMemoryBound(to: Float.self), count: frames, inputSampleRate: sr)
+                } else {
+                    var mono = [Float](repeating: 0, count: frames)
+                    let scale = 1.0 / Float(buffers.count)
+                    for b in buffers {
+                        guard let ptr = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                        let n = min(frames, Int(b.mDataByteSize) / MemoryLayout<Float>.size)
+                        for i in 0..<n { mono[i] += ptr[i] * scale }
+                    }
+                    mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
+                }
+            } else {
+                guard let first = buffers.first, let d0 = first.mData else { return }
+                let frames = (Int(first.mDataByteSize) / MemoryLayout<Float>.size) / channels
+                guard frames > 0 else { return }
+                let floats = d0.assumingMemoryBound(to: Float.self)
+                if channels == 1 {
+                    mixer.appendMic(floats, count: frames, inputSampleRate: sr)
+                } else {
+                    var mono = [Float](repeating: 0, count: frames)
+                    let scale = 1.0 / Float(channels)
+                    for i in 0..<frames {
+                        var sum: Float = 0
+                        for c in 0..<channels { sum += floats[i * channels + c] }
+                        mono[i] = sum * scale
+                    }
+                    mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
+                }
+            }
+        } else if bits == 16 {
+            guard let first = buffers.first, let d0 = first.mData else { return }
+            let i16 = d0.assumingMemoryBound(to: Int16.self)
+            let frames = isNonInterleaved
+                ? (Int(first.mDataByteSize) / MemoryLayout<Int16>.size)
+                : ((Int(first.mDataByteSize) / MemoryLayout<Int16>.size) / channels)
+            guard frames > 0 else { return }
+            var mono = [Float](repeating: 0, count: frames)
+            if isNonInterleaved {
+                let scale = 1.0 / (32768.0 * Float(buffers.count))
+                for b in buffers {
+                    guard let ptr = b.mData?.assumingMemoryBound(to: Int16.self) else { continue }
+                    let n = min(frames, Int(b.mDataByteSize) / MemoryLayout<Int16>.size)
+                    for i in 0..<n { mono[i] += Float(ptr[i]) * scale }
+                }
+            } else {
+                let scale = 1.0 / (32768.0 * Float(channels))
+                for i in 0..<frames {
+                    var sum: Float = 0
+                    for c in 0..<channels { sum += Float(i16[i * channels + c]) }
+                    mono[i] = sum * scale
+                }
+            }
+            mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
+        } else if bits == 32 {
+            guard let first = buffers.first, let d0 = first.mData else { return }
+            let i32 = d0.assumingMemoryBound(to: Int32.self)
+            let frames = (Int(first.mDataByteSize) / MemoryLayout<Int32>.size) / (isNonInterleaved ? 1 : channels)
+            guard frames > 0 else { return }
+            var mono = [Float](repeating: 0, count: frames)
+            let scale = 1.0 / (2147483648.0 * Float(isNonInterleaved ? max(1, buffers.count) : channels))
+            if isNonInterleaved {
+                for b in buffers {
+                    guard let ptr = b.mData?.assumingMemoryBound(to: Int32.self) else { continue }
+                    let n = min(frames, Int(b.mDataByteSize) / MemoryLayout<Int32>.size)
+                    for i in 0..<n { mono[i] += Float(ptr[i]) * scale }
+                }
+            } else {
+                for i in 0..<frames {
+                    var sum: Float = 0
+                    for c in 0..<channels { sum += Float(i32[i * channels + c]) }
+                    mono[i] = sum * scale
+                }
+            }
+            mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
+        }
+    }
+}
+
+// MARK: - Main Recorder Controller
 
 @MainActor
 final class MeetingRecorder: NSObject, ObservableObject {
@@ -21,12 +522,23 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var statusText: String = "Sẵn sàng ghi âm cuộc họp"
     @Published var lastAudioURL: URL?
 
+    // Audio source controls (fixes Bluetooth HFP dinosaur distortion!)
+    @Published var availableInputs: [AudioInputOption] = []
+    @Published var selectedInputUID: String = "" // "" = System default
+    @Published var captureSystemAudio: Bool = true
+    @Published var isSystemAudioActive: Bool = false
+
     private var timer: Timer?
-    private var audioEngine: AVAudioEngine?
-    private var audioFile: AVAudioFile?
+    private let wavMixer = MeetingWavMixer()
+    private var captureSession: AVCaptureSession?
+    private var micDelegate: MicCaptureDelegate?
+    private let micQueue = DispatchQueue(label: "com.goda.chat.miccapture")
+    private var systemGrabber: SystemAudioGrabber?
+
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var speechFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
     private var committedPrefixLength: Int = 0
     private var activeSegmentID: UUID?
     private var usedOnDeviceFallback: Bool = false
@@ -38,10 +550,54 @@ final class MeetingRecorder: NSObject, ObservableObject {
         try? FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
         speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "vi-VN"))
         super.init()
+        refreshInputDevices()
+    }
+
+    var isSelectedInputBluetooth: Bool {
+        if let chosen = availableInputs.first(where: { $0.id == selectedInputUID }) {
+            return chosen.isBluetooth
+        }
+        if let def = AVCaptureDevice.default(for: .audio) {
+            return Self.isDeviceBluetooth(uniqueID: def.uniqueID)
+        }
+        return false
+    }
+
+    var recommendedBuiltInMic: AudioInputOption? {
+        availableInputs.first(where: { $0.isBuiltIn && !$0.isBluetooth })
+    }
+
+    var currentEffectiveMicName: String {
+        if !selectedInputUID.isEmpty,
+           let match = availableInputs.first(where: { $0.id == selectedInputUID }) {
+            return match.name
+        }
+        return AVCaptureDevice.default(for: .audio)?.localizedName ?? "Micro mặc định"
+    }
+
+    func refreshInputDevices() {
+        let disc = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external],
+            mediaType: .audio,
+            position: .unspecified
+        )
+        var options: [AudioInputOption] = [
+            AudioInputOption(id: "", name: "Mặc định hệ thống", isBluetooth: false, isBuiltIn: false)
+        ]
+        for dev in disc.devices {
+            let bt = Self.isDeviceBluetooth(uniqueID: dev.uniqueID)
+            let builtIn = Self.isDeviceBuiltIn(uniqueID: dev.uniqueID)
+            options.append(AudioInputOption(id: dev.uniqueID, name: dev.localizedName, isBluetooth: bt, isBuiltIn: builtIn))
+        }
+        availableInputs = options
+        if !selectedInputUID.isEmpty && !options.contains(where: { $0.id == selectedInputUID }) {
+            selectedInputUID = ""
+        }
     }
 
     func startRecording(enableLiveSpeech: Bool = true) {
         guard !isRecording else { return }
+        refreshInputDevices()
 
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
             Task { @MainActor in
@@ -56,122 +612,176 @@ final class MeetingRecorder: NSObject, ObservableObject {
                             guard let self else { return }
                             let canSpeech = (speechStatus == .authorized)
                             if !canSpeech {
-                                self.statusText = "Đã bật Micro, nhưng chưa có quyền Nhận dạng giọng nói (Cài đặt hệ thống › Quyền riêng tư › Nhận dạng giọng nói)"
+                                self.statusText = "Đã bật Micro, nhưng chưa có quyền Nhận dạng giọng nói."
                             }
-                            self.beginUnifiedEngine(enableLiveSpeech: canSpeech, requireOnDevice: true)
+                            await self.beginCapturePipeline(enableLiveSpeech: canSpeech, requireOnDevice: true)
                         }
                     }
                 } else {
-                    self.beginUnifiedEngine(enableLiveSpeech: false, requireOnDevice: false)
+                    await self.beginCapturePipeline(enableLiveSpeech: false, requireOnDevice: false)
                 }
             }
         }
     }
 
-    /// Uses a SINGLE AVAudioEngine input tap for:
-    /// 1) Live audio file recording (.caf PCM -> no dual-mic conflict!)
-    /// 2) Live waveform RMS meter
-    /// 3) Live SFSpeechAudioBufferRecognitionRequest (vi-VN)
-    private func beginUnifiedEngine(enableLiveSpeech: Bool, requireOnDevice: Bool) {
-        stopInternalEngine()
+    /// Uses input-only `AVCaptureSession` (NEVER creates `AVAudioEngine.outputNode`!)
+    /// plus optional `ScreenCaptureKit` system audio → ZERO Bluetooth HFP rate-mismatch distortion!
+    private func beginCapturePipeline(enableLiveSpeech: Bool, requireOnDevice: Bool) async {
+        await stopInternalPipeline()
 
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let outURL = recordingsDir.appendingPathComponent("hop-\(stamp).caf")
-
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-
-        guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
-            statusText = "Không phát hiện được tín hiệu Micro mặc định. Hãy kiểm tra Cài đặt hệ thống › Âm thanh."
-            return
-        }
+        let outURL = recordingsDir.appendingPathComponent("hop-\(stamp).wav")
 
         do {
-            let file = try AVAudioFile(
-                forWriting: outURL,
-                settings: inputFormat.settings,
-                commonFormat: inputFormat.commonFormat,
-                interleaved: inputFormat.isInterleaved
-            )
-            self.audioFile = file
+            try wavMixer.startFile(at: outURL, mixSystemAudio: captureSystemAudio)
             self.lastAudioURL = outURL
         } catch {
             statusText = "Không tạo được file ghi âm: \(error.localizedDescription)"
             return
         }
 
-        if enableLiveSpeech, let recognizer = speechRecognizer, recognizer.isAvailable {
-            let req = SFSpeechAudioBufferRecognitionRequest()
-            req.shouldReportPartialResults = true
-            req.taskHint = .dictation
-            if requireOnDevice && recognizer.supportsOnDeviceRecognition {
-                req.requiresOnDeviceRecognition = true
+        // Resolve mic device (explicit user pick or default)
+        let micDevice: AVCaptureDevice? = {
+            if !selectedInputUID.isEmpty {
+                return AVCaptureDevice(uniqueID: selectedInputUID)
             }
-            self.recognitionRequest = req
-            self.usedOnDeviceFallback = !requireOnDevice
+            return AVCaptureDevice.default(for: .audio)
+        }()
 
-            self.recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, err in
+        guard let micDevice else {
+            statusText = "Không tìm thấy Micro đầu vào. Hãy kiểm tra Cài đặt hệ thống › Âm thanh."
+            wavMixer.finish()
+            return
+        }
+
+        // Setup live Speech recognition fed from clean 16 kHz mono PCM mixed buffer
+        if enableLiveSpeech, let recognizer = speechRecognizer, recognizer.isAvailable {
+            setupLiveSpeech(recognizer: recognizer, requireOnDevice: requireOnDevice)
+        }
+
+        let fmt = self.speechFormat
+        wavMixer.onMixedPCM = { [weak self] samples in
+            guard let self, let req = self.recognitionRequest, !samples.isEmpty else { return }
+            let count = AVAudioFrameCount(samples.count)
+            guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: count),
+                  let ch0 = buf.floatChannelData?[0] else { return }
+            buf.frameLength = count
+            samples.withUnsafeBufferPointer { bp in
+                if let base = bp.baseAddress {
+                    ch0.update(from: base, count: samples.count)
+                }
+            }
+            req.append(buf)
+        }
+
+        // 1) Start input-only AVCaptureSession (does NOT touch Bluetooth output profile!)
+        let session = AVCaptureSession()
+        do {
+            let input = try AVCaptureDeviceInput(device: micDevice)
+            guard session.canAddInput(input) else {
+                statusText = "Không gắn được Micro \"\(micDevice.localizedName)\"."
+                wavMixer.finish()
+                return
+            }
+            session.addInput(input)
+
+            let output = AVCaptureAudioDataOutput()
+            // Leave audioSettings = nil so CoreAudio delivers the device's TRUE native format (zero renegotiation!)
+            let delegate = MicCaptureDelegate(mixer: wavMixer)
+            output.setSampleBufferDelegate(delegate, queue: micQueue)
+            guard session.canAddOutput(output) else {
+                statusText = "Không khởi tạo được luồng thu âm."
+                wavMixer.finish()
+                return
+            }
+            session.addOutput(output)
+            self.micDelegate = delegate
+            self.captureSession = session
+            session.startRunning()
+        } catch {
+            statusText = "Lỗi mở Micro: \(error.localizedDescription)"
+            wavMixer.finish()
+            return
+        }
+
+        // 2) Optionally capture System Audio (remote caller's voice!) via ScreenCaptureKit
+        var sysStarted = false
+        var sysNote = ""
+        if captureSystemAudio {
+            let grabber = SystemAudioGrabber(mixer: wavMixer)
+            grabber.onError = { [weak self] errMsg in
                 Task { @MainActor in
                     guard let self else { return }
-                    if let result {
-                        let full = result.bestTranscription.formattedString
-                        self.liveTranscript = full
-                        self.updateRealtimeSegments(from: full, isFinal: result.isFinal)
-                        self.statusText = "Đang ghi âm cuộc họp & chép lời trực tiếp (vi-VN)…"
-                    }
-                    if let err {
-                        let nsErr = err as NSError
-                        // If on-device offline pack isn't ready yet, auto-retry ONCE with standard Apple Speech!
-                        if requireOnDevice && !self.usedOnDeviceFallback && self.isRecording {
-                            self.usedOnDeviceFallback = true
-                            self.restartRecognitionOnlineOnly()
-                        } else if self.isRecording {
-                            // Keep recording audio cleanly, and report why live text paused
-                            self.statusText = "Đang ghi âm (nhận dạng trực tiếp tạm dừng: \(nsErr.localizedDescription))"
-                        }
+                    self.isSystemAudioActive = false
+                    self.wavMixer.disableSystemAudioMixing()
+                    if self.isRecording {
+                        self.statusText = "Đang ghi âm Micro (âm thanh hệ thống dừng: \(errMsg))"
                     }
                 }
             }
+            do {
+                try await grabber.start()
+                self.systemGrabber = grabber
+                sysStarted = true
+            } catch {
+                wavMixer.disableSystemAudioMixing()
+                sysNote = " • chưa thu tiếng hệ thống (cấp quyền Ghi màn hình cho GODA Chat)"
+            }
         }
+        self.isSystemAudioActive = sysStarted
 
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            guard let self else { return }
-            // 1) Write audio to file
-            try? self.audioFile?.write(from: buffer)
-            // 2) Feed live speech recognizer
-            self.recognitionRequest?.append(buffer)
-            // 3) Compute real-time RMS audio meter
-            let level = Self.computeRMSLevel(buffer)
+        self.elapsedSeconds = 0
+        self.liveTranscript = ""
+        self.segments = []
+        self.committedPrefixLength = 0
+        self.activeSegmentID = nil
+        self.isRecording = true
+
+        let modeDesc = sysStarted ? "Micro + Loa cuộc gọi" : micDevice.localizedName
+        self.statusText = enableLiveSpeech
+            ? "Đang ghi âm (\(modeDesc)) — lắng nghe tiếng Việt…\(sysNote)"
+            : "Đang ghi âm (\(modeDesc))…\(sysNote)"
+
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self.audioLevel = level
+                guard let self else { return }
+                self.elapsedSeconds += 0.25
+                self.audioLevel = self.wavMixer.consumePeakLevel()
             }
         }
+    }
 
-        do {
-            engine.prepare()
-            try engine.start()
-            self.audioEngine = engine
-            self.elapsedSeconds = 0
-            self.liveTranscript = ""
-            self.segments = []
-            self.committedPrefixLength = 0
-            self.activeSegmentID = nil
-            self.isRecording = true
+    private func setupLiveSpeech(recognizer: SFSpeechRecognizer, requireOnDevice: Bool) {
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.taskHint = .dictation
+        if requireOnDevice && recognizer.supportsOnDeviceRecognition {
+            req.requiresOnDeviceRecognition = true
+        }
+        self.recognitionRequest = req
+        self.usedOnDeviceFallback = !requireOnDevice
 
-            let micName = AVCaptureDevice.default(for: .audio)?.localizedName ?? "Micro"
-            self.statusText = enableLiveSpeech
-                ? "Đang ghi âm (\(micName)) — đang lắng nghe tiếng Việt…"
-                : "Đang ghi âm (\(micName))…"
-
-            timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.elapsedSeconds += 0.25 }
+        self.recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, err in
+            Task { @MainActor in
+                guard let self else { return }
+                if let result {
+                    let full = result.bestTranscription.formattedString
+                    self.liveTranscript = full
+                    self.updateRealtimeSegments(from: full, isFinal: result.isFinal)
+                    let src = self.isSystemAudioActive ? "Micro + Loa cuộc gọi" : "Micro"
+                    self.statusText = "Đang ghi âm (\(src)) & chép lời trực tiếp (vi-VN)…"
+                }
+                if let err {
+                    let nsErr = err as NSError
+                    if requireOnDevice && !self.usedOnDeviceFallback && self.isRecording {
+                        self.usedOnDeviceFallback = true
+                        self.restartRecognitionOnlineOnly()
+                    } else if self.isRecording {
+                        self.statusText = "Đang ghi âm file WAV (nhận dạng trực tiếp tạm dừng: \(nsErr.localizedDescription))"
+                    }
+                }
             }
-        } catch {
-            statusText = "Lỗi khởi động Micro: \(error.localizedDescription)"
-            stopInternalEngine()
         }
     }
 
@@ -196,40 +806,37 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     let full = result.bestTranscription.formattedString
                     self.liveTranscript = full
                     self.updateRealtimeSegments(from: full, isFinal: result.isFinal)
-                    self.statusText = "Đang ghi âm cuộc họp & chép lời trực tiếp (vi-VN)…"
+                    let src = self.isSystemAudioActive ? "Micro + Loa cuộc gọi" : "Micro"
+                    self.statusText = "Đang ghi âm (\(src)) & chép lời trực tiếp (vi-VN)…"
                 }
                 if let err, self.isRecording {
-                    self.statusText = "Đang ghi âm file audio (Speech báo: \(err.localizedDescription))"
+                    self.statusText = "Đang ghi âm file WAV (Speech báo: \(err.localizedDescription))"
                 }
             }
         }
     }
 
-    private static func computeRMSLevel(_ buffer: AVAudioPCMBuffer) -> Float {
-        guard let channelData = buffer.floatChannelData?[0] else { return 0 }
-        let frameLength = Int(buffer.frameLength)
-        guard frameLength > 0 else { return 0 }
-        var sum: Float = 0
-        for i in 0..<frameLength {
-            let v = channelData[i]
-            sum += v * v
-        }
-        let rms = sqrt(sum / Float(frameLength))
-        let db = 20 * log10(max(rms, 0.00001))
-        return max(0, min(1, (db + 55) / 55))
-    }
-
-    private func stopInternalEngine() {
+    private func stopInternalPipeline() async {
         timer?.invalidate()
         timer = nil
-        if let engine = audioEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+        wavMixer.onMixedPCM = nil
+
+        if let session = captureSession {
+            session.stopRunning()
         }
+        captureSession = nil
+        micDelegate = nil
+
+        if let grabber = systemGrabber {
+            await grabber.stop()
+        }
+        systemGrabber = nil
+        isSystemAudioActive = false
+
+        wavMixer.finish()
+
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
-        audioEngine = nil
-        audioFile = nil
         recognitionRequest = nil
         recognitionTask = nil
     }
@@ -284,10 +891,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let dur = elapsedSeconds
         let savedText = formattedTranscript()
         let savedURL = lastAudioURL
-        stopInternalEngine()
-        audioLevel = 0
         isRecording = false
+        audioLevel = 0
         statusText = "Đã dừng & lưu bản ghi (\(formatDuration(dur)))"
+        Task { @MainActor in
+            await self.stopInternalPipeline()
+        }
         return (savedURL, dur, savedText)
     }
 
@@ -346,7 +955,6 @@ final class MeetingRecorder: NSObject, ObservableObject {
             return nil
         }
 
-        // First try on-device, then fall back to standard Apple Speech if offline asset isn't downloaded
         if let local = await runURLRecognition(recognizer: recognizer, url: url, onDevice: true) {
             statusText = "Đã chép lời xong (Local)"
             return local
@@ -396,7 +1004,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             FileManager.default.fileExists(atPath: $0)
         }
         var inputPath = audioURL.path
-        if let ff = ffmpegBin {
+        if audioURL.pathExtension.lowercased() != "wav", let ff = ffmpegBin {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: ff)
             p.arguments = ["-y", "-i", audioURL.path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", tempWav.path]
@@ -445,7 +1053,14 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         appendField("model", "whisper-large-v3-turbo")
         appendField("language", "vi")
-        let mime = audioURL.pathExtension.lowercased() == "caf" ? "audio/x-caf" : "audio/mp4"
+        let ext = audioURL.pathExtension.lowercased()
+        let mime: String
+        switch ext {
+        case "wav": mime = "audio/wav"
+        case "caf": mime = "audio/x-caf"
+        case "mp3": mime = "audio/mpeg"
+        default: mime = "audio/mp4"
+        }
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(audioURL.lastPathComponent)\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: \(mime)\r\n\r\n".data(using: .utf8)!)
@@ -508,5 +1123,60 @@ final class MeetingRecorder: NSObject, ObservableObject {
     func formatDuration(_ seconds: Double) -> String {
         let total = Int(seconds)
         return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+
+    // MARK: - CoreAudio Transport Inspection (Bluetooth vs Built-in)
+
+    private static func audioDeviceID(forUniqueID uid: String) -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr, size > 0 else {
+            return nil
+        }
+        var ids = [AudioDeviceID](repeating: kAudioObjectUnknown, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
+            return nil
+        }
+        for id in ids {
+            var uidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cf: Unmanaged<CFString>?
+            var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            if AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &sz, &cf) == noErr,
+               let s = cf?.takeRetainedValue() as String?, s == uid {
+                return id
+            }
+        }
+        return nil
+    }
+
+    private static func transportType(forUniqueID uid: String) -> UInt32? {
+        guard let devID = audioDeviceID(forUniqueID: uid) else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var tt: UInt32 = 0
+        var sz = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(devID, &addr, 0, nil, &sz, &tt) == noErr else { return nil }
+        return tt
+    }
+
+    private static func isDeviceBluetooth(uniqueID: String) -> Bool {
+        guard let tt = transportType(forUniqueID: uniqueID) else { return false }
+        return tt == kAudioDeviceTransportTypeBluetooth || tt == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    private static func isDeviceBuiltIn(uniqueID: String) -> Bool {
+        guard let tt = transportType(forUniqueID: uniqueID) else { return false }
+        return tt == kAudioDeviceTransportTypeBuiltIn
     }
 }

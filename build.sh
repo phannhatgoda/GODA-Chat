@@ -141,6 +141,8 @@ swiftc \
   -framework AVFoundation \
   -framework Speech \
   -framework CoreAudio \
+  -framework CoreMedia \
+  -framework ScreenCaptureKit \
   -framework AuthenticationServices \
   -lsqlite3 \
   "${EXTRA_FRAMEWORKS[@]}" \

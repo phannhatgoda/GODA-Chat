@@ -229,7 +229,11 @@ final class AppState: ObservableObject {
         meetingDetector.dismissBanner()
         pendingAutoStartMeetingLabel = label
         activeScreen = .meetings
-        showToast("Mở GODA MiT — sẵn sàng ghi âm \(label)")
+        NSApp.activate(ignoringOtherApps: true)
+        if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
+            win.makeKeyAndOrderFront(nil)
+        }
+        showToast("Mở GODA MiT — bắt đầu ghi âm \(label)")
     }
 
     private func startTimers() {

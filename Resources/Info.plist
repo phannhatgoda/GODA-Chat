@@ -36,6 +36,8 @@
     <string>GODA Chat cần camera khi bạn gọi video trong ứng dụng nhắn tin.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>GODA Chat cần micro khi bạn gọi, gửi tin nhắn thoại hoặc ghi âm cuộc họp trong GODA MiT.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>GODA Chat cần quyền ghi âm thanh hệ thống để thu cả tiếng người bên kia trong cuộc gọi/cuộc họp (GODA MiT) mà không làm biến dạng tiếng tai nghe Bluetooth.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>GODA Chat dùng nhận dạng giọng nói trực tiếp trên máy để chép lời cuộc họp tiếng Việt trong GODA MiT.</string>
     <key>NSDownloadsFolderUsageDescription</key>

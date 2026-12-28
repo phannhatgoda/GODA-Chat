@@ -172,11 +172,20 @@ struct MeetingsView: View {
         .onAppear {
             vm.reload()
             vm.sttMode = app.config.aiSettings.godaMitDefaultSTTMode
-            app.meetingDetector.isCurrentlyRecording = { [weak recorder] in
-                recorder?.isRecording ?? false
+            let rec = recorder
+            app.meetingDetector.isCurrentlyRecording = {
+                rec.isRecording
             }
             if let detected = app.pendingAutoStartMeetingLabel {
                 app.pendingAutoStartMeetingLabel = nil
+                vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
+                recorder.startRecording(enableLiveSpeech: true)
+            }
+        }
+        .onChange(of: app.pendingAutoStartMeetingLabel) { _, newValue in
+            guard let detected = newValue, !detected.isEmpty else { return }
+            app.pendingAutoStartMeetingLabel = nil
+            if !recorder.isRecording {
                 vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
                 recorder.startRecording(enableLiveSpeech: true)
             }
@@ -466,6 +475,80 @@ struct MeetingsView: View {
                         Text(recorder.statusText)
                             .font(.caption)
                             .foregroundColor(.secondary)
+
+                        Divider()
+
+                        // Audio Source Controls (fixes Bluetooth HFP dinosaur distortion!)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text("Micro:")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                Picker("", selection: $recorder.selectedInputUID) {
+                                    ForEach(recorder.availableInputs) { opt in
+                                        Text(opt.isBluetooth ? "\(opt.name) (BT)" : opt.name)
+                                            .tag(opt.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .disabled(recorder.isRecording)
+                                Button {
+                                    recorder.refreshInputDevices()
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Làm mới danh sách Micro")
+                                .disabled(recorder.isRecording)
+                            }
+
+                            Toggle("Thu cả tiếng người bên kia (System Audio)", isOn: $recorder.captureSystemAudio)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .disabled(recorder.isRecording)
+
+                            if recorder.isSelectedInputBluetooth {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundColor(.orange)
+                                        .font(.caption)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("Đang dùng Micro Bluetooth — để tránh giảm chất lượng âm thanh cuộc gọi (Zalo/Meet), nên chọn Micro MacBook (vẫn nghe qua tai nghe bình thường).")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                        if let builtIn = recorder.recommendedBuiltInMic, !recorder.isRecording {
+                                            Button("Chuyển sang \(builtIn.name)") {
+                                                recorder.selectedInputUID = builtIn.id
+                                            }
+                                            .controlSize(.mini)
+                                            .buttonStyle(.borderedProminent)
+                                            .tint(GodaTheme.royalBlue)
+                                        }
+                                    }
+                                }
+                                .padding(8)
+                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                            }
+
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(app.meetingDetector.detectedLabel != nil ? Color.green : Color.secondary.opacity(0.45))
+                                    .frame(width: 7, height: 7)
+                                Text(app.meetingDetector.statusSummary)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Dò ngay") {
+                                    app.meetingDetector.checkNow()
+                                }
+                                .font(.caption2)
+                                .controlSize(.mini)
+                            }
+                        }
                     }
                     .padding(16)
                     .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14))

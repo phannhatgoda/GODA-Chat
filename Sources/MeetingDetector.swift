@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import CoreGraphics
 import Foundation
 
 enum CallDetectMode: String, Codable, CaseIterable, Identifiable {
@@ -10,38 +11,134 @@ enum CallDetectMode: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Detects active calls / meetings via CoreAudio (both default mic & speaker running)
-/// and running call apps — adapted cleanly from GODA Recorder.
+/// 3-layer CoreAudio Call / Meeting Detector (adapted cleanly from GODA Recorder):
+/// 1) Reads active CoreAudio processes (`kAudioHardwarePropertyProcessObjectList`, macOS 14.2+)
+///    so separate helper processes like `ZaloCall` (`com.vng.zalo.zalocall`) are detected reliably
+///    even when mic and speaker are different devices.
+/// 2) Matches native call apps (Zalo, Zoom, Teams, Webex, Messenger, FaceTime, FPT Chat, Slack, Discord, Telegram...).
+/// 3) For browsers, checks visible window titles for meeting keywords and strictly blocks media apps (YouTube, Netflix, Spotify...).
 @MainActor
 final class MeetingDetector: ObservableObject {
     static let shared = MeetingDetector()
 
     @Published var detectedLabel: String? = nil
     @Published var showSuggestionBanner: Bool = false
+    @Published var statusSummary: String = "Đang chờ cuộc gọi…"
+    @Published var activeAudioApps: [String] = []
 
     private var timer: Timer?
     private var lastSuggestedAt: Date = .distantPast
+    private var missedPollStreak: Int = 0
+
     var isCurrentlyRecording: (() -> Bool)?
     var detectModeProvider: (() -> CallDetectMode)?
     var onAutoStartMeeting: ((String) -> Void)?
 
-    private static let callAppHints: [(needle: String, label: String)] = [
+    private struct AudioProc {
+        let pid: pid_t
+        let bundleID: String
+        let appName: String
+        let isInput: Bool
+        let isOutput: Bool
+    }
+
+    private static let nativeCallHints: [(needle: String, label: String)] = [
+        ("com.vng.zalo.zalocall", "Zalo Call"),
+        ("zalocall", "Zalo Call"),
+        ("zalocap", "Zalo Call"),
+        ("com.vng.zalo", "Zalo Call"),
+        ("zalo", "Zalo Call"),
         ("us.zoom.xos", "Zoom"),
         ("zoom.us", "Zoom"),
-        ("com.microsoft.teams", "Microsoft Teams"),
         ("cisco-systems.spark", "Webex"),
-        ("com.vng.zalo", "Zalo Call"),
+        ("webex", "Webex"),
+        ("com.microsoft.teams", "Microsoft Teams"),
+        ("teams", "Microsoft Teams"),
         ("com.facebook.archon", "Messenger Call"),
+        ("messenger", "Messenger Call"),
         ("com.apple.facetime", "FaceTime"),
-        ("com.hnc.discord", "Discord"),
+        ("com.apple.avconferenced", "FaceTime"),
+        ("fptchat", "FPT Chat"),
+        ("fpt chat", "FPT Chat"),
+        ("com.fpt", "FPT Chat"),
         ("com.tinyspeck.slackmacgap", "Slack Huddle"),
+        ("slack", "Slack Huddle"),
+        ("com.hnc.discord", "Discord"),
+        ("discord", "Discord"),
+        ("telegram", "Telegram Call"),
+        ("whatsapp", "WhatsApp Call"),
+        ("viber", "Viber Call"),
+        ("skype", "Skype"),
+        ("lark", "Lark"),
+        ("feishu", "Feishu"),
+        ("jp.naver.line", "LINE"),
+    ]
+
+    private static let browserHints: [String] = [
+        "com.google.chrome",
+        "com.apple.safari",
+        "com.apple.webkit",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "company.thebrowser.browser",
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi",
+        "com.coccoc",
+        "chrome",
+        "safari",
+        "firefox",
+        "edge",
+        "brave",
+        "arc",
+        "coccoc",
+    ]
+
+    private static let browserCallKeywords: [(needle: String, label: String)] = [
+        ("google meet", "Google Meet"),
+        ("meet - ", "Google Meet"),
+        ("meet.google.com", "Google Meet"),
+        ("zoom meeting", "Zoom Web"),
+        ("zoom.us", "Zoom Web"),
+        ("webex", "Webex"),
+        ("microsoft teams", "Microsoft Teams"),
+        ("teams.microsoft.com", "Microsoft Teams"),
+        ("messenger", "Messenger Call"),
+        ("zalo", "Zalo Web"),
+        ("fpt chat", "FPT Chat"),
+        ("huddle", "Slack Huddle"),
+        ("discord", "Discord"),
+        ("jitsi", "Jitsi Meet"),
+        ("whereby", "Whereby"),
+        ("gather", "Gather"),
+        ("cuộc gọi", "Cuộc gọi trình duyệt"),
+        ("cuộc họp", "Cuộc họp trình duyệt"),
+        ("calling", "Cuộc gọi trình duyệt"),
+    ]
+
+    private static let mediaBlockKeywords: [String] = [
+        "youtube",
+        "netflix",
+        "spotify",
+        "tiktok",
+        "twitch",
+        "vimeo",
+        "soundcloud",
+        "apple music",
+        "apple tv",
+        "zing mp3",
+        "nhaccuatui",
+        "bilibili",
+        "dailymotion",
+        "facebook watch",
     ]
 
     private init() {}
 
     func startMonitoring() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+        checkNow()
+        timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkNow()
             }
@@ -53,53 +150,244 @@ final class MeetingDetector: ObservableObject {
         lastSuggestedAt = Date()
     }
 
-    private func checkNow() {
+    func checkNow() {
         let mode = detectModeProvider?() ?? .suggest
         guard mode != .off else {
             showSuggestionBanner = false
             detectedLabel = nil
+            activeAudioApps = []
+            statusSummary = "Đang tắt tự phát hiện cuộc gọi"
             return
         }
-        // Ignore our own microphone usage when GODA MiT is already recording!
+
         if isCurrentlyRecording?() == true {
             showSuggestionBanner = false
+            statusSummary = "Đang ghi âm cuộc họp (tạm dừng dò tự động)"
             return
         }
 
-        let micRunning = Self.isDefaultDeviceRunning(input: true)
-        let spkRunning = Self.isDefaultDeviceRunning(input: false)
+        let detection = Self.detectCallContext()
+        activeAudioApps = detection.activeSummary
 
-        guard micRunning && spkRunning else {
-            detectedLabel = nil
-            showSuggestionBanner = false
+        guard let label = detection.callLabel else {
+            missedPollStreak += 1
+            if missedPollStreak >= 2 {
+                detectedLabel = nil
+                showSuggestionBanner = false
+                // Reset cooldown immediately once a call ends so the next call triggers right away!
+                lastSuggestedAt = .distantPast
+            }
+            if detection.activeSummary.isEmpty {
+                statusSummary = "Đang chờ cuộc gọi (Zalo, Zoom, Teams, Meet, FPT Chat…)"
+            } else {
+                statusSummary = "Đang chờ cuộc gọi • Audio: \(detection.activeSummary.prefix(2).joined(separator: ", "))"
+            }
             return
         }
 
-        let label = Self.guessActiveMeetingApp() ?? "Cuộc họp / Cuộc gọi"
+        missedPollStreak = 0
         detectedLabel = label
+        statusSummary = "Phát hiện: \(label) (đang bật Micro & Loa)"
 
-        // Cooldown 2 minutes so banner doesn't spam after user dismisses it
-        guard Date().timeIntervalSince(lastSuggestedAt) > 120 else { return }
+        // Prevent repeated auto-starts/banners while the same call is ongoing
+        guard Date().timeIntervalSince(lastSuggestedAt) > 45 else { return }
 
         if mode == .autoRecord {
             lastSuggestedAt = Date()
+            showSuggestionBanner = false
             onAutoStartMeeting?(label)
         } else if mode == .suggest && !showSuggestionBanner {
             showSuggestionBanner = true
             lastSuggestedAt = Date()
             NotificationManager.shared.postBriefingNotification(
                 title: "Phát hiện \(label) đang hoạt động",
-                body: "Cả Micro & Loa đang bật — mở GODA Chat › GODA MiT để ghi biên bản tự động."
+                body: "Bấm để mở GODA Chat › GODA MiT và ghi biên bản cuộc họp."
             )
         }
     }
 
-    private static func guessActiveMeetingApp() -> String? {
+    // MARK: - 3-Layer Detection Core
+
+    private static func detectCallContext() -> (callLabel: String?, activeSummary: [String]) {
+        let procs = listAudioProcesses()
+        let hwMicRunning = isDefaultDeviceRunning(input: true)
+        let hwSpkRunning = isDefaultDeviceRunning(input: false)
+
+        let summary: [String] = procs.map { p in
+            let flags = [p.isInput ? "Mic" : nil, p.isOutput ? "Loa" : nil].compactMap { $0 }.joined(separator: "+")
+            let display = p.appName.isEmpty ? p.bundleID : p.appName
+            return "\(display) (\(flags))"
+        }
+
+        let inputProcs = procs.filter { $0.isInput }
+        let anyOutputActive = hwSpkRunning || procs.contains(where: { $0.isOutput })
+
+        // Layer 1 & 2A: Exact CoreAudio process inspection — catches ZaloCall even across mismatched devices!
+        if !inputProcs.isEmpty && anyOutputActive {
+            for proc in inputProcs {
+                if let label = matchNativeCallApp(proc) {
+                    return (label, summary)
+                }
+            }
+            // Some macOS call helpers open output in ZaloCall while input is on a parent/child or AVConference daemon
+            for proc in procs where proc.isOutput {
+                if let label = matchNativeCallApp(proc), hwMicRunning {
+                    return (label, summary)
+                }
+            }
+
+            // Layer 2B: Browser using Mic + Output → inspect visible window titles to distinguish Meet/Zoom vs YouTube
+            let browserInputs = inputProcs.filter { isBrowserProcess($0) }
+            if !browserInputs.isEmpty {
+                let titles = visibleBrowserWindowTitles()
+                if !titles.isEmpty {
+                    for title in titles {
+                        let lower = title.lowercased()
+                        if mediaBlockKeywords.contains(where: { lower.contains($0) }) { continue }
+                        if let hit = browserCallKeywords.first(where: { lower.contains($0.needle) }) {
+                            return (hit.label, summary)
+                        }
+                    }
+                    return (nil, summary)
+                }
+                if procs.contains(where: { $0.isOutput && isBrowserProcess($0) }) {
+                    return ("Cuộc gọi trình duyệt", summary)
+                }
+            }
+        }
+
+        // Layer 3: Fallback when process list is empty or mic/spk reported only at device level
+        if procs.isEmpty && hwMicRunning && hwSpkRunning {
+            let titles = visibleBrowserWindowTitles()
+            for title in titles {
+                let lower = title.lowercased()
+                if mediaBlockKeywords.contains(where: { lower.contains($0) }) { continue }
+                if let hit = browserCallKeywords.first(where: { lower.contains($0.needle) }) {
+                    return (hit.label, summary)
+                }
+            }
+            if let running = guessRunningNativeCallApp() {
+                return (running, summary)
+            }
+            return ("Cuộc họp / Cuộc gọi", summary)
+        }
+
+        return (nil, summary)
+    }
+
+    private static func listAudioProcesses() -> [AudioProc] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return []
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &ids) == noErr else {
+            return []
+        }
+
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        var result: [AudioProc] = []
+        for objID in ids where objID != kAudioObjectUnknown {
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            guard AudioObjectGetPropertyData(objID, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
+                  pid > 0, pid != myPid else { continue }
+
+            var inAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var inVal: UInt32 = 0
+            var u32Size = UInt32(MemoryLayout<UInt32>.size)
+            _ = AudioObjectGetPropertyData(objID, &inAddr, 0, nil, &u32Size, &inVal)
+
+            var outAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningOutput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var outVal: UInt32 = 0
+            u32Size = UInt32(MemoryLayout<UInt32>.size)
+            _ = AudioObjectGetPropertyData(objID, &outAddr, 0, nil, &u32Size, &outVal)
+
+            guard inVal != 0 || outVal != 0 else { continue }
+
+            var bundleStr = ""
+            var bidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyBundleID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cfStr: Unmanaged<CFString>?
+            var cfSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            if AudioObjectGetPropertyData(objID, &bidAddr, 0, nil, &cfSize, &cfStr) == noErr,
+               let s = cfStr?.takeRetainedValue() as String? {
+                bundleStr = s
+            }
+            let runningApp = NSRunningApplication(processIdentifier: pid)
+            if bundleStr.isEmpty {
+                bundleStr = runningApp?.bundleIdentifier ?? ""
+            }
+            let appName = runningApp?.localizedName ?? bundleStr
+            result.append(AudioProc(
+                pid: pid,
+                bundleID: bundleStr.lowercased(),
+                appName: appName,
+                isInput: inVal != 0,
+                isOutput: outVal != 0
+            ))
+        }
+        return result
+    }
+
+    private static func visibleBrowserWindowTitles() -> [String] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var titles: [String] = []
+        for win in list {
+            let owner = (win[kCGWindowOwnerName as String] as? String ?? "").lowercased()
+            guard browserHints.contains(where: { owner.contains($0) }) else { continue }
+            if let name = win[kCGWindowName as String] as? String,
+               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                titles.append(name)
+            }
+        }
+        return titles
+    }
+
+    private static func matchNativeCallApp(_ proc: AudioProc) -> String? {
+        let hay = "\(proc.bundleID) \(proc.appName.lowercased())"
+        for item in nativeCallHints where hay.contains(item.needle) {
+            return item.label
+        }
+        return nil
+    }
+
+    private static func isBrowserProcess(_ proc: AudioProc) -> Bool {
+        let hay = "\(proc.bundleID) \(proc.appName.lowercased())"
+        return browserHints.contains(where: { hay.contains($0) })
+    }
+
+    private static func guessRunningNativeCallApp() -> String? {
         let running = NSWorkspace.shared.runningApplications
         for app in running {
             let bid = (app.bundleIdentifier ?? "").lowercased()
             let name = (app.localizedName ?? "").lowercased()
-            for (needle, label) in callAppHints {
+            for (needle, label) in nativeCallHints {
                 if bid.contains(needle) || name.contains(needle) {
                     return label
                 }
