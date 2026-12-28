@@ -27,6 +27,7 @@ final class ScheduleEditorModel: ObservableObject {
 
 struct BriefingView: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject var digest: DigestManager
     @StateObject private var vm = BriefingViewModel()
 
     private var targetAccounts: [ChatAccount] {
@@ -68,14 +69,14 @@ struct BriefingView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if app.digest.isRunning {
+                    if digest.isRunning {
                         HStack(spacing: 10) {
                             ProgressView().scaleEffect(0.8)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("GODA AI đang xử lý…")
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundColor(GodaTheme.navy)
-                                Text(app.digest.statusText.isEmpty ? "Đang quét hội thoại và phân tích…" : app.digest.statusText)
+                                Text(digest.statusText.isEmpty ? "Đang quét hội thoại và phân tích…" : digest.statusText)
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -88,10 +89,10 @@ struct BriefingView: View {
                         .padding(.top, 16)
                     }
 
-                    if let report = app.digest.selectedReport {
+                    if let report = digest.selectedReport {
                         reportDetail(report)
                             .padding(20)
-                    } else if !app.digest.isRunning {
+                    } else if !digest.isRunning {
                         emptyBriefingState
                             .padding(40)
                     }
@@ -114,7 +115,7 @@ struct BriefingView: View {
             Button("Xóa", role: .destructive) {
                 if let r = vm.deleteReportCandidate {
                     let title = r.title
-                    app.digest.deleteReport(r.id)
+                    digest.deleteReport(r.id)
                     vm.deleteReportCandidate = nil
                     app.showToast("Đã xóa bản tin \"\(title)\"")
                 }
@@ -449,23 +450,24 @@ struct BriefingView: View {
 
     private var historyCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Lịch sử bản tin (\(app.digest.reports.count))")
+            Text("Lịch sử bản tin (\(digest.reports.count))")
                 .font(.subheadline.bold())
 
-            if app.digest.reports.isEmpty {
+            if digest.reports.isEmpty {
                 Text("Chưa có bản tin nào.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             } else {
-                ForEach(app.digest.reports.prefix(20)) { r in
+                ForEach(digest.reports.prefix(20)) { r in
+                    let isSelected = (digest.selectedReport?.id == r.id)
                     HStack(spacing: 6) {
                         Button {
-                            app.digest.selectedReportID = r.id
+                            digest.selectedReportID = r.id
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(r.title)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundColor(.primary)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                    .foregroundColor(isSelected ? GodaTheme.navy : .primary)
                                     .lineLimit(1)
                                 Text("\(formatDate(r.generatedAt)) • \(r.messageCount) tin")
                                     .font(.caption2)
@@ -489,7 +491,11 @@ struct BriefingView: View {
                         .help("Xóa bản tin này")
                     }
                     .padding(7)
-                    .background(app.digest.selectedReport?.id == r.id ? Color(hex: "#1E40AF").opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                    .background(isSelected ? Color(hex: "#1E40AF").opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(isSelected ? Color(hex: "#1E40AF").opacity(0.35) : Color.clear, lineWidth: 1)
+                    )
                 }
             }
         }
@@ -555,13 +561,24 @@ struct BriefingView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(report.headline)
                     .font(.system(size: 16, weight: .semibold))
                 Text(report.executiveSummary)
                     .font(.system(size: 13))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                // Quick Decision / Triage Summary Row (especially helpful for Outlook email digests!)
+                let replyCount = report.threadSummaries.filter(\.needsReply).count
+                let fyiCount = report.threadSummaries.filter { !$0.needsReply }.count
+                HStack(spacing: 8) {
+                    triagePill(label: "Cần trả lời: \(replyCount)", color: replyCount > 0 ? .red : .secondary)
+                    triagePill(label: "Việc cần làm: \(report.actionItems.count)", color: report.actionItems.isEmpty ? .green : GodaTheme.royalBlue)
+                    triagePill(label: "Rủi ro: \(report.risks.count)", color: report.risks.isEmpty ? .secondary : .orange)
+                    triagePill(label: "FYI / Đã xong: \(fyiCount)", color: .secondary)
+                }
+                .padding(.top, 2)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -571,8 +588,19 @@ struct BriefingView: View {
             )
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1E40AF").opacity(0.22)))
 
-            if !report.actionItems.isEmpty {
-                sectionCard(title: "Việc cần xử lý (\(report.actionItems.count)) — bấm để xem chi tiết & mở nguồn", icon: "checklist", tint: Color(hex: "#1E40AF")) {
+            sectionCard(
+                title: report.actionItems.isEmpty ? "Việc cần xử lý (0)" : "Việc cần xử lý (\(report.actionItems.count)) — bấm để xem chi tiết & mở nguồn",
+                icon: "checklist",
+                tint: report.actionItems.isEmpty ? .green : Color(hex: "#1E40AF")
+            ) {
+                if report.actionItems.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                        Text("Không có đầu việc bắt buộc cần xử lý — các email/nhóm này đều là thông báo (FYI/CC) hoặc ticket đã hoàn tất.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                } else {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(report.actionItems) { item in
                             let expanded = vm.expandedActionIDs.contains(item.id)
@@ -699,6 +727,13 @@ struct BriefingView: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(Color.red, in: Capsule())
+                                    } else {
+                                        Text("Chỉ để biết / Đã xong")
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .foregroundColor(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.secondary.opacity(0.12), in: Capsule())
                                     }
                                     Spacer()
                                     Button {
@@ -728,8 +763,12 @@ struct BriefingView: View {
                 }
             }
 
-            if !report.suggestedReplies.isEmpty {
-                sectionCard(title: "Gợi ý trả lời nhanh", icon: "text.bubble.fill", tint: Color(hex: "#10B981")) {
+            sectionCard(title: "Gợi ý trả lời nhanh", icon: "text.bubble.fill", tint: report.suggestedReplies.isEmpty ? .secondary : Color(hex: "#10B981")) {
+                if report.suggestedReplies.isEmpty {
+                    Text("Không cần phản hồi bắt buộc cho đợt bản tin này.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(report.suggestedReplies) { sr in
                             HStack(alignment: .top) {
@@ -771,6 +810,15 @@ struct BriefingView: View {
                 }
             }
         }
+    }
+
+    private func triagePill(label: String, color: Color) -> some View {
+        Text(label)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.11), in: Capsule())
     }
 
     private func sectionCard<Content: View>(title: String, icon: String, tint: Color, @ViewBuilder content: () -> Content) -> some View {

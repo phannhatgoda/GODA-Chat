@@ -503,16 +503,83 @@ enum BridgeScripts {
               pushMsg(i, isMe ? 'Tôi' : (cleanNodeText(sEl) || threadTitle || 'Thành viên'), isMe, cleanNodeText(txtEl), n);
             });
           } else if (ad === 'messenger') {
-            const tEl = document.querySelector('[role="main"] h1, [role="main"] h2 span');
-            threadTitle = cleanNodeText(tEl);
-            const nodes = document.querySelectorAll('[role="main"] [role="row"]');
-            nodes.forEach((n, i) => {
-              const txtEl = n.querySelector('[dir="auto"]');
-              if (!txtEl) return;
+            const MESS_UI_NOISE = [
+              'quyền riêng tư và hỗ trợ',
+              'thông tin về đoạn chat',
+              'tùy chỉnh đoạn chat',
+              'file phương tiện',
+              'các bạn không phải là bạn bè',
+              'chi tiết cuộc trò chuyện',
+              'được mã hóa đầu cuối',
+              'end-to-end encrypted',
+              'nhập, tin nhắn',
+              'nhập, chi tiết',
+              'chọn biểu tượng cảm xúc',
+              'bày tỏ cảm xúc',
+              'gửi lượt thích',
+              'đã gửi',
+              'privacy and support',
+              'chat info',
+              'customize chat',
+              'media, files and links',
+              'you are not friends on facebook',
+            ];
+            const isNoise = (s) => {
+              const l = (s || '').toLowerCase();
+              if (!l || l.length < 3) return true;
+              return MESS_UI_NOISE.some(p => l.includes(p));
+            };
+
+            const titleCandidates = document.querySelectorAll(
+              '[role="main"] header h1, [role="main"] header h2, [role="main"] [data-scope="header"] span, [role="main"] a[href*="/profile"] span, [role="main"] h1'
+            );
+            for (const el of titleCandidates) {
+              const cand = cleanNodeText(el);
+              if (cand && cand.length >= 2 && cand.length <= 55 && cand.toLowerCase() !== 'messenger' && cand.toLowerCase() !== 'đoạn chat' && cand.toLowerCase() !== 'chats') {
+                threadTitle = cand;
+                break;
+              }
+            }
+            if (!threadTitle || threadTitle.toLowerCase() === 'messenger') {
+              const activeRow = document.querySelector('[role="navigation"] a[aria-current="page"], [role="grid"] a[aria-selected="true"]');
+              const activeName = cleanNodeText(activeRow?.querySelector('span[dir="auto"]'));
+              threadTitle = (activeName && activeName.length <= 55) ? activeName : 'Messenger';
+            }
+
+            // Restrict strictly to actual message area (exclude right info panel & header!)
+            const mainEl = document.querySelector('[role="main"]');
+            const mainRect = mainEl ? mainEl.getBoundingClientRect() : { left: 0, right: window.innerWidth, width: window.innerWidth };
+            const msgCenterX = mainRect.left + (mainRect.width * 0.5);
+            const msgNodes = document.querySelectorAll('[role="main"] [role="grid"] [role="row"] [dir="auto"], [role="main"] [data-scope="messages_table"] [dir="auto"]');
+            msgNodes.forEach((txtEl, i) => {
+              if (txtEl.closest('header, [role="complementary"], [role="region"][aria-label*="thông tin" i], [aria-label*="Conversation information" i]')) return;
+              const rawText = cleanNodeText(txtEl);
+              if (isNoise(rawText)) return;
+              if (rawText === threadTitle) return;
               const rect = txtEl.getBoundingClientRect();
-              const isMe = rect.left > (window.innerWidth * 0.52);
-              pushMsg(i, isMe ? 'Tôi' : (threadTitle || 'Đối tác'), isMe, cleanNodeText(txtEl), n);
+              if (rect.width === 0 || rect.height === 0) return;
+              // Exclude right info drawer (anything far past right 78% of main panel)
+              if (rect.left > mainRect.left + mainRect.width * 0.85) return;
+              const bubbleCenter = rect.left + rect.width / 2;
+              const isMe = bubbleCenter > msgCenterX;
+              pushMsg(i, isMe ? 'Tôi' : threadTitle, isMe, rawText, txtEl);
             });
+
+            // Always supplement with clean left-list conversation previews if open thread has < 4 real messages
+            if (messages.length < 4) {
+              const rows = document.querySelectorAll('[role="navigation"] a[href*="/t/"], [role="grid"] a[href*="/t/"]');
+              rows.forEach((r, i) => {
+                if (i >= 18) return;
+                const spans = Array.from(r.querySelectorAll('span[dir="auto"]'))
+                  .map(s => cleanNodeText(s))
+                  .filter(t => t && !isNoise(t) && !/^\\d+[mhdwphg]$/.test(t));
+                if (spans.length >= 2) {
+                  const partner = spans[0].slice(0, 44);
+                  const snippet = spans[1].slice(0, 220);
+                  pushMsg(100 + i, partner, false, `[${partner}]: ${snippet}`, r);
+                }
+              });
+            }
           } else if (ad === 'fptChat') {
             // Find real room title (NEVER grab the "Tìm kiếm" search box!)
             const titleCandidates = document.querySelectorAll(

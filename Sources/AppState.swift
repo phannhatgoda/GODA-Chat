@@ -84,6 +84,7 @@ final class AppState: ObservableObject {
         startTimers()
         observeScreenSleep()
         startMeetingDetector()
+        _ = LicenseManager.shared
         DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
 
         // Gently wake any accounts pinned "Luôn thức" so they stay online right after launch

@@ -636,10 +636,10 @@ struct MainView: View {
                     WebViewContainer(session: app.pool.session(for: acc))
                 }
             } else {
-                BriefingView()
+                BriefingView(digest: app.digest)
             }
         case .godaAI:
-            BriefingView()
+            BriefingView(digest: app.digest)
         case .meetings:
             MeetingsView()
         case .settings:

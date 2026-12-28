@@ -11,6 +11,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case shortcuts = "Phím tắt"
     case lock = "Khóa app"
     case backup = "Google Drive & Sao lưu"
+    case license = "Bản quyền & Dùng thử"
     case about = "Giới thiệu"
 
     var id: String { rawValue }
@@ -25,6 +26,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .shortcuts: return "keyboard"
         case .lock: return "lock"
         case .backup: return "externaldrive"
+        case .license: return "key.fill"
         case .about: return "info.circle"
         }
     }
@@ -38,6 +40,8 @@ final class SettingsViewModel: ObservableObject {
     @Published var openAIKeyInput = ""
     @Published var godaOpsTokenInput = ""
     @Published var googleClientIDInput = ""
+    @Published var licenseKeyInput = ""
+    @Published var licenseFeedback: String? = nil
     @Published var ollamaStatusText = "Chưa kiểm tra"
     @Published var auditEntries: [CloudAuditEntry] = []
     @Published var notifStatus: UNAuthorizationStatus = .authorized
@@ -65,6 +69,7 @@ struct SettingsView: View {
     @EnvironmentObject var app: AppState
     @ObservedObject var updater = UpdateManager.shared
     @ObservedObject var googleSync = GoogleSyncManager.shared
+    @ObservedObject var license = LicenseManager.shared
     @StateObject private var vm = SettingsViewModel()
 
     var body: some View {
@@ -120,6 +125,7 @@ struct SettingsView: View {
                     case .shortcuts: shortcutsSection
                     case .lock: lockSection
                     case .backup: backupSection
+                    case .license: licenseSection
                     case .about: aboutSection
                     }
                 }
@@ -950,6 +956,107 @@ struct SettingsView: View {
                     .padding(.leading, 148)
             }
             Divider().opacity(0.5)
+        }
+    }
+
+    private var licenseSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("Trạng thái bản quyền") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(license.status.isProUnlocked ? GodaTheme.navy : Color.orange.opacity(0.16))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: license.status.isProUnlocked ? "crown.fill" : "clock.badge.exclamationmark")
+                                .font(.system(size: 19))
+                                .foregroundColor(license.status.isProUnlocked ? GodaTheme.goldHighlight : .orange)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(license.status.badgeText)
+                                .font(.headline)
+                            switch license.status {
+                            case .ownerLifetime:
+                                Text("Phiên bản Founder / Owner — mở khóa toàn bộ tính năng vĩnh viễn.")
+                                    .font(.caption).foregroundColor(.secondary)
+                            case .proActive(let name, let plan, let exp):
+                                Text("Cấp cho: \(name) • Gói: \(plan.uppercased()) • Hạn: \(exp)")
+                                    .font(.caption).foregroundColor(.secondary)
+                            case .trialActive(let left, let total):
+                                Text("Đang dùng thử miễn phí (\(left)/\(total) ngày còn lại). Bắt đầu: \(license.trialStartDate.formatted(date: .abbreviated, time: .omitted)).")
+                                    .font(.caption).foregroundColor(.secondary)
+                            case .trialExpired(let total):
+                                Text("Đã hết \(total) ngày dùng thử. Nhập key Pro hoặc nâng cấp tại GODA ONE.")
+                                    .font(.caption).foregroundColor(.red)
+                            case .invalidKey(let msg):
+                                Text(msg).font(.caption).foregroundColor(.red)
+                            }
+                        }
+                        Spacer()
+                        Button("Nâng cấp Pro") {
+                            license.openUpgradePage()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(GodaTheme.royalBlue)
+                        .controlSize(.small)
+                    }
+
+                    if !LicenseManager.enforcePaywall {
+                        Text("Chế độ Preview mềm: bộ đếm dùng thử & xác thực key Ed25519 đã hoạt động, chưa khóa cứng tính năng cho tới khi bạn bật `enforcePaywall = true`.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(8)
+            }
+
+            GroupBox("Kích hoạt mã bản quyền (License Key Pro)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Dán mã bắt đầu bằng `GODA-PRO-...` (xác thực chữ ký số Ed25519 ngoại tuyến 100%, lưu an toàn trong macOS Keychain).")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    HStack {
+                        TextField("GODA-PRO-...", text: $vm.licenseKeyInput)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Kích hoạt") {
+                            let res = license.activate(key: vm.licenseKeyInput)
+                            vm.licenseFeedback = res.message
+                            if res.ok { vm.licenseKeyInput = "" }
+                            app.showToast(res.message)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(GodaTheme.goldBronze)
+                        .controlSize(.small)
+                    }
+
+                    if let fb = vm.licenseFeedback ?? license.lastError {
+                        Text(fb)
+                            .font(.caption2)
+                            .foregroundColor(fb.contains("Đã kích hoạt") ? .green : .red)
+                    }
+
+                    if !OwnerAccess.isOwner && license.savedPayload != nil {
+                        Button("Gỡ key khỏi máy này", role: .destructive) {
+                            license.removeLicenseKey()
+                            vm.licenseFeedback = "Đã gỡ mã bản quyền."
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(8)
+            }
+
+            GroupBox("Cấu hình gói dùng thử (GODA ONE)") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("• Số ngày dùng thử mặc định: **\(LicenseManager.defaultTrialDays) ngày** (đổi trong `LicenseManager.defaultTrialDays`).")
+                    Text("• Mốc bắt đầu dùng thử lưu trong **macOS Keychain** (xóa `config.json` không reset được).")
+                    Text("• Chữ ký số **Ed25519** đảm bảo không ai tự tạo được key giả; công cụ cấp key chỉ chạy trên máy bạn (`~/.config/goda-chat/license_ed25519.priv`).")
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .padding(8)
+            }
         }
     }
 
