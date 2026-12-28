@@ -27,7 +27,7 @@ enum PrivacyRedactor {
             // API keys / secrets / bearer tokens
             replacePattern(#"(sk-[A-Za-z0-9\-_]{16,}|AIza[0-9A-Za-z\-_]{20,}|gsk_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|gz_[A-Za-z0-9\-_]{16,})"#, with: "[SECRET_KEY]")
             // OTP / password mentions
-            replacePattern(#"(?i)(otp|mã xác nhận|mã bảo mật|mật khẩu|password|pass)\s*[:=\-là]*\s*([^\s,;]{4,24})"#, with: "$1: [ĐÃ_ẨN]")
+            replacePattern(#"(?i)(otp|mã xác nhận|mã bảo mật|mật khẩu|password|pass)\s*(?:[:=\-]|\blà\b)?\s*([^\s,;]{4,24})"#, with: "$1: [ĐÃ_ẨN]")
             // Credit card / long bank account numbers (12-19 digits with optional spaces/dashes)
             replacePattern(#"\b(?:\d[ -]?){13,19}\b"#, with: "[SỐ_THẺ/TK]")
         }

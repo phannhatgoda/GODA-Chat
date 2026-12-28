@@ -139,7 +139,7 @@ final class MeetingDetector: ObservableObject {
     private init() {}
 
     func startMonitoring() {
-        timer?.invalidate()
+        stopMonitoring()
         installCoreAudioProcessListener()
         checkNow()
         // Lightweight fallback poll only for browser tab title transitions (event listener handles native calls in <0.2s!)
@@ -148,6 +148,31 @@ final class MeetingDetector: ObservableObject {
                 self?.checkNow()
             }
         }
+    }
+
+    func stopMonitoring() {
+        timer?.invalidate()
+        timer = nil
+        pendingEventWork?.cancel()
+        pendingEventWork = nil
+        if let block = processListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .utility), block)
+            processListenerBlock = nil
+        }
+        for (objID, block) in perProcessListeners {
+            var inAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, DispatchQueue.global(qos: .utility), block)
+        }
+        perProcessListeners.removeAll()
     }
 
     /// Event-driven CoreAudio listener (inspired by Fireflies AudioMonitorMacOS):
@@ -195,6 +220,7 @@ final class MeetingDetector: ObservableObject {
         var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(dataSize) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &ids) == noErr else { return }
 
+        let myPid = ProcessInfo.processInfo.processIdentifier
         let currentSet = Set(ids.filter { $0 != kAudioObjectUnknown })
 
         // Remove listeners for exited processes
@@ -208,8 +234,18 @@ final class MeetingDetector: ObservableObject {
             perProcessListeners.removeValue(forKey: objID)
         }
 
-        // Attach listener to new audio processes
+        // Attach listener to new audio processes (skip our own PID so self-recording never triggers loops)
         for objID in currentSet where perProcessListeners[objID] == nil {
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var pid: pid_t = 0
+            var pidSz = UInt32(MemoryLayout<pid_t>.size)
+            if AudioObjectGetPropertyData(objID, &pidAddr, 0, nil, &pidSz, &pid) == noErr, pid == myPid {
+                continue
+            }
             var inAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioProcessPropertyIsRunningInput,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -364,6 +400,14 @@ final class MeetingDetector: ObservableObject {
         }
 
         return (nil, summary)
+    }
+
+    static func snapshotActiveAudioSummary() -> [String] {
+        listAudioProcesses().map { p in
+            let flags = [p.isInput ? "Mic" : nil, p.isOutput ? "Loa" : nil].compactMap { $0 }.joined(separator: "+")
+            let display = p.appName.isEmpty ? p.bundleID : p.appName
+            return "\(display) (\(flags))"
+        }
     }
 
     private static func listAudioProcesses() -> [AudioProc] {

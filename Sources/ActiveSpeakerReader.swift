@@ -24,10 +24,24 @@ final class ActiveSpeakerReader: ObservableObject {
     private var timer: Timer?
     private var timeline: [SpeakerObservation] = []
     private var startElapsedProvider: (() -> Double)?
+    // Speaking-hold debounce (inspired by Fireflies `speakingHold` / `endedHoldSeconds`):
+    // prevents active speaker label flickering during 1–2s pauses or brief coughs.
+    private var pendingSpeakerName: String? = nil
+    private var pendingSpeakerSince: Date = .distantPast
+    private var lastObservedSpeakerAt: Date = .distantPast
+    static let speakingHoldSeconds: TimeInterval = 2.0
+    static let endedHoldSeconds: TimeInterval = 3.0
 
     private static let callProcessHints = [
-        "zalocall", "zalo", "zoom", "teams", "webex", "messenger", "facetime", "discord", "slack", "fpt chat",
+        "zalocall", "zalo", "zoom", "teams", "com.microsoft.teams2", "webex", "messenger", "facetime", "discord", "slack", "fpt chat",
         "chrome", "safari", "edge", "arc", "brave", "firefox", "coccoc"
+    ]
+
+    static let uiBlacklist: Set<String> = [
+        "mute", "unmute", "mute audio", "unmute audio", "computer audio muted", "computer audio unmuted",
+        "closed caption", "closed caption subtitles", "subtitles", "captions", "microphone", "camera",
+        "share", "share screen", "leave", "leave meeting", "end call", "participants", "reactions",
+        "raise hand", "hand", "chat", "more options", "settings", "you", "bạn", "tôi"
     ]
 
     private init() {}
@@ -67,6 +81,9 @@ final class ActiveSpeakerReader: ObservableObject {
         timeline.removeAll()
         currentRemoteSpeaker = nil
         currentMeetingTitle = nil
+        pendingSpeakerName = nil
+        pendingSpeakerSince = .distantPast
+        lastObservedSpeakerAt = .distantPast
     }
 
     /// Returns the best remote speaker name observed around timestamp `t` (in seconds),
@@ -102,14 +119,103 @@ final class ActiveSpeakerReader: ObservableObject {
             foundSpeaker = partner
         }
 
+        let now = Date()
         if let spk = foundSpeaker, !spk.isEmpty {
-            currentRemoteSpeaker = spk
-            if let elapsed = startElapsedProvider?() {
-                if timeline.last?.speakerName != spk || (elapsed - (timeline.last?.elapsedSec ?? -10)) >= 4.0 {
-                    timeline.append(SpeakerObservation(elapsedSec: elapsed, speakerName: spk))
+            lastObservedSpeakerAt = now
+            // Debounce speaker flips via speakingHoldSeconds (Fireflies `speakingHold` parity)
+            let acceptSpeaker: Bool
+            if currentRemoteSpeaker == nil || currentRemoteSpeaker == spk {
+                pendingSpeakerName = nil
+                acceptSpeaker = true
+            } else if pendingSpeakerName == spk {
+                acceptSpeaker = now.timeIntervalSince(pendingSpeakerSince) >= Self.speakingHoldSeconds
+            } else {
+                pendingSpeakerName = spk
+                pendingSpeakerSince = now
+                // Fast-path when AX explicitly reports a direct Zalo partner title on first switch
+                acceptSpeaker = (detected.partnerName == spk && timeline.isEmpty)
+            }
+
+            if acceptSpeaker {
+                currentRemoteSpeaker = spk
+                pendingSpeakerName = nil
+                if let elapsed = startElapsedProvider?() {
+                    if timeline.last?.speakerName != spk || (elapsed - (timeline.last?.elapsedSec ?? -10)) >= 4.0 {
+                        timeline.append(SpeakerObservation(elapsedSec: elapsed, speakerName: spk))
+                    }
                 }
             }
+        } else if now.timeIntervalSince(lastObservedSpeakerAt) > Self.endedHoldSeconds {
+            pendingSpeakerName = nil
         }
+    }
+
+    static func parseMeetingTitleAndPartner(owner: String, windowTitle: String) -> (meetingTitle: String, partnerName: String?)? {
+        let ownerLower = owner.lowercased()
+        let name = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, callProcessHints.contains(where: { ownerLower.contains($0) }) else { return nil }
+
+        let lower = name.lowercased()
+
+        // Zalo Desktop Call: "Zalo Call - Thùy Dương GODA"
+        if ownerLower.contains("zalocall") || lower.hasPrefix("zalo call") {
+            let partner = name
+                .replacingOccurrences(of: "Zalo Call - ", with: "")
+                .replacingOccurrences(of: "Zalo Call – ", with: "")
+                .replacingOccurrences(of: "Zalo Call", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (name, partner.isEmpty ? nil : partner)
+        }
+
+        // Google Meet
+        if lower.contains("meet - ") || lower.contains("google meet") {
+            let clean = name
+                .replacingOccurrences(of: " - Google Chrome", with: "")
+                .replacingOccurrences(of: " - Microsoft Edge", with: "")
+                .replacingOccurrences(of: " — Mozilla Firefox", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (clean, nil)
+        }
+
+        // Zoom / Microsoft Teams (v1 & v2) / Webex
+        if lower.contains("zoom meeting") || lower.contains("microsoft teams")
+            || lower.contains("teams.cloud.microsoft") || lower.contains("teams.live.com")
+            || lower.contains("webex") {
+            return (name, nil)
+        }
+        return nil
+    }
+
+    /// Parses a speaker name out of AX title/description/value strings from Zoom, Teams, Meet, or ZaloCall.
+    static func parseSpeakerName(from raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 96 else { return nil }
+        let lower = text.lowercased()
+        if uiBlacklist.contains(lower) || lower.contains("computer audio") || lower.contains("closed caption") {
+            return nil
+        }
+
+        let speakerMarkers = ["is speaking", "đang nói", "talking", "active speaker", "đang phát biểu"]
+        if let marker = speakerMarkers.first(where: { lower.contains($0) }) {
+            if let range = text.range(of: marker, options: .caseInsensitive) {
+                let before = String(text[..<range.lowerBound])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " ,.-():•"))
+                if before.count >= 2 && before.count <= 48 && !uiBlacklist.contains(before.lowercased()) {
+                    return before
+                }
+            }
+            let stripped = lower
+                .replacingOccurrences(of: marker, with: "")
+                .replacingOccurrences(of: "(", with: "")
+                .replacingOccurrences(of: ")", with: "")
+                .replacingOccurrences(of: ",", with: "")
+                .replacingOccurrences(of: ".", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if stripped.count >= 2 && stripped.count <= 48 && !uiBlacklist.contains(stripped) {
+                return stripped.capitalized
+            }
+        }
+        return nil
     }
 
     private static func detectMeetingWindowAndPartner() -> (pid: pid_t?, meetingTitle: String?, partnerName: String?) {
@@ -119,46 +225,20 @@ final class ActiveSpeakerReader: ObservableObject {
 
         for win in list {
             let owner = (win[kCGWindowOwnerName as String] as? String ?? "")
-            let ownerLower = owner.lowercased()
-            let name = (win[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (win[kCGWindowName as String] as? String ?? "")
             let pid = (win[kCGWindowOwnerPID as String] as? pid_t)
-            guard !name.isEmpty, callProcessHints.contains(where: { ownerLower.contains($0) }) else { continue }
-
-            let lower = name.lowercased()
-
-            // Zalo Desktop Call: "Zalo Call - Thùy Dương GODA"
-            if ownerLower.contains("zalocall") || lower.hasPrefix("zalo call") {
-                let partner = name
-                    .replacingOccurrences(of: "Zalo Call - ", with: "")
-                    .replacingOccurrences(of: "Zalo Call – ", with: "")
-                    .replacingOccurrences(of: "Zalo Call", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return (pid, name, partner.isEmpty ? nil : partner)
-            }
-
-            // Google Meet
-            if lower.contains("meet - ") || lower.contains("google meet") {
-                let clean = name.replacingOccurrences(of: " - Google Chrome", with: "")
-                    .replacingOccurrences(of: " - Microsoft Edge", with: "")
-                    .replacingOccurrences(of: " — Mozilla Firefox", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return (pid, clean, nil)
-            }
-
-            // Zoom / Teams / Webex
-            if lower.contains("zoom meeting") || lower.contains("microsoft teams") || lower.contains("webex") {
-                return (pid, name, nil)
+            if let parsed = parseMeetingTitleAndPartner(owner: owner, windowTitle: name) {
+                return (pid, parsed.meetingTitle, parsed.partnerName)
             }
         }
         return (nil, nil, nil)
     }
 
-    /// Walks up to ~220 AX nodes in the active meeting window looking for explicit active-speaker cues.
-    /// Sets `AXEnhancedUserInterface = true` first so Electron/Chromium apps (Zoom, Teams, Chrome Meet, ZaloCall)
-    /// expose their full live accessibility tree (learned from Fireflies AccessibilityReaderMacOS!).
+    /// Walks up to ~240 AX nodes in the active meeting window looking for explicit active-speaker cues
+    /// (title, description, AND value — needed for Google Meet & Teams v2 live captions/badges!).
+    /// Sets `AXEnhancedUserInterface = true` first so Electron/Chromium apps expose their full live AX tree.
     private static func readActiveSpeakerFromAX(pid: pid_t) -> String? {
         let appEl = AXUIElementCreateApplication(pid)
-        // Enable enhanced AX tree on Electron/Chromium apps (ignored harmlessly by native apps)
         _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
         var winRef: CFTypeRef?
@@ -170,50 +250,31 @@ final class ActiveSpeakerReader: ObservableObject {
 
         var queue: [(AXUIElement, Int)] = [(windowEl as! AXUIElement, 0)]
         var visited = 0
-        let maxNodes = 220
-        let speakerMarkers = ["is speaking", "đang nói", "talking", "active speaker", "đang phát biểu"]
-        let uiBlacklist = [
-            "mute audio", "unmute audio", "computer audio muted", "computer audio unmuted",
-            "closed caption", "subtitles", "microphone", "camera", "share screen",
-            "leave meeting", "end call", "participants", "reactions", "you"
-        ]
+        let maxNodes = 240
 
         while !queue.isEmpty && visited < maxNodes {
             let (node, depth) = queue.removeFirst()
             visited += 1
-            if depth > 8 { continue }
+            if depth > 9 { continue }
 
             var titleRef: CFTypeRef?
             var descRef: CFTypeRef?
+            var valueRef: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(node, kAXTitleAttribute as CFString, &titleRef)
             _ = AXUIElementCopyAttributeValue(node, kAXDescriptionAttribute as CFString, &descRef)
-            let candidates = [titleRef as? String, descRef as? String].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            _ = AXUIElementCopyAttributeValue(node, kAXValueAttribute as CFString, &valueRef)
+            let candidates = [titleRef as? String, descRef as? String, valueRef as? String].compactMap { $0 }
 
-            for text in candidates where !text.isEmpty && text.count <= 90 {
-                let lower = text.lowercased()
-                if uiBlacklist.contains(where: { lower == $0 || lower.contains("computer audio") }) { continue }
-                if let marker = speakerMarkers.first(where: { lower.contains($0) }) {
-                    let stripped = lower
-                        .replacingOccurrences(of: marker, with: "")
-                        .replacingOccurrences(of: "(", with: "")
-                        .replacingOccurrences(of: ")", with: "")
-                        .replacingOccurrences(of: ",", with: "")
-                        .replacingOccurrences(of: ".", with: "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if stripped.count >= 2 && stripped.count <= 48 && !uiBlacklist.contains(stripped) {
-                        if let range = text.range(of: marker, options: .caseInsensitive) {
-                            let orig = String(text[..<range.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.-()"))
-                            if orig.count >= 2 && !uiBlacklist.contains(orig.lowercased()) { return orig }
-                        }
-                        return stripped.capitalized
-                    }
+            for raw in candidates {
+                if let name = parseSpeakerName(from: raw) {
+                    return name
                 }
             }
 
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement] {
-                for child in children.prefix(18) {
+                for child in children.prefix(20) {
                     queue.append((child, depth + 1))
                 }
             }

@@ -176,6 +176,7 @@ final class LicenseManager: ObservableObject {
         if let expStr = payload.exp {
             let df = DateFormatter()
             df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
             df.dateFormat = "yyyy-MM-dd"
             if let expDate = df.date(from: expStr), expDate.addingTimeInterval(86_400) < Date() {
                 return fail("Key bản quyền đã hết hạn vào ngày \(expStr).")

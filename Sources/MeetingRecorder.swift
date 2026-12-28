@@ -22,7 +22,7 @@ struct AudioInputOption: Identifiable, Hashable {
 
 // MARK: - Thread-safe 16 kHz 16-bit Mono WAV Dual-Source Mixer (Mic + System Audio + Speaker Energy Gate)
 
-private final class MeetingWavMixer: @unchecked Sendable {
+final class MeetingWavMixer: @unchecked Sendable {
     private let lock = NSLock()
     private let targetRate: Double = 16_000
     private var fileHandle: FileHandle?
@@ -38,6 +38,7 @@ private final class MeetingWavMixer: @unchecked Sendable {
     private var micFIFO: [Float] = []
     private var sysFIFO: [Float] = []
     private var sysEnabled: Bool = false
+    private var hasSeenSystemAudio: Bool = false
 
     private var lastMicLevel: Float = 0
     private var lastSysLevel: Float = 0
@@ -83,6 +84,7 @@ private final class MeetingWavMixer: @unchecked Sendable {
         micFIFO.removeAll(keepingCapacity: true)
         sysFIFO.removeAll(keepingCapacity: true)
         sysEnabled = mixSystemAudio
+        hasSeenSystemAudio = false
         lastMicLevel = 0
         lastSysLevel = 0
         micEMA = 0
@@ -205,6 +207,7 @@ private final class MeetingWavMixer: @unchecked Sendable {
             return
         }
         sysEnabled = true
+        hasSeenSystemAudio = true
         let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &sysFracPos)
         let rms = Self.computeRMS(resampled)
         sysEMA = sysEMA * 0.72 + rms * 0.28
@@ -254,10 +257,11 @@ private final class MeetingWavMixer: @unchecked Sendable {
             out.append((mixed, spk))
         }
 
-        // Keep latency tight (<200ms) even if SCStream skips callbacks during complete silence
-        let maxLag = 3200
+        // Keep latency tight (<200ms) once system audio is streaming, while allowing a 1.5s startup
+        // grace window so SCStream initialization never shifts track B (-sys.wav) out of sync!
+        let maxLag = hasSeenSystemAudio ? 3200 : 24_000
         if micFIFO.count > maxLag {
-            let drainCount = micFIFO.count - 1200
+            let drainCount = micFIFO.count - (hasSeenSystemAudio ? 1200 : 8000)
             let chunk = Array(micFIFO.prefix(drainCount))
             micFIFO.removeFirst(drainCount)
             writeChunkLocked(chunk)
@@ -265,7 +269,7 @@ private final class MeetingWavMixer: @unchecked Sendable {
             writeSilenceLocked(count: drainCount, to: sysTrackHandle, bytes: &sysTrackBytes)
             out.append((chunk, "Bạn"))
         }
-        if sysFIFO.count > maxLag {
+        if sysFIFO.count > 3200 {
             let drainCount = sysFIFO.count - 1200
             let chunk = Array(sysFIFO.prefix(drainCount))
             sysFIFO.removeFirst(drainCount)
@@ -818,6 +822,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var lastSysTrackURL: URL?
     @Published var mySpeakerName: String = "Bạn"
     @Published var remoteSpeakerName: String = "Người bên kia"
+    private var lastAppliedMyName: String = "Bạn"
+    private var lastAppliedRemoteName: String = "Người bên kia"
 
     static func dualTrackURLs(for mergedURL: URL) -> (mic: URL, sys: URL)? {
         guard mergedURL.pathExtension.lowercased() == "wav" else { return nil }
@@ -1098,7 +1104,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 self.elapsedSeconds += 0.25
                 self.audioLevel = self.wavMixer.consumePeakLevel()
                 if let aid = self.activeSegmentID, Date().timeIntervalSince(self.lastSpeechUpdateAt) > 3.5 {
-                    self.settleLiveSegment(id: aid, finalizedSpeaker: self.wavMixer.consumeUtteranceSpeaker())
+                    self.settleLiveSegment(id: aid, finalizedSpeaker: self.displaySpeakerName(for: self.wavMixer.consumeUtteranceSpeaker()))
                     // CRITICAL: advance committedPrefixLength so Apple Speech's next partial result NEVER duplicates settled text!
                     self.committedPrefixLength = max(self.committedPrefixLength, self.lastFullSpeechText.count)
                     self.activeSegmentID = nil
@@ -1118,7 +1124,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         committedPrefixLength = 0
         lastFullSpeechText = ""
         if let oldID = activeSegmentID {
-            settleLiveSegment(id: oldID, finalizedSpeaker: wavMixer.consumeUtteranceSpeaker())
+            settleLiveSegment(id: oldID, finalizedSpeaker: displaySpeakerName(for: wavMixer.consumeUtteranceSpeaker()))
         }
         activeSegmentID = nil
 
@@ -1142,7 +1148,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         self.retryCount = 0
                         self.lastSpeechUpdateAt = Date()
                         self.speechStatusLine = "Nhận dạng trực tiếp: Đang chạy (Bạn + Người kia)"
-                        let spk = self.wavMixer.peekUtteranceSpeaker()
+                        let spk = self.displaySpeakerName(for: self.wavMixer.peekUtteranceSpeaker())
                         self.updateRealtimeSegments(speaker: spk, from: full, isFinal: result.isFinal)
                         self.liveTranscript = self.formattedTranscript()
                     }
@@ -1241,7 +1247,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
 
         let tailStart = trimmed.index(trimmed.startIndex, offsetBy: committedPrefixLength)
-        let chunk = String(trimmed[tailStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTail = String(trimmed[tailStart...])
+        let leadingWhitespaceCount = rawTail.prefix(while: { $0.isWhitespace }).count
+        let chunk = rawTail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chunk.isEmpty else { return }
 
         if let activeID = activeSegmentID, let idx = segments.firstIndex(where: { $0.id == activeID }) {
@@ -1274,7 +1282,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
         if isFinal || (endsSentence && chunk.count >= 35) {
             if let activeID = activeSegmentID {
-                let winner = wavMixer.consumeUtteranceSpeaker()
+                let winner = displaySpeakerName(for: wavMixer.consumeUtteranceSpeaker())
                 settleLiveSegment(id: activeID, finalizedSpeaker: winner)
             }
             committedPrefixLength = trimmed.count
@@ -1284,7 +1292,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             if let lastSpace = chunk.lastIndex(of: " "),
                lastSpace > chunk.index(chunk.startIndex, offsetBy: min(80, chunk.count - 1)) {
                 let head = String(chunk[..<lastSpace]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let winner = wavMixer.consumeUtteranceSpeaker()
+                let winner = displaySpeakerName(for: wavMixer.consumeUtteranceSpeaker())
                 if let activeID = activeSegmentID, let idx = segments.firstIndex(where: { $0.id == activeID }) {
                     let old = segments[idx]
                     segments[idx] = TranscriptSegment(
@@ -1295,8 +1303,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         isLive: false
                     )
                 }
-                // Advance offset strictly past head + trailing whitespace inside `trimmed`
-                let rawHeadCount = chunk.distance(from: chunk.startIndex, to: lastSpace) + 1
+                // Include any leading whitespace skipped when trimming `rawTail` so no word repeats!
+                let rawHeadCount = leadingWhitespaceCount + chunk.distance(from: chunk.startIndex, to: lastSpace) + 1
                 committedPrefixLength = min(trimmed.count, committedPrefixLength + rawHeadCount)
                 activeSegmentID = nil
             }
@@ -1311,6 +1319,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     func stopRecording() -> (audioURL: URL?, duration: Double, liveText: String) {
+        guard isRecording || captureSession != nil || systemGrabber != nil || processTapCapture != nil else {
+            return (lastAudioURL, elapsedSeconds, formattedTranscript())
+        }
         let dur = elapsedSeconds
         let savedText = formattedTranscript()
         let savedURL = lastAudioURL
@@ -1335,11 +1346,52 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return (savedURL, dur, savedText)
     }
 
+    func displaySpeakerName(for rawLabel: String) -> String {
+        if rawLabel == "Bạn" {
+            let custom = mySpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return custom.isEmpty ? "Bạn" : custom
+        }
+        if rawLabel == "Người bên kia" {
+            let custom = remoteSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return custom.isEmpty ? "Người bên kia" : custom
+        }
+        return rawLabel
+    }
+
+    func applySpeakerNames() {
+        let newMy = mySpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newRemote = remoteSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedMy = newMy.isEmpty ? "Bạn" : newMy
+        let resolvedRemote = newRemote.isEmpty ? "Người bên kia" : newRemote
+        let oldMySet = Set(["Bạn", lastAppliedMyName])
+        let oldRemoteSet = Set(["Người bên kia", lastAppliedRemoteName])
+        segments = segments.map { seg in
+            if oldMySet.contains(seg.speaker) {
+                return TranscriptSegment(id: seg.id, speaker: resolvedMy, timestampText: seg.timestampText, text: seg.text, isLive: seg.isLive)
+            }
+            if oldRemoteSet.contains(seg.speaker) {
+                return TranscriptSegment(id: seg.id, speaker: resolvedRemote, timestampText: seg.timestampText, text: seg.text, isLive: seg.isLive)
+            }
+            return seg
+        }
+        lastAppliedMyName = resolvedMy
+        lastAppliedRemoteName = resolvedRemote
+        mySpeakerName = resolvedMy
+        remoteSpeakerName = resolvedRemote
+        liveTranscript = formattedTranscript()
+    }
+
     func renameSpeaker(oldName: String, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, oldName != trimmed else { return }
-        if oldName == mySpeakerName || oldName == "Bạn" { mySpeakerName = trimmed }
-        if oldName == remoteSpeakerName || oldName == "Người bên kia" { remoteSpeakerName = trimmed }
+        if oldName == mySpeakerName || oldName == "Bạn" {
+            mySpeakerName = trimmed
+            lastAppliedMyName = trimmed
+        }
+        if oldName == remoteSpeakerName || oldName == "Người bên kia" {
+            remoteSpeakerName = trimmed
+            lastAppliedRemoteName = trimmed
+        }
         segments = segments.map { seg in
             guard seg.speaker == oldName else { return seg }
             return TranscriptSegment(id: seg.id, speaker: trimmed, timestampText: seg.timestampText, text: seg.text, isLive: seg.isLive)
@@ -1349,18 +1401,39 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
     // MARK: - Fireflies-style Dual-Track Timestamp Diarization via Groq Whisper verbose_json
 
-    private struct WhisperSeg: Decodable {
+    struct WhisperSeg: Decodable {
         let start: Double
         let end: Double
         let text: String
         let no_speech_prob: Double?
     }
 
-    private struct DiarizedUtterance {
+    struct DiarizedUtterance: Equatable {
         let start: Double
         let end: Double
         let speaker: String
         var text: String
+    }
+
+    static func mergeDiarizedUtterances(_ raw: [DiarizedUtterance], maxGapSeconds: Double = 1.3, maxMergedChars: Int = 260) -> [DiarizedUtterance] {
+        let sorted = raw.sorted { $0.start < $1.start }
+        var merged: [DiarizedUtterance] = []
+        for u in sorted {
+            if let last = merged.last,
+               last.speaker == u.speaker,
+               (u.start - last.end) <= maxGapSeconds,
+               last.text.count < maxMergedChars {
+                merged[merged.count - 1] = DiarizedUtterance(
+                    start: last.start,
+                    end: max(last.end, u.end),
+                    speaker: last.speaker,
+                    text: "\(last.text) \(u.text)"
+                )
+            } else {
+                merged.append(u)
+            }
+        }
+        return merged
     }
 
     func transcribeDualTrackGroq(mergedURL: URL, allowCloud: Bool) async -> String? {
@@ -1382,44 +1455,36 @@ final class MeetingRecorder: NSObject, ObservableObject {
         statusText = "Đang chép lời & tách 2 kênh chuẩn (Bạn / Người bên kia)…"
         defer { isTranscribing = false }
 
-        async let micSegs = fetchGroqVerboseSegments(audioURL: pair.mic, apiKey: key)
-        async let sysSegs = fetchGroqVerboseSegments(audioURL: pair.sys, apiKey: key)
-        let (mList, sList) = await (micSegs, sysSegs)
+        async let micRes = fetchGroqVerboseSegments(audioURL: pair.mic, apiKey: key)
+        async let sysRes = fetchGroqVerboseSegments(audioURL: pair.sys, apiKey: key)
+        let (mOut, sOut) = await (micRes, sysRes)
+
+        if mOut.segments.isEmpty && sOut.segments.isEmpty, let errMsg = mOut.errorMessage ?? sOut.errorMessage {
+            statusText = errMsg
+            return nil
+        }
 
         var combined: [DiarizedUtterance] = []
         let myName = mySpeakerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Bạn" : mySpeakerName
-        let fallbackRemote = remoteSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Người bên kia" : remoteSpeakerName
-        for s in mList {
+        let customRemote = remoteSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userSetCustomRemote = !customRemote.isEmpty && customRemote != "Người bên kia"
+        let fallbackRemote = customRemote.isEmpty ? "Người bên kia" : customRemote
+        for s in mOut.segments {
             if let cleaned = Self.cleanWhisperSegment(s) {
                 combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: myName, text: cleaned))
             }
         }
-        for s in sList {
+        for s in sOut.segments {
             if let cleaned = Self.cleanWhisperSegment(s) {
-                // Use real participant name detected via AX / window title at timestamp `s.start`!
-                let realSpeaker = speakerReader.remoteSpeaker(at: s.start, fallback: fallbackRemote)
+                // Respect explicit user-entered remote name; otherwise use AX/window title timeline!
+                let realSpeaker = userSetCustomRemote
+                    ? fallbackRemote
+                    : speakerReader.remoteSpeaker(at: s.start, fallback: fallbackRemote)
                 combined.append(DiarizedUtterance(start: s.start, end: s.end, speaker: realSpeaker, text: cleaned))
             }
         }
 
-        combined.sort { $0.start < $1.start }
-
-        // Merge consecutive micro-segments from the same speaker (within 1.3s gap) for crisp readability
-        var merged: [DiarizedUtterance] = []
-        for u in combined {
-            if let last = merged.last, last.speaker == u.speaker, (u.start - last.end) <= 1.3, last.text.count < 260 {
-                merged[merged.count - 1].text = "\(last.text) \(u.text)"
-                merged[merged.count - 1] = DiarizedUtterance(
-                    start: last.start,
-                    end: max(last.end, u.end),
-                    speaker: last.speaker,
-                    text: merged[merged.count - 1].text
-                )
-            } else {
-                merged.append(u)
-            }
-        }
-
+        let merged = Self.mergeDiarizedUtterances(combined)
         guard !merged.isEmpty else {
             statusText = "Không nhận dạng được lời thoại trong 2 kênh âm thanh."
             return nil
@@ -1437,11 +1502,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         let formatted = formattedTranscript()
         self.liveTranscript = formatted
-        statusText = "Đã chép chuẩn 2 kênh (\(merged.count) lượt thoại • Bạn & Người bên kia)!"
+        statusText = "Đã chép chuẩn 2 kênh (\(merged.count) lượt thoại • \(myName) & \(fallbackRemote))!"
         return formatted
     }
 
-    private static func cleanWhisperSegment(_ seg: WhisperSeg) -> String? {
+    static func cleanWhisperSegment(_ seg: WhisperSeg) -> String? {
         if let nsp = seg.no_speech_prob, nsp > 0.72 { return nil }
         let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 2 else { return nil }
@@ -1455,10 +1520,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return t
     }
 
-    private func fetchGroqVerboseSegments(audioURL: URL, apiKey: String) async -> [WhisperSeg] {
+    private func fetchGroqVerboseSegments(audioURL: URL, apiKey: String) async -> (segments: [WhisperSeg], errorMessage: String?) {
         guard let audioData = try? Data(contentsOf: audioURL), audioData.count > 2048,
               let url = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions") else {
-            return []
+            return ([], nil)
         }
         let boundary = "Boundary-\(UUID().uuidString)"
         var req = URLRequest(url: url)
@@ -1487,13 +1552,22 @@ final class MeetingRecorder: NSObject, ObservableObject {
         struct VerboseResp: Decodable {
             let segments: [WhisperSeg]?
         }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let decoded = try? JSONDecoder().decode(VerboseResp.self, from: data),
-              let segs = decoded.segments else {
-            return []
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return ([], "Phản hồi không hợp lệ từ Groq Whisper.")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return ([], "Lỗi Groq Whisper (HTTP \(http.statusCode)). Kiểm tra API key hoặc giới hạn lượt gọi.")
+            }
+            guard let decoded = try? JSONDecoder().decode(VerboseResp.self, from: data),
+                  let segs = decoded.segments else {
+                return ([], "Không giải mã được JSON từ Groq Whisper.")
+            }
+            return (segs, nil)
+        } catch {
+            return ([], "Lỗi kết nối Groq Whisper: \(error.localizedDescription)")
         }
-        return segs
     }
 
     func transcribeFile(

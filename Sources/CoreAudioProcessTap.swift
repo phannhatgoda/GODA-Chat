@@ -11,6 +11,7 @@ import Foundation
 @available(macOS 14.2, *)
 final class CoreAudioProcessTapCapture: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.goda.chat.processtap")
+    private let stateLock = NSLock()
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
@@ -188,48 +189,83 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
     /// Runs `start()` on a background thread with a hard watchdog timeout so a macOS CoreAudio
     /// permission hang or IOProc stall can NEVER freeze the app's UI thread!
     func startWithTimeout(seconds: Double = 2.0) async throws {
-        let sem = DispatchSemaphore(value: 0)
-        var capturedError: Error?
-        let cancelledFlag = NSLock()
-        var timedOut = false
+        final class StartOnceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Error>?
+            private var didTimeout = false
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else {
-                sem.signal()
-                return
+            init(_ continuation: CheckedContinuation<Void, Error>) {
+                self.continuation = continuation
             }
-            do {
-                try self.start()
-            } catch {
-                capturedError = error
+
+            func succeed() -> Bool {
+                lock.lock()
+                if didTimeout {
+                    lock.unlock()
+                    return false
+                }
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume()
+                return true
             }
-            cancelledFlag.lock()
-            let wasTimedOut = timedOut
-            cancelledFlag.unlock()
-            if wasTimedOut {
-                self.stop()
+
+            func fail(_ error: Error) {
+                lock.lock()
+                if didTimeout {
+                    lock.unlock()
+                    return
+                }
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume(throwing: error)
             }
-            sem.signal()
+
+            func timeout(seconds: Double) {
+                lock.lock()
+                guard let cont = continuation else {
+                    lock.unlock()
+                    return
+                }
+                didTimeout = true
+                continuation = nil
+                lock.unlock()
+                cont.resume(throwing: NSError(domain: "GODACoreAudioTap", code: -999, userInfo: [
+                    NSLocalizedDescriptionKey: "CoreAudio Process Tap quá thời gian chờ (\(seconds)s) — chuyển sang ScreenCaptureKit."
+                ]))
+            }
         }
 
-        let waitResult = await Task.detached {
-            sem.wait(timeout: .now() + seconds)
-        }.value
-
-        if waitResult == .timedOut {
-            cancelledFlag.lock()
-            timedOut = true
-            cancelledFlag.unlock()
-            throw NSError(domain: "GODACoreAudioTap", code: -999, userInfo: [
-                NSLocalizedDescriptionKey: "CoreAudio Process Tap quá thời gian chờ (\(seconds)s) — chuyển sang ScreenCaptureKit."
-            ])
-        }
-        if let err = capturedError {
-            throw err
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let box = StartOnceBox(cont)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) {
+                box.timeout(seconds: seconds)
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else {
+                    box.fail(NSError(domain: "GODACoreAudioTap", code: -1, userInfo: [
+                        NSLocalizedDescriptionKey: "CoreAudio Process Tap đã bị giải phóng."
+                    ]))
+                    return
+                }
+                do {
+                    try self.start()
+                    if !box.succeed() {
+                        // Start returned late after watchdog already timed out — clean up immediately!
+                        self.stop()
+                    }
+                } catch {
+                    self.stop()
+                    box.fail(error)
+                }
+            }
         }
     }
 
     func stop() {
+        stateLock.lock()
         let agg = aggregateDeviceID
         let proc = ioProcID
         let tap = tapID
@@ -237,6 +273,7 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         ioProcID = nil
         tapID = AudioObjectID(kAudioObjectUnknown)
         isRunning = false
+        stateLock.unlock()
 
         if agg != AudioObjectID(kAudioObjectUnknown) {
             if let proc {

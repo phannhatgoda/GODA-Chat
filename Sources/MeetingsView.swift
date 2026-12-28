@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 final class MeetingsViewModel: ObservableObject {
     @Published var meetings: [MeetingRecord] = []
     @Published var selectedMeetingID: UUID?
+    @Published var recordingMeetingID: UUID?
     @Published var draft: MeetingRecord?
     @Published var activeTab: Int = 0 // 0 = Ghi âm & Audio (FIRST!), 1 = Transcript gốc, 2 = Biên bản (Sửa như Docs)
     @Published var sttMode: MeetingSTTMode = .appleSpeechLocal
@@ -49,9 +50,34 @@ final class MeetingsViewModel: ObservableObject {
         }
     }
 
+    func updateMeeting(id: UUID, mutate: (inout MeetingRecord) -> Void) -> MeetingRecord? {
+        if var d = draft, d.id == id {
+            mutate(&d)
+            d.updatedAt = Date()
+            draft = d
+            DatabaseStore.shared.saveMeeting(d)
+            if let idx = meetings.firstIndex(where: { $0.id == id }) {
+                meetings[idx] = d
+            } else {
+                meetings.insert(d, at: 0)
+            }
+            return d
+        }
+        let all = DatabaseStore.shared.fetchMeetings()
+        guard var target = all.first(where: { $0.id == id }) else { return nil }
+        mutate(&target)
+        target.updatedAt = Date()
+        DatabaseStore.shared.saveMeeting(target)
+        if let idx = meetings.firstIndex(where: { $0.id == id }) {
+            meetings[idx] = target
+        }
+        return target
+    }
+
     func confirmDelete(_ m: MeetingRecord) {
         DatabaseStore.shared.deleteMeeting(id: m.id)
         if selectedMeetingID == m.id { selectedMeetingID = nil }
+        if recordingMeetingID == m.id { recordingMeetingID = nil }
         deleteCandidate = nil
         reload()
     }
@@ -100,10 +126,15 @@ struct MeetingsView: View {
                                         vm.draft = m
                                     } label: {
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(m.title)
-                                                .font(.system(size: 12.5, weight: vm.selectedMeetingID == m.id ? .semibold : .medium))
-                                                .foregroundColor(.primary)
-                                                .lineLimit(1)
+                                            HStack(spacing: 5) {
+                                                if vm.recordingMeetingID == m.id && recorder.isRecording {
+                                                    Circle().fill(Color.red).frame(width: 7, height: 7)
+                                                }
+                                                Text(m.title)
+                                                    .font(.system(size: 12.5, weight: vm.selectedMeetingID == m.id ? .semibold : .medium))
+                                                    .foregroundColor(.primary)
+                                                    .lineLimit(1)
+                                            }
                                             HStack(spacing: 6) {
                                                 Text(shortDate(m.meetingDate))
                                                 Text("• \(m.template.rawValue)")
@@ -178,8 +209,10 @@ struct MeetingsView: View {
             }
             if let detected = app.pendingAutoStartMeetingLabel {
                 app.pendingAutoStartMeetingLabel = nil
-                vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
-                recorder.startRecording(enableLiveSpeech: true)
+                if !recorder.isRecording {
+                    vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
+                    startMeetingRecording()
+                }
             }
         }
         .onChange(of: app.pendingAutoStartMeetingLabel) { _, newValue in
@@ -187,7 +220,7 @@ struct MeetingsView: View {
             app.pendingAutoStartMeetingLabel = nil
             if !recorder.isRecording {
                 vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
-                recorder.startRecording(enableLiveSpeech: true)
+                startMeetingRecording()
             }
         }
         .onChange(of: recorder.isRecording) { _, recording in
@@ -203,6 +236,10 @@ struct MeetingsView: View {
             Button("Xóa", role: .destructive) {
                 if let c = vm.deleteCandidate {
                     let name = c.title
+                    if vm.recordingMeetingID == c.id && recorder.isRecording {
+                        _ = recorder.stopRecording()
+                        vm.recordingMeetingID = nil
+                    }
                     vm.confirmDelete(c)
                     app.showToast("Đã xóa biên bản \"\(name)\"")
                 }
@@ -414,27 +451,9 @@ struct MeetingsView: View {
                         // Big, gorgeous, effortless-to-click button!
                         Button {
                             if recorder.isRecording {
-                                let res = recorder.stopRecording()
-                                vm.draft?.audioFilePath = res.audioURL?.path
-                                vm.draft?.durationSeconds = res.duration
-                                if !res.liveText.isEmpty {
-                                    let existing = vm.draft?.transcript ?? ""
-                                    vm.draft?.transcript = existing.isEmpty ? res.liveText : (existing + "\n" + res.liveText)
-                                }
-                                vm.saveDraft()
-                                app.showToast("Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
-                                if recorder.autoRefineDualTrack,
-                                   let audioURL = res.audioURL,
-                                   MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
-                                   (vm.draft?.allowCloudAI ?? false),
-                                   !KeychainStore.load(.groqAPIKey).isEmpty {
-                                    Task { await runDualTrackRefine(url: audioURL) }
-                                }
+                                stopAndSaveActiveRecording()
                             } else {
-                                recorder.startRecording(enableLiveSpeech: true)
-                                if recorder.showFloatingMiniBar {
-                                    showMiniBar()
-                                }
+                                startMeetingRecording()
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -613,11 +632,14 @@ struct MeetingsView: View {
                                     .textFieldStyle(.roundedBorder)
                                     .controlSize(.mini)
                                 Button("Áp dụng") {
-                                    recorder.renameSpeaker(oldName: "Bạn", to: recorder.mySpeakerName)
-                                    recorder.renameSpeaker(oldName: "Người bên kia", to: recorder.remoteSpeakerName)
+                                    recorder.applySpeakerNames()
                                     if !recorder.segments.isEmpty {
-                                        vm.draft?.transcript = recorder.formattedTranscript()
-                                        vm.saveDraft()
+                                        let targetID = vm.recordingMeetingID ?? vm.draft?.id
+                                        if let targetID {
+                                            _ = vm.updateMeeting(id: targetID) { rec in
+                                                rec.transcript = recorder.formattedTranscript()
+                                            }
+                                        }
                                     }
                                     app.showToast("Đã cập nhật tên người nói")
                                 }
@@ -1072,6 +1094,41 @@ struct MeetingsView: View {
         }
     }
 
+    private func startMeetingRecording() {
+        vm.recordingMeetingID = vm.draft?.id
+        recorder.startRecording(enableLiveSpeech: true)
+        if recorder.showFloatingMiniBar {
+            showMiniBar()
+        }
+    }
+
+    private func stopAndSaveActiveRecording() {
+        guard recorder.isRecording else { return }
+        let targetID = vm.recordingMeetingID ?? vm.draft?.id
+        let res = recorder.stopRecording()
+        vm.recordingMeetingID = nil
+
+        var updatedRecord: MeetingRecord?
+        if let targetID {
+            updatedRecord = vm.updateMeeting(id: targetID) { rec in
+                rec.audioFilePath = res.audioURL?.path
+                rec.durationSeconds = res.duration
+                if !res.liveText.isEmpty {
+                    rec.transcript = rec.transcript.isEmpty ? res.liveText : (rec.transcript + "\n" + res.liveText)
+                }
+            }
+        }
+        app.showToast("Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
+        if recorder.autoRefineDualTrack,
+           let audioURL = res.audioURL,
+           MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
+           let targetID,
+           (updatedRecord?.allowCloudAI ?? false),
+           !KeychainStore.load(.groqAPIKey).isEmpty {
+            Task { await runDualTrackRefine(url: audioURL, meetingID: targetID) }
+        }
+    }
+
     private func showMiniBar() {
         MiniRecorderPanelController.shared.show(
             recorder: recorder,
@@ -1084,34 +1141,25 @@ struct MeetingsView: View {
                 }
             },
             onStop: {
-                guard recorder.isRecording else { return }
-                let res = recorder.stopRecording()
-                vm.draft?.audioFilePath = res.audioURL?.path
-                vm.draft?.durationSeconds = res.duration
-                if !res.liveText.isEmpty {
-                    let existing = vm.draft?.transcript ?? ""
-                    vm.draft?.transcript = existing.isEmpty ? res.liveText : (existing + "\n" + res.liveText)
-                }
-                vm.saveDraft()
-                app.showToast("Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
-                if recorder.autoRefineDualTrack,
-                   let audioURL = res.audioURL,
-                   MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
-                   (vm.draft?.allowCloudAI ?? false),
-                   !KeychainStore.load(.groqAPIKey).isEmpty {
-                    Task { await runDualTrackRefine(url: audioURL) }
-                }
+                stopAndSaveActiveRecording()
             }
         )
     }
 
-    private func runDualTrackRefine(url: URL) async {
+    private func runDualTrackRefine(url: URL, meetingID: UUID? = nil) async {
+        let targetID = meetingID ?? vm.draft?.id
+        let allowCloud = targetID.flatMap { id in
+            DatabaseStore.shared.fetchMeetings().first(where: { $0.id == id })?.allowCloudAI
+        } ?? (vm.draft?.allowCloudAI ?? false)
         if let text = await recorder.transcribeDualTrackGroq(
             mergedURL: url,
-            allowCloud: vm.draft?.allowCloudAI ?? false
+            allowCloud: allowCloud
         ) {
-            vm.draft?.transcript = text
-            vm.saveDraft()
+            if let targetID {
+                _ = vm.updateMeeting(id: targetID) { rec in
+                    rec.transcript = text
+                }
+            }
             app.showToast("Đã tinh chỉnh transcript chuẩn 2 kênh (Bạn & Người bên kia)!")
         } else {
             app.showToast(recorder.statusText)
