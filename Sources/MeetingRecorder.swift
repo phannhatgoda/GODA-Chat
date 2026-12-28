@@ -1496,6 +1496,14 @@ final class MeetingRecorder: NSObject, ObservableObject {
             guard !added.isEmpty else { return }
 
             self.liveGroqActive = true
+            // Backfill earlier generic "Người bên kia" turns once a real partner name (e.g. "Thùy Dương GODA") is detected!
+            if let knownRemote = self.speakerReader.currentRemoteSpeaker, !knownRemote.isEmpty {
+                self.liveGroqUtterances = self.liveGroqUtterances.map { u in
+                    u.speaker == "Người bên kia"
+                        ? DiarizedUtterance(start: u.start, end: u.end, speaker: knownRemote, text: u.text)
+                        : u
+                }
+            }
             self.liveGroqUtterances = Self.mergeDiarizedUtterances(self.liveGroqUtterances + added)
 
             // Preserve any currently typing Apple Speech live bubble at the very bottom!
@@ -1752,6 +1760,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         appendField("model", "whisper-large-v3-turbo")
         appendField("language", "vi")
+        appendField("prompt", "Cuộc họp công việc tiếng Việt: ticket, IT, Zalo, deadline, phân quyền, bản quyền, báo giá, khách hàng, KPI, tiến độ, nâng cấp, GODA.")
         appendField("response_format", "verbose_json")
         appendField("timestamp_granularities[]", "segment")
         body.append("--\(boundary)\r\n".data(using: .utf8)!)

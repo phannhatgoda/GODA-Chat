@@ -1022,6 +1022,9 @@ enum AIEngine {
         let cleanTranscript = sanitizeText(meeting.transcript)
         let dateFmt = DateFormatter()
         dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
+        let isoFmt = DateFormatter()
+        isoFmt.dateFormat = "yyyy-MM-dd"
+        let isoMeetingDate = isoFmt.string(from: meeting.meetingDate)
         let headerMeta = """
         - **Tiêu đề:** \(meeting.title)
         - **Thời gian:** \(dateFmt.string(from: meeting.meetingDate))
@@ -1042,8 +1045,9 @@ enum AIEngine {
 
         let systemPrompt = """
         Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & Granola).
+        Ngày diễn ra cuộc họp là **\(isoMeetingDate)** (\(dateFmt.string(from: meeting.meetingDate))).
         Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối\(userNotesTrimmed.isEmpty ? "" : " VÀ kết hợp chặt chẽ với ghi chú tay nhanh của người dùng") để soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
-        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "2 không 17" / "2.027" -> "2027").\(glossaryNote)
+        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "tích kịch" -> "ticket", "cấp quân bẩn quyền" -> "cấp phân quyền / bản quyền", "2 không 17" / "2.027" -> "2027").\(glossaryNote)
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
@@ -1057,7 +1061,10 @@ enum AIEngine {
           "risks": ["Rủi ro hoặc điểm cần lưu ý thực sự được nhắc tới"],
           "nextSteps": ["Bước tiếp theo cụ thể nếu có"]
         }
-        Chỉ dùng thông tin có trong transcript\(userNotesTrimmed.isEmpty ? "" : " và ghi chú tay"), KHÔNG bịa đặt. Viết tiếng Việt chuẩn, chuyên nghiệp.
+        QUY TẮC NGHIÊM NGẶT:
+        - CHỈ dùng thông tin thực sự có trong transcript\(userNotesTrimmed.isEmpty ? "" : " và ghi chú tay"), TUYỆT ĐỐI KHÔNG tự bịa thêm đầu việc hay chi tiết không được nhắc tới.
+        - TUYỆT ĐỐI KHÔNG đặt `dueDate` trước ngày họp (\(isoMeetingDate)). Nếu cuộc họp không nói rõ ngày hạn của một đầu việc cụ thể thì ĐỂ `dueDate: null` (không tự đoán ngày!).
+        - Viết tiếng Việt chuẩn, súc tích, chuyên nghiệp.
         """
 
         let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\n\nTranscript:\n\(String(cleanTranscript.prefix(20000)))"
@@ -1182,14 +1189,13 @@ enum AIEngine {
                 return MeetingActionItem(
                     task: task,
                     owner: a.owner ?? "Chưa phân công",
-                    dueDate: validateDueDate(a.dueDate),
+                    dueDate: validateDueDate(a.dueDate, notBefore: meeting.meetingDate),
                     priority: (a.priority ?? "medium").lowercased()
                 )
             }
             var lines: [String] = []
             lines.append("# BIÊN BẢN CUỘC HỌP: \(meeting.title)")
             lines.append(headerMeta)
-            lines.append("_Tổng hợp bằng: \(engineUsed)_")
             lines.append("")
             lines.append("## 1. Tóm tắt điều hành")
             lines.append(parsed.summary ?? "(Chưa có tóm tắt)")
@@ -1245,7 +1251,6 @@ enum AIEngine {
         var md: [String] = [
             "# BIÊN BẢN CUỘC HỌP: \(meeting.title)",
             headerMeta,
-            "_Tổng hợp bằng: \(engineUsed)_",
             "",
             "## 1. Tóm tắt nhanh",
             sentences.prefix(3).joined(separator: ". "),
@@ -1333,12 +1338,25 @@ enum AIEngine {
         return try? JSONDecoder().decode(type, from: data)
     }
 
-    private static func validateDueDate(_ raw: String?) -> String? {
+    static func validateDueDate(_ raw: String?, notBefore referenceDate: Date? = nil) -> String? {
         guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s.lowercased() != "null" else { return nil }
         let parts = s.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
         let (y, m, d) = (parts[0], parts[1], parts[2])
         guard (2024...2035).contains(y), (1...12).contains(m), (1...31).contains(d) else { return nil }
+        let cal = Calendar(identifier: .gregorian)
+        var comps = DateComponents()
+        comps.year = y; comps.month = m; comps.day = d
+        guard let parsedDate = cal.date(from: comps),
+              cal.component(.year, from: parsedDate) == y,
+              cal.component(.month, from: parsedDate) == m,
+              cal.component(.day, from: parsedDate) == d else {
+            return nil
+        }
+        if let ref = referenceDate {
+            let floorDay = cal.startOfDay(for: ref)
+            if parsedDate < floorDay { return nil }
+        }
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
