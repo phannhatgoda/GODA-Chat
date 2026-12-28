@@ -20,32 +20,22 @@ Danh sách các tính năng chưa triển khai, được lưu lại theo thứ t
 
 ---
 
-## 📌 Còn lại trong Gói B (làm kèm Gói C khi cần)
-1. **Tạo nháp trả lời học theo giọng văn riêng** & chèn thẳng tin nhắc việc vào đúng cuộc chat Zalo/FPT Chat.
-2. **Quy tắc tự động "Nếu → Thì" bằng AI (Personal AI Automations)** (vd: cuối ngày tự quét tin `"gấp/báo giá"` chưa rep; họp xong tự tạo nháp email recap).
+## ✅ Đã hoàn thành — Gói C (`v1.15.0`)
+- **Local MCP Server (`LocalMCPServer.swift` — `GODA Context Bridge`):** máy chủ HTTP/1.1 JSON-RPC 2.0 chỉ đọc trên loopback `127.0.0.1` (tắt mặc định, bảo vệ bằng Bearer token trong macOS Keychain), mở 4 công cụ: `search_messages`, `search_meetings`, `list_followups`, `get_recent_triage` + nút copy JSON cấu hình cho Claude Desktop / Cursor / Antigravity.
+- **Settings có ô Tìm kiếm tiếng Việt & tab `MCP & Tự động`:** lọc tức thì các mục cài đặt không phân biệt dấu (`đ/Đ → d`).
+- **Onboarding 3 bước (`OnboardingView.swift`):** checklist thiết lập nhanh tài khoản, AI Local/Key và quyền Micro/AX.
+- **Chế độ tập trung 1 chạm (`⌘⇧F`):** tắt thông báo + cho ngủ toàn bộ tab nền giải phóng RAM.
+- **Soạn nháp nhắc đúng giọng văn (`draftFollowUpInUserTone`):** học cách xưng hô & độ ngắn gọn từ các tin `isMe == true` đã gửi trong SQLite.
+- **Refactor gọn gàng:** tách `MeetingWavMixer.swift` khỏi `MeetingRecorder.swift` (giảm ~400 dòng).
 
 ---
 
-## 📌 Gói C — Hệ sinh thái Agent 2026 & Kiến trúc
-1. **Local MCP Server (`GODA Context Bridge`)**
-   - Endpoint MCP chỉ đọc cục bộ (bật/tắt trong Settings, bảo vệ bằng token).
-   - Cho phép **Claude Desktop, Cursor, Antigravity** truy vấn an toàn dữ liệu Zalo / Outlook / GODA MiT trên máy mà không đưa dữ liệu lên server bên thứ 3.
-2. **Tách tab & ô tìm kiếm cho `SettingsView`**
-   - Chia gọn thành: `Tài khoản`, `GODA AI & Key`, `GODA MiT`, `Tự động hóa`, `Bảo mật & Bản quyền` + thanh search.
-3. **Onboarding 3 bước cho người dùng mới**
-   - Checklist gọn khi mở lần đầu: (1) Thêm tài khoản chat, (2) Bật Local AI hoặc dán 1 Key, (3) Cấp quyền Micro / AX nếu dùng họp.
-4. **Refactor kiến trúc file lớn**
-   - Tách `MeetingRecorder.swift` (~2.300+ dòng) thành: `MeetingWavMixer.swift`, `LiveSpeechController.swift`, `DiarizationAPI.swift`, `SpeakerTools.swift`.
-5. **Focus Profile / Workspaces 1 chạm**
-   - Chuyển nhanh giữa `Làm việc` / `Khách hàng` / `Cá nhân`, ẩn badge cá nhân và tạm ngủ app không liên quan.
-
----
-
-## 📌 Giai đoạn 2 & 3 — GODA MiT nâng cao
-1. **Đồng bộ Google Calendar**
-   - Đọc lịch họp sắp tới → nhắc đúng giờ, tự điền tiêu đề & danh sách người tham dự trong `GODA MiT`.
-2. **Voiceprint cục bộ (Đăng ký giọng mẫu 10–15s)**
-   - Nhớ mặt gọi tên chính xác thành viên team trong các buổi họp **offline 1 mic** (sidecar `pyannote`/`ECAPA-TDNN`).
+## 📌 Hạng mục cần hạ tầng ngoài / sidecar nặng (để mở rộng sau)
+1. **Voiceprint cục bộ (Đăng ký giọng mẫu 10–15s)**
+   - Cần cài sidecar Python / ONNX (~1–2 GB model `pyannote`/`ECAPA-TDNN`) để tự gọi tên thành viên khi họp **offline 1 mic** — không phù hợp nhúng trực tiếp vào app macOS ~3 MB.
+2. **Đồng bộ Google Calendar (OAuth)**
+   - Cần đăng ký Google Cloud OAuth Client ID riêng để đọc lịch họp tự động.
 3. **Cấp Bot vào họp thay (Google Meet / Zoom / Teams)**
-   - Backend nhỏ nối Google Calendar + **Recall.ai** hoặc **MeetingBaas** (chỉ gọi bot khi vắng mặt/trùng lịch — ưu tiên Local 0đ khi có mặt).
-   - *Lưu ý:* Zalo Call & FPT Chat không mở API cho bot vào phòng.
+   - Cần backend webhook + dịch vụ trả phí theo giờ họp (**Recall.ai** hoặc **MeetingBaas**). Zalo Call & FPT Chat không mở API cho bot vào phòng.
+4. **Quy tắc tự động "Nếu → Thì" nâng cao**
+   - Engine workflow tùy biến theo điều kiện từ khóa/lịch biểu.

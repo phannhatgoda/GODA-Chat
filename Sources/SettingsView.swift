@@ -6,6 +6,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "Chung"
     case accounts = "Tài khoản và dịch vụ"
     case godaAI = "GODA AI & Bảo mật"
+    case mcp = "MCP & Tự động"
     case notifications = "Thông báo"
     case focus = "Tập trung"
     case shortcuts = "Phím tắt"
@@ -21,6 +22,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return "slider.horizontal.3"
         case .accounts: return "square.grid.2x2"
         case .godaAI: return "sparkles"
+        case .mcp: return "point.3.connected.trianglepath.dotted"
         case .notifications: return "bell"
         case .focus: return "clock"
         case .shortcuts: return "keyboard"
@@ -34,6 +36,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
 final class SettingsViewModel: ObservableObject {
     @Published var section: SettingsSection = .general
+    @Published var searchQuery: String = ""
+    @Published var mcpTokenPreview: String = ""
     @Published var geminiKeyInput = ""
     @Published var deepgramKeyInput = ""
     @Published var groqKeyInput = ""
@@ -75,37 +79,59 @@ struct SettingsView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left vertical sidebar (clean macOS Settings style!)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(SettingsSection.allCases) { sec in
-                        Button {
-                            vm.section = sec
-                        } label: {
-                            HStack(spacing: 9) {
-                                Image(systemName: sec.icon)
-                                    .frame(width: 18)
-                                    .foregroundColor(vm.section == sec ? Color(hex: "#1E40AF") : .secondary)
-                                Text(sec.rawValue)
-                                    .font(.system(size: 12.5, weight: vm.section == sec ? .semibold : .regular))
-                                    .foregroundColor(vm.section == sec ? .primary : .secondary)
-                                Spacer()
-                                if sec == .about && updater.hasUpdateAvailable {
-                                    Circle().fill(Color.green).frame(width: 7, height: 7)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(
-                                vm.section == sec ? Color(hex: "#1E40AF").opacity(0.12) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                        .buttonStyle(.plain)
-                    }
+            // Left vertical sidebar (clean macOS Settings style + live search!)
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.caption).foregroundColor(.secondary)
+                    TextField("Tìm cài đặt…", text: $vm.searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
                 }
-                .padding(12)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                .padding([.horizontal, .top], 10)
+                .padding(.bottom, 6)
+
+                ScrollView {
+                    let normQ = DatabaseStore.normalizeForSearch(vm.searchQuery)
+                    let visibleSections = SettingsSection.allCases.filter { sec in
+                        normQ.isEmpty || DatabaseStore.normalizeForSearch(sec.rawValue).contains(normQ)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(visibleSections) { sec in
+                            Button {
+                                vm.section = sec
+                            } label: {
+                                HStack(spacing: 9) {
+                                    Image(systemName: sec.icon)
+                                        .frame(width: 18)
+                                        .foregroundColor(vm.section == sec ? Color(hex: "#1E40AF") : .secondary)
+                                    Text(sec.rawValue)
+                                        .font(.system(size: 12.5, weight: vm.section == sec ? .semibold : .regular))
+                                        .foregroundColor(vm.section == sec ? .primary : .secondary)
+                                    Spacer()
+                                    if sec == .about && updater.hasUpdateAvailable {
+                                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                                    }
+                                    if sec == .mcp && LocalMCPServer.shared.isRunning {
+                                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    vm.section == sec ? Color(hex: "#1E40AF").opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 12)
+                }
             }
             .frame(width: 215)
             .background(Color(NSColor.controlBackgroundColor).opacity(0.5))
@@ -121,6 +147,7 @@ struct SettingsView: View {
                     case .general: generalSection
                     case .accounts: accountsSection
                     case .godaAI: godaAISection
+                    case .mcp: mcpSection
                     case .notifications: notificationsSection
                     case .focus: focusSection
                     case .shortcuts: shortcutsSection
@@ -138,12 +165,105 @@ struct SettingsView: View {
         }
         .onAppear {
             vm.refreshKeychainCache()
+            vm.mcpTokenPreview = KeychainStore.maskedPreview(.localMCPToken)
             vm.auditEntries = DatabaseStore.shared.fetchCloudAudit()
             Task { vm.notifStatus = await NotificationManager.shared.authorizationStatus() }
         }
     }
 
     // MARK: - Sections
+    private var mcpSection: some View {
+        let mcp = LocalMCPServer.shared
+        return VStack(alignment: .leading, spacing: 14) {
+            GroupBox("Local MCP Context Bridge (chỉ đọc trên 127.0.0.1)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Bật Local MCP Server (cho Claude Desktop / Cursor / Antigravity)", isOn: $app.config.enableLocalMCP)
+                        .font(.subheadline.bold())
+                        .onChange(of: app.config.enableLocalMCP) { _, on in
+                            app.saveConfig()
+                            if on {
+                                mcp.start(port: app.config.localMCPPort)
+                                vm.mcpTokenPreview = KeychainStore.maskedPreview(.localMCPToken)
+                            } else {
+                                mcp.stop()
+                            }
+                        }
+
+                    HStack(spacing: 8) {
+                        Circle().fill(mcp.isRunning ? Color.green : Color.secondary.opacity(0.4)).frame(width: 8, height: 8)
+                        Text(mcp.statusText).font(.caption).foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("Port cục bộ:").font(.caption.bold())
+                        TextField("48123", value: $app.config.localMCPPort, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 84)
+                            .onChange(of: app.config.localMCPPort) { _, _ in app.saveConfig() }
+                        if app.config.enableLocalMCP {
+                            Button("Khởi động lại") {
+                                mcp.start(port: app.config.localMCPPort)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 8) {
+                        Text("Bearer Token:").font(.caption.bold())
+                        Text(vm.mcpTokenPreview.isEmpty ? "Chưa tạo" : vm.mcpTokenPreview)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Button("Copy token") {
+                            let tok = LocalMCPServer.ensureToken()
+                            vm.mcpTokenPreview = KeychainStore.maskedPreview(.localMCPToken)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(tok, forType: .string)
+                            app.showToast("Đã copy MCP Bearer Token")
+                        }
+                        .controlSize(.small)
+                        Button("Tạo token mới") {
+                            _ = LocalMCPServer.rotateToken()
+                            vm.mcpTokenPreview = KeychainStore.maskedPreview(.localMCPToken)
+                            app.showToast("Đã xoay vòng MCP Token mới")
+                        }
+                        .controlSize(.small)
+                        Button("Copy JSON cấu hình") {
+                            let tok = LocalMCPServer.ensureToken()
+                            let json = LocalMCPServer.clientConfigSnippet(port: app.config.localMCPPort, token: tok)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(json, forType: .string)
+                            app.showToast("Đã copy JSON cấu hình MCP cho AI Agent!")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(GodaTheme.royalBlue)
+                        .controlSize(.small)
+                    }
+
+                    Text("Công cụ chỉ đọc được mở: `search_messages`, `search_meetings`, `list_followups`, `get_recent_triage`. Server chỉ lắng nghe loopback `127.0.0.1` — KHÔNG mở ra mạng LAN hay Internet.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                .padding(8)
+            }
+
+            GroupBox("Hướng dẫn & Phím tắt năng suất") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button("Xem lại hướng dẫn thiết lập nhanh 3 bước (Onboarding)") {
+                        app.showOnboardingSheet = true
+                    }
+                    .controlSize(.small)
+                    Text("• `⌘J`: Ask GODA (hỏi đáp toàn bộ dữ liệu local)\n• `⌘⇧U`: Hộp thư cần xử lý & Theo dõi rep\n• `⌘⇧R`: Ghi âm / Dừng ghi GODA MiT từ mọi màn hình\n• `⌘⇧F`: Chế độ tập trung (tắt thông báo & ngủ tab nền)")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                .padding(8)
+            }
+        }
+    }
+
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             GroupBox {

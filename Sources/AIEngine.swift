@@ -94,7 +94,7 @@ enum AIEngine {
             return ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"]
         case .deepgramAPIKey:
             return ["nova-3", "nova-2"]
-        case .godaOpsToken, .licenseKey, .trialStartTimestamp:
+        case .localMCPToken, .godaOpsToken, .licenseKey, .trialStartTimestamp:
             return []
         }
     }
@@ -181,7 +181,7 @@ enum AIEngine {
             }()
             return (true, defaultModels(for: keyType), "Key Deepgram hợp lệ (\(projCount) project) — sẵn sàng tách đa người nói!")
 
-        case .godaOpsToken, .licenseKey, .trialStartTimestamp:
+        case .localMCPToken, .godaOpsToken, .licenseKey, .trialStartTimestamp:
             return (true, [], "Đã lưu.")
         }
     }
@@ -695,6 +695,54 @@ enum AIEngine {
             citations: citations,
             engineUsed: "Offline Local Search"
         )
+    }
+
+    static func extractUserToneSamples(from messages: [CapturedMessage], limit: Int = 5) -> [String] {
+        messages
+            .filter { $0.isMe }
+            .map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 10 && $0.count <= 220 }
+            .prefix(limit)
+            .map { $0 }
+    }
+
+    static func draftFollowUpInUserTone(
+        topic: String,
+        recipientName: String,
+        lastContext: String,
+        settings: AISettings,
+        allowCloud: Bool
+    ) async -> (draft: String, engineUsed: String) {
+        let recent = DatabaseStore.shared.fetchRecentMessages(limit: 200)
+        let samples = extractUserToneSamples(from: recent, limit: 5)
+        let toneHint = samples.isEmpty
+            ? "Giọng điệu: lịch sự, ngắn gọn, chuyên nghiệp, tiếng Việt tự nhiên."
+            : "Học cách xưng hô & độ ngắn gọn tự nhiên từ các tin người dùng đã gửi gần đây:\n- " + samples.joined(separator: "\n- ")
+
+        let systemPrompt = """
+        Bạn là trợ lý soạn tin nhắn follow-up ngắn gọn thay người dùng (chỉ trả về DUY NHẤT nội dung tin nhắn sẵn sàng gửi, không giải thích).
+        \(toneHint)
+        """
+        let userPrompt = "Người nhận/nhóm: \(recipientName)\nChủ đề: \(topic)\nBối cảnh gần nhất: \(String(lastContext.prefix(400)))"
+
+        let ollamaStatus = await checkOllama(endpoint: settings.ollamaEndpoint)
+        if ollamaStatus.online {
+            let model = settings.ollamaModel.isEmpty ? (ollamaStatus.models.first ?? "qwen2.5:7b") : settings.ollamaModel
+            let (txt, _) = await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: userPrompt, jsonMode: false)
+            if let txt, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (txt.trimmingCharacters(in: .whitespacesAndNewlines), "Ollama Local (\(model))")
+            }
+        }
+        if allowCloud {
+            let safeUser = PrivacyRedactor.redact(userPrompt, settings: settings).text
+            let groqKey = KeychainStore.load(.groqAPIKey)
+            if !groqKey.isEmpty, let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: groqKey, model: settings.groqModel, system: systemPrompt, user: safeUser) {
+                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "Soạn nháp Follow-up", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                return (txt.trimmingCharacters(in: .whitespacesAndNewlines), "Groq (\(settings.groqModel))")
+            }
+        }
+        let target = recipientName.isEmpty ? "mình" : recipientName
+        return ("Chào \(target), mình nhắn hỏi thăm nhanh tiến độ phần \"\(topic)\" nhé. Khi nào thuận tiện cập nhật giúp mình với ạ!", "Mẫu nhanh Offline")
     }
 
     // MARK: - AI Auto-Identify Speakers from Meeting Context (Host Introductions / Self-Intros)

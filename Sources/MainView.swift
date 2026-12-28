@@ -237,6 +237,10 @@ struct MainView: View {
             UnifiedTriageView()
                 .environmentObject(app)
         }
+        .sheet(isPresented: $app.showOnboardingSheet) {
+            OnboardingView()
+                .environmentObject(app)
+        }
     }
 
     // MARK: - Sidebar Rail

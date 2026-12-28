@@ -613,6 +613,11 @@ struct AppConfig: Codable {
     var autoSyncToGoogleDrive: Bool = false
     var lastCloudSyncAt: Date?
 
+    // Package C — Local MCP Server & Onboarding
+    var enableLocalMCP: Bool = false
+    var localMCPPort: Int = 48123
+    var hasCompletedOnboarding: Bool = false
+
     // Resilient decoding so v1.0 config.json upgrades seamlessly to v1.1+
     init(
         workspaces: [Workspace] = [],
@@ -679,6 +684,9 @@ struct AppConfig: Codable {
         googleDriveFolderPath = (try? c.decode(String.self, forKey: .googleDriveFolderPath)) ?? ""
         autoSyncToGoogleDrive = (try? c.decode(Bool.self, forKey: .autoSyncToGoogleDrive)) ?? false
         lastCloudSyncAt = try? c.decode(Date?.self, forKey: .lastCloudSyncAt)
+        enableLocalMCP = (try? c.decode(Bool.self, forKey: .enableLocalMCP)) ?? false
+        localMCPPort = (try? c.decode(Int.self, forKey: .localMCPPort)) ?? 48123
+        hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
     }
 }
 

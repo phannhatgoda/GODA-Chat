@@ -163,6 +163,8 @@ struct GodaChatCommands: Commands {
                 app.saveConfig()
             }
             .keyboardShortcut("l", modifiers: .command)
+            Button("Bật/tắt Chế độ tập trung (Ngủ tab nền)") { app.toggleFocusMode() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
             Button("Bật/tắt Split View") { app.toggleSplitView() }
                 .keyboardShortcut("d", modifiers: .command)
             Button("Tải lại trang hiện tại") {

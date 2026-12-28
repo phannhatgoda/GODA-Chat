@@ -147,6 +147,7 @@ swiftc \
   -framework ApplicationServices \
   -framework AuthenticationServices \
   -framework EventKit \
+  -framework Network \
   -lsqlite3 \
   "${EXTRA_FRAMEWORKS[@]}" \
   "$ROOT_DIR"/Sources/*.swift \

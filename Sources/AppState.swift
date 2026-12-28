@@ -34,6 +34,7 @@ final class AppState: ObservableObject {
     @Published var pendingToggleMeetingRecord: Bool = false
     @Published var showAskGodaSheet: Bool = false
     @Published var showTriageSheet: Bool = false
+    @Published var showOnboardingSheet: Bool = false
     @Published var followUps: [FollowUpItem] = []
     @Published var toastMessage: String?
 
@@ -92,6 +93,12 @@ final class AppState: ObservableObject {
         startMeetingDetector()
         _ = LicenseManager.shared
         DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
+        if config.enableLocalMCP {
+            LocalMCPServer.shared.start(port: config.localMCPPort)
+        }
+        if !config.hasCompletedOnboarding && DatabaseStore.shared.fetchRecentMessages(limit: 1).isEmpty && DatabaseStore.shared.fetchMeetings(limit: 1).isEmpty {
+            showOnboardingSheet = true
+        }
 
         // Gently wake any accounts pinned "Luôn thức" so they stay online right after launch
         let pinnedAwake = config.accounts.filter { $0.alwaysAwake }
@@ -117,6 +124,17 @@ final class AppState: ObservableObject {
 
     var waitingFollowUpsCount: Int {
         followUps.filter { $0.status == .waiting }.count
+    }
+
+    func toggleFocusMode() {
+        config.manualDoNotDisturb.toggle()
+        saveConfig()
+        if config.manualDoNotDisturb {
+            sleepAllBackgroundAccounts()
+            showToast("Đã bật Chế độ tập trung (tắt thông báo & ngủ tab nền)")
+        } else {
+            showToast("Đã tắt Chế độ tập trung — nhận thông báo bình thường")
+        }
     }
 
     func addFollowUp(title: String, accountID: UUID?, accountName: String, threadTitle: String, note: String, inHours: Int) {

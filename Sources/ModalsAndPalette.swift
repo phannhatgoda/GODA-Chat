@@ -328,6 +328,11 @@ struct CommandPaletteView: View {
                             app.toggleSplitView(); dismiss()
                         }
                     }
+                    if q.isEmpty || "focus tap trung ngu tab dnd".contains(q) {
+                        paletteRow(icon: "moon.stars.fill", title: app.config.manualDoNotDisturb ? "Tắt Chế độ tập trung" : "Bật Chế độ tập trung (Ngủ tab nền)", subtitle: "⌘⇧F", tint: Color(hex: "#1E40AF")) {
+                            app.toggleFocusMode(); dismiss()
+                        }
+                    }
                     if q.isEmpty || "cai dat bao mat settings ai".contains(q) {
                         paletteRow(icon: "gearshape.fill", title: "Cài đặt & Bảo mật AI", subtitle: "", tint: .secondary) {
                             app.activeScreen = .settings; dismiss()

@@ -7,6 +7,7 @@ enum KeychainKey: String, CaseIterable {
     case anthropicAPIKey = "anthropic_api_key"
     case openAIAPIKey = "openai_api_key"
     case deepgramAPIKey = "deepgram_api_key"
+    case localMCPToken = "local_mcp_token"
     case godaOpsToken = "goda_ops_ingest_token"
     case licenseKey = "goda_pro_license_key"
     case trialStartTimestamp = "goda_trial_start_ts"

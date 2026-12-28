@@ -468,6 +468,26 @@ struct UnifiedTriageView: View {
                                 Spacer()
                                 HStack(spacing: 5) {
                                     if item.status == .waiting {
+                                        Button("Nháp nhắc") {
+                                            Task {
+                                                let draft = await AIEngine.draftFollowUpInUserTone(
+                                                    topic: item.title,
+                                                    recipientName: item.threadTitle.isEmpty ? item.accountName : item.threadTitle,
+                                                    lastContext: item.note,
+                                                    settings: app.config.aiSettings,
+                                                    allowCloud: app.config.aiSettings.allowFallbackToCloud
+                                                )
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(draft.draft, forType: .string)
+                                                if let accID = item.accountID,
+                                                   let acc = app.config.accounts.first(where: { $0.id == accID }) {
+                                                    app.selectAccount(accID)
+                                                    app.pool.session(for: acc).insertQuickReply(draft.draft)
+                                                }
+                                                app.showToast("Đã soạn & copy nháp đúng giọng bạn (\(draft.engineUsed))!")
+                                            }
+                                        }
+                                        .controlSize(.mini)
                                         Button("+24h") {
                                             app.snoozeFollowUp(item.id, hours: 24)
                                         }
