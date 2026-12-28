@@ -15,50 +15,40 @@ enum BridgeScripts {
           window.__GODA_MUTED__ = \(mutedJS);
           window.__GODA_REDUCE_MOTION__ = \(reduceJS);
 
-          // 0) Aggressive Reduce Motion / RAM saver mode:
-          //    - Kills CSS animations, transitions, blurs & autoplay videos
-          //    - Throttles decorative requestAnimationFrame / canvas snowfall
-          //    - Hides non-interactive seasonal floating corner overlays (e.g. Christmas snowman/trees/snow!)
-          const __godaOrigRAF = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
-          if (__godaOrigRAF) {
-            window.requestAnimationFrame = function(cb) {
-              if (window.__GODA_REDUCE_MOTION__) {
-                // Keep app functional while drastically cutting animation FPS (~1fps instead of 60fps)
-                return setTimeout(() => cb(performance.now()), 900);
-              }
-              return __godaOrigRAF(cb);
-            };
-          }
-
+          // 0) Lightweight Reduce Motion / Seasonal Decor Saver:
+          //    NEVER throttle requestAnimationFrame (React apps like FPT Chat need 60fps rAF for instant chat switching & tooltip dismissal!).
+          //    NEVER querySelectorAll('div') + getComputedStyle on an interval (prevents layout thrashing!).
           const hideDecorativeOverlays = () => {
             if (!window.__GODA_REDUCE_MOTION__) return;
-            // Pause decorative videos & animated canvases
             document.querySelectorAll('video[autoplay], video[loop]').forEach(v => {
               try { v.pause(); } catch (_) {}
             });
-            // Hide non-interactive fixed/absolute seasonal overlays (snowfall, corner snowman/trees, holiday stickers)
-            const all = document.querySelectorAll('canvas, img, svg, div');
-            for (const el of all) {
-              if (el.children.length > 8) continue;
-              const cls = ((el.className || '').toString() + ' ' + (el.id || '')).toLowerCase();
-              const isSeasonalName = /snow|noel|xmas|christmas|santa|snowman|holiday|decor|confetti|firework|particle|lottie|effect-overlay|tet-decor/.test(cls);
-              const cs = getComputedStyle(el);
-              const isFloatingNoPointer = (cs.position === 'fixed' || cs.position === 'absolute') &&
-                (cs.pointerEvents === 'none') &&
-                el.tagName !== 'BODY' && el.tagName !== 'HTML';
-
-              if (isSeasonalName && (cs.position === 'fixed' || cs.position === 'absolute' || el.tagName === 'CANVAS' || el.tagName === 'IMG')) {
+            // Only inspect lightweight media elements (img/canvas/svg), never every div in the DOM!
+            const seasonal = document.querySelectorAll(
+              '[class*="snow" i], [class*="noel" i], [class*="xmas" i], [class*="christmas" i], [class*="snowman" i], [class*="holiday" i], [class*="confetti" i], [class*="lottie" i], [id*="snow" i], [id*="noel" i], [id*="xmas" i], [id*="christmas" i], canvas[style*="pointer-events: none" i]'
+            );
+            seasonal.forEach(el => {
+              el.style.setProperty('display', 'none', 'important');
+              el.setAttribute('data-goda-hidden-decor', '1');
+            });
+            // Hide non-interactive corner holiday images/canvases (pointer-events:none, fixed/absolute, >=60px)
+            document.querySelectorAll('img, canvas').forEach(el => {
+              if (el.getAttribute('data-goda-hidden-decor') === '1') return;
+              const src = (el.getAttribute('src') || '').toLowerCase();
+              if (/snow|noel|xmas|christmas|santa|snowman|holiday|tet-decor|banner-top/.test(src)) {
                 el.style.setProperty('display', 'none', 'important');
                 el.setAttribute('data-goda-hidden-decor', '1');
-              } else if (isFloatingNoPointer && (el.tagName === 'CANVAS' || el.tagName === 'IMG' || el.tagName === 'SVG')) {
+                return;
+              }
+              const cs = getComputedStyle(el);
+              if ((cs.position === 'fixed' || cs.position === 'absolute') && cs.pointerEvents === 'none') {
                 const r = el.getBoundingClientRect();
-                // Skip tiny UI icons (<=36px) and avoid hiding full-screen structural wrappers with inputs
-                if (r.width >= 48 && r.height >= 48 && !el.querySelector('input, textarea, button, a')) {
+                if (r.width >= 60 && r.height >= 60) {
                   el.style.setProperty('display', 'none', 'important');
                   el.setAttribute('data-goda-hidden-decor', '1');
                 }
               }
-            }
+            });
           };
 
           const applyReduceMotion = () => {
@@ -68,16 +58,9 @@ enum BridgeScripts {
               if (!style) {
                 style = document.createElement('style');
                 style.id = id;
+                // Keep tooltip transitions intact so Radix/FloatingUI tooltips close properly!
                 style.textContent = `
-                  *, *::before, *::after {
-                    animation-duration: 0.001ms !important;
-                    animation-iteration-count: 1 !important;
-                    animation-play-state: paused !important;
-                    transition-duration: 0.001ms !important;
-                    scroll-behavior: auto !important;
-                    backdrop-filter: none !important;
-                    -webkit-backdrop-filter: none !important;
-                  }
+                  html, body { scroll-behavior: auto !important; }
                   [class*="snow" i], [class*="noel" i], [class*="xmas" i], [class*="christmas" i],
                   [class*="snowman" i], [class*="holiday" i], [class*="confetti" i], [class*="lottie" i],
                   [id*="snow" i], [id*="noel" i], [id*="xmas" i], [id*="christmas" i] {
@@ -100,8 +83,10 @@ enum BridgeScripts {
             window.__GODA_REDUCE_MOTION__ = Boolean(flag);
             applyReduceMotion();
           };
-          document.addEventListener('DOMContentLoaded', applyReduceMotion);
-          setInterval(() => { if (window.__GODA_REDUCE_MOTION__) hideDecorativeOverlays(); }, 2500);
+          document.addEventListener('DOMContentLoaded', () => {
+            applyReduceMotion();
+            setTimeout(() => { if (window.__GODA_REDUCE_MOTION__) hideDecorativeOverlays(); }, 2000);
+          });
           if (window.__GODA_REDUCE_MOTION__) applyReduceMotion();
 
           const post = (name, payload) => {
