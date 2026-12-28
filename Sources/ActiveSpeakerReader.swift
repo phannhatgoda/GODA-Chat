@@ -218,6 +218,10 @@ final class ActiveSpeakerReader: ObservableObject {
         return nil
     }
 
+    static func hasActiveCallWindow() -> Bool {
+        detectMeetingWindowAndPartner().meetingTitle != nil
+    }
+
     private static func detectMeetingWindowAndPartner() -> (pid: pid_t?, meetingTitle: String?, partnerName: String?) {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return (nil, nil, nil)

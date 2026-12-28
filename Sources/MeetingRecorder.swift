@@ -118,20 +118,24 @@ final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     /// Pure unit-testable sample-rate selector that prevents macOS Bluetooth HFP 48kHz<->16kHz "dinosaur roar"!
+    /// Proven on Buds3 FE + ZaloCall: ANY Bluetooth output MUST use 16 kHz MONO (1 ch) — our entire pipeline
+    /// (MeetingWavMixer / Apple Speech / Whisper / Deepgram) is 16 kHz mono anyway!
     static func chooseOptimalStreamSampleRate(
         nominalOutputRate: Double,
         outputIsBluetooth: Bool,
         inputIsBluetooth: Bool,
         callActive: Bool
     ) -> Int {
-        // When Bluetooth headset is used for a live call (HFP/SCO), macOS negotiates 16 kHz (mSBC) or 24 kHz
-        // even if A2DP reported 44.1/48 kHz a moment earlier — locking to 16 kHz prevents 3x pitch rumble!
-        if outputIsBluetooth && (inputIsBluetooth || callActive || nominalOutputRate <= 24_000) {
+        if outputIsBluetooth {
             return 16_000
         }
         if nominalOutputRate > 0 && nominalOutputRate <= 16_000 { return 16_000 }
         if nominalOutputRate > 0 && nominalOutputRate <= 24_000 { return 24_000 }
         return 48_000
+    }
+
+    static func isDefaultOutputBluetooth() -> Bool {
+        isDeviceIDBluetooth(defaultDeviceID(input: false))
     }
 
     private static func defaultDeviceID(input: Bool) -> AudioDeviceID {
@@ -232,7 +236,7 @@ final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         cfg.capturesAudio = true
         cfg.excludesCurrentProcessAudio = true
         cfg.sampleRate = sampleRate
-        cfg.channelCount = 2 // Stereo native mixdown avoids replayd HFP mono bug on Bluetooth headsets!
+        cfg.channelCount = 1 // CRITICAL: MONO (1 ch) matches Bluetooth HFP 16kHz mono — proven 0 dinosaur roar on Buds3 FE!
         cfg.width = 64
         cfg.height = 64
         cfg.showsCursor = false
@@ -582,6 +586,7 @@ private final class MicCaptureDelegate: NSObject, AVCaptureAudioDataOutputSample
 
 @MainActor
 final class MeetingRecorder: NSObject, ObservableObject {
+    static let shared = MeetingRecorder()
     @Published var isRecording: Bool = false
     @Published var isTranscribing: Bool = false
     @Published var elapsedSeconds: Double = 0
@@ -598,7 +603,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var activeMicLabel: String = ""
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
-    @Published var preferCoreAudioTap: Bool = true // Verified LIVE on macOS 27.3.1 (0.08s start, zero replayd/BT HFP roar, isolates ZaloCall!) with 2s watchdog fallback to SCStream!
+    @Published var preferCoreAudioTap: Bool = false // Safe default: ScreenCaptureKit 16kHz mono (proven 0 roar on Buds3 FE!); CoreAudio Tap is auto-skipped on Bluetooth!
+    @Published var autoStopWhenCallEnds: Bool = true
     @Published var autoRefineDualTrack: Bool = true
     @Published var showFloatingMiniBar: Bool = true
     @Published var isSystemAudioActive: Bool = false
@@ -747,8 +753,18 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let micTrackURL = recordingsDir.appendingPathComponent("hop-\(stamp)-mic.wav")
         let sysTrackURL = recordingsDir.appendingPathComponent("hop-\(stamp)-sys.wav")
 
+        let resolved = resolveMicDevice()
+        guard let micDevice = resolved.device else {
+            statusText = "Không tìm thấy Micro đầu vào. Hãy kiểm tra Cài đặt hệ thống › Âm thanh."
+            return
+        }
+        self.didAutoBypassBluetooth = (resolved.bypassedBluetoothName != nil)
+        self.activeMicLabel = micDevice.localizedName
+
         do {
-            try wavMixer.startFile(at: outURL, micURL: micTrackURL, sysURL: sysTrackURL, mixSystemAudio: captureSystemAudio)
+            // Mild 1.8x boost when recording via desk MacBook mic (auto-bypassing BT headset) so user's voice stays loud & clear!
+            let micGain: Float = resolved.bypassedBluetoothName != nil ? 1.8 : 1.0
+            try wavMixer.startFile(at: outURL, micURL: micTrackURL, sysURL: sysTrackURL, mixSystemAudio: captureSystemAudio, micGain: micGain)
             self.lastAudioURL = outURL
             self.lastMicTrackURL = micTrackURL
             self.lastSysTrackURL = captureSystemAudio ? sysTrackURL : nil
@@ -756,15 +772,6 @@ final class MeetingRecorder: NSObject, ObservableObject {
             statusText = "Không tạo được file ghi âm: \(error.localizedDescription)"
             return
         }
-
-        let resolved = resolveMicDevice()
-        guard let micDevice = resolved.device else {
-            statusText = "Không tìm thấy Micro đầu vào. Hãy kiểm tra Cài đặt hệ thống › Âm thanh."
-            wavMixer.finish()
-            return
-        }
-        self.didAutoBypassBluetooth = (resolved.bypassedBluetoothName != nil)
-        self.activeMicLabel = micDevice.localizedName
 
         // Mark recording BEFORE launching Speech task so early errors are NEVER swallowed!
         self.elapsedSeconds = 0
@@ -823,7 +830,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
         var sysNote = ""
         activeSystemAudioEngine = ""
         if captureSystemAudio {
-            if preferCoreAudioTap, #available(macOS 14.2, *) {
+            let outputIsBT = SystemAudioGrabber.isDefaultOutputBluetooth()
+            // NEVER use CoreAudio Process Tap (48kHz stereo CATapDescription) when output is Bluetooth HFP (16kHz mono)!
+            if preferCoreAudioTap && !outputIsBT, #available(macOS 14.2, *) {
                 let mixerRef = self.wavMixer
                 let tap = CoreAudioProcessTapCapture { samples, count, sr in
                     mixerRef.appendSystem(samples, count: count, inputSampleRate: sr)
@@ -834,7 +843,6 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     sysStarted = true
                     activeSystemAudioEngine = "CoreAudio Tap • \(tap.targetDescription)"
                 } catch {
-                    // Graceful fallback to ScreenCaptureKit if CoreAudio Tap hangs or permission isn't ready
                     self.processTapCapture = nil
                 }
             }

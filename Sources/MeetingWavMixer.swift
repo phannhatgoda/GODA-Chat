@@ -24,14 +24,19 @@ final class MeetingWavMixer: @unchecked Sendable {
     private var lastSysLevel: Float = 0
     private var micEMA: Float = 0
     private var sysEMA: Float = 0
-    private var micWindowEnergy: Double = 0
-    private var sysWindowEnergy: Double = 0
+    private var micNoiseFloor: Float = 0.012
+    private var sysNoiseFloor: Float = 0.003
+    private var micSpeechEMA: Float = 0
+    private var sysSpeechEMA: Float = 0
+    private var micVoiceTicks: Int = 0
+    private var sysVoiceTicks: Int = 0
     private var lastSpeaker: String = "Bạn"
+    private var micBoostGain: Float = 1.0
 
     /// Called OUTSIDE `lock` with clean mixed 16 kHz mono Float32 samples + dominant speaker ("Bạn" / "Người bên kia").
     var onMixed16k: (([Float], String) -> Void)?
 
-    func startFile(at url: URL, micURL: URL? = nil, sysURL: URL? = nil, mixSystemAudio: Bool) throws {
+    func startFile(at url: URL, micURL: URL? = nil, sysURL: URL? = nil, mixSystemAudio: Bool, micGain: Float = 1.0) throws {
         lock.lock()
         defer { lock.unlock() }
         closeLocked()
@@ -65,33 +70,39 @@ final class MeetingWavMixer: @unchecked Sendable {
         sysFIFO.removeAll(keepingCapacity: true)
         sysEnabled = mixSystemAudio
         hasSeenSystemAudio = false
+        micBoostGain = max(1.0, min(3.0, micGain))
         lastMicLevel = 0
         lastSysLevel = 0
         micEMA = 0
         sysEMA = 0
-        micWindowEnergy = 0
-        sysWindowEnergy = 0
+        micNoiseFloor = 0.012
+        sysNoiseFloor = 0.003
+        micSpeechEMA = 0
+        sysSpeechEMA = 0
+        micVoiceTicks = 0
+        sysVoiceTicks = 0
         lastSpeaker = "Bạn"
     }
 
-    /// Consumes accumulated Mic vs System energy over the current utterance window and resets for the next bubble.
-    /// Much more accurate than instant RMS — immune to short breaths, pauses, or tiny line echoes!
+    /// Consumes accumulated voice-activity ticks over the current utterance window and resets for the next bubble.
+    /// Uses SNR voice-tick voting instead of raw `rms^2` so loud digital PCM on System Audio NEVER drowns out a quieter room mic!
     func consumeUtteranceSpeaker() -> String {
         lock.lock()
         defer { lock.unlock() }
         guard sysEnabled else { return "Bạn" }
-        let m = micWindowEnergy
-        let s = sysWindowEnergy
-        micWindowEnergy = 0
-        sysWindowEnergy = 0
+        let mTicks = micVoiceTicks
+        let sTicks = sysVoiceTicks
+        micVoiceTicks = 0
+        sysVoiceTicks = 0
 
-        // System audio (digital PCM) tends to be ~20-35% louder than room mic acoustics
-        if s > 0.0005 || m > 0.0005 {
-            if s > m * 1.35 {
-                lastSpeaker = "Người bên kia"
-            } else if m > s * 0.90 {
+        if mTicks > 0 || sTicks > 0 {
+            if mTicks >= sTicks {
                 lastSpeaker = "Bạn"
+            } else {
+                lastSpeaker = "Người bên kia"
             }
+        } else {
+            lastSpeaker = dominantSpeakerLocked()
         }
         return lastSpeaker
     }
@@ -100,13 +111,23 @@ final class MeetingWavMixer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard sysEnabled else { return "Bạn" }
-        if sysWindowEnergy > micWindowEnergy * 1.40 && sysWindowEnergy > 0.0008 {
-            return "Người bên kia"
-        }
-        if micWindowEnergy > sysWindowEnergy * 0.95 && micWindowEnergy > 0.0008 {
+        // Real-time silence gate: if remote side is silent right now and user is speaking -> 100% "Bạn"!
+        let micActive = micSpeechEMA > 0.0055
+        let sysActive = sysSpeechEMA > 0.010
+        if micActive && !sysActive {
+            lastSpeaker = "Bạn"
             return "Bạn"
         }
-        return lastSpeaker
+        if sysActive && !micActive {
+            lastSpeaker = "Người bên kia"
+            return "Người bên kia"
+        }
+        if micVoiceTicks > 0 || sysVoiceTicks > 0 {
+            let winner = micVoiceTicks >= sysVoiceTicks ? "Bạn" : "Người bên kia"
+            lastSpeaker = winner
+            return winner
+        }
+        return dominantSpeakerLocked()
     }
 
     func disableSystemAudioMixing() {
@@ -115,6 +136,8 @@ final class MeetingWavMixer: @unchecked Sendable {
         lock.lock()
         sysEnabled = false
         sysEMA = 0
+        sysSpeechEMA = 0
+        sysVoiceTicks = 0
         lastSpeaker = "Bạn"
         emitted = flushAvailableLocked()
         cb = onMixed16k
@@ -141,10 +164,13 @@ final class MeetingWavMixer: @unchecked Sendable {
 
     private func dominantSpeakerLocked() -> String {
         guard sysEnabled else { return "Bạn" }
-        if sysEMA > micEMA * 1.35 && sysEMA > 0.018 {
-            lastSpeaker = "Người bên kia"
-        } else if micEMA > 0.014 {
+        // Room mic speech is ~3x quieter in raw amplitude than digital PCM on system audio
+        let micNorm = micSpeechEMA * 3.0
+        let sysNorm = sysSpeechEMA
+        if micNorm > 0.016 && micNorm >= sysNorm * 0.85 {
             lastSpeaker = "Bạn"
+        } else if sysNorm > 0.012 && sysNorm > micNorm * 1.15 {
+            lastSpeaker = "Người bên kia"
         }
         return lastSpeaker
     }
@@ -159,13 +185,28 @@ final class MeetingWavMixer: @unchecked Sendable {
             lock.unlock()
             return
         }
-        let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &micFracPos)
-        let rms = Self.computeRMS(resampled)
-        micEMA = micEMA * 0.72 + rms * 0.28
-        if rms > 0.012 {
-            micWindowEnergy += Double(rms * rms) * Double(resampled.count)
+        var resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &micFracPos)
+        let rawRMS = Self.computeRMS(resampled)
+        // Adaptive noise floor (adapts quickly downward to quiet room, slowly upward on sustained hum)
+        if rawRMS < micNoiseFloor {
+            micNoiseFloor = micNoiseFloor * 0.80 + rawRMS * 0.20
+        } else if rawRMS < micNoiseFloor * 1.45 {
+            micNoiseFloor = micNoiseFloor * 0.97 + rawRMS * 0.03
         }
-        lastMicLevel = max(lastMicLevel, Self.rmsToBar(rms))
+        micNoiseFloor = max(0.002, min(0.035, micNoiseFloor))
+        let micExcess = max(0, rawRMS - micNoiseFloor * 1.35)
+        micEMA = micEMA * 0.68 + rawRMS * 0.32
+        micSpeechEMA = micSpeechEMA * 0.62 + micExcess * 0.38
+        if micExcess > 0.006 {
+            micVoiceTicks += 1
+        }
+        if micBoostGain > 1.01 {
+            let g = micBoostGain
+            for i in 0..<resampled.count {
+                resampled[i] = max(-0.98, min(0.98, resampled[i] * g))
+            }
+        }
+        lastMicLevel = max(lastMicLevel, Self.rmsToBar(rawRMS * micBoostGain))
         micFIFO.append(contentsOf: resampled)
         emitted = flushAvailableLocked()
         cb = onMixed16k
@@ -190,9 +231,17 @@ final class MeetingWavMixer: @unchecked Sendable {
         hasSeenSystemAudio = true
         let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &sysFracPos)
         let rms = Self.computeRMS(resampled)
-        sysEMA = sysEMA * 0.72 + rms * 0.28
-        if rms > 0.018 {
-            sysWindowEnergy += Double(rms * rms) * Double(resampled.count)
+        if rms < sysNoiseFloor {
+            sysNoiseFloor = sysNoiseFloor * 0.80 + rms * 0.20
+        } else if rms < sysNoiseFloor * 1.4 {
+            sysNoiseFloor = sysNoiseFloor * 0.97 + rms * 0.03
+        }
+        sysNoiseFloor = max(0.001, min(0.015, sysNoiseFloor))
+        let sysExcess = max(0, rms - max(0.008, sysNoiseFloor * 1.5))
+        sysEMA = sysEMA * 0.68 + rms * 0.32
+        sysSpeechEMA = sysSpeechEMA * 0.62 + sysExcess * 0.38
+        if sysExcess > 0.010 {
+            sysVoiceTicks += 1
         }
         lastSysLevel = max(lastSysLevel, Self.rmsToBar(rms))
         sysFIFO.append(contentsOf: resampled)

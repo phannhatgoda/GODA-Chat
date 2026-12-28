@@ -305,9 +305,19 @@ final class AppState: ObservableObject {
     }
 
     @Published var pendingAutoStartMeetingLabel: String? = nil
+    @Published var activeRecordingMeetingID: UUID? = nil
+    @Published var lastSegmentsMeetingID: UUID? = nil
+    @Published var meetingsRevision: Int = 0
     let meetingDetector = MeetingDetector.shared
+    let meetingRecorder = MeetingRecorder.shared
 
     private func startMeetingDetector() {
+        meetingDetector.isCurrentlyRecording = { [weak self] in
+            self?.meetingRecorder.isRecording ?? false
+        }
+        meetingDetector.autoStopEnabledProvider = { [weak self] in
+            self?.meetingRecorder.autoStopWhenCallEnds ?? true
+        }
         meetingDetector.detectModeProvider = { [weak self] in
             self?.config.aiSettings.godaMitAutoDetectMode ?? .suggest
         }
@@ -315,7 +325,76 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.startDetectedMeeting(label: label)
         }
+        meetingDetector.onAutoStopMeeting = { [weak self] in
+            self?.stopActiveMeetingRecording(autoStopped: true)
+        }
         meetingDetector.startMonitoring()
+    }
+
+    func stopActiveMeetingRecording(autoStopped: Bool = false) {
+        guard meetingRecorder.isRecording else { return }
+        let targetID = activeRecordingMeetingID
+        let res = meetingRecorder.stopRecording()
+        meetingDetector.notifyRecordingStopped()
+        activeRecordingMeetingID = nil
+        if let targetID { lastSegmentsMeetingID = targetID }
+
+        var savedRecord: MeetingRecord?
+        if let targetID,
+           var rec = DatabaseStore.shared.fetchMeetings().first(where: { $0.id == targetID }) {
+            rec.audioFilePath = res.audioURL?.path
+            rec.durationSeconds = res.duration
+            if !res.liveText.isEmpty {
+                rec.transcript = rec.transcript.isEmpty ? res.liveText : (rec.transcript + "\n" + res.liveText)
+            }
+            rec.updatedAt = Date()
+            DatabaseStore.shared.saveMeeting(rec)
+            savedRecord = rec
+            meetingsRevision += 1
+        }
+
+        showToast(autoStopped
+                  ? "Cuộc gọi đã kết thúc — đã tự dừng & lưu bản ghi 2 kênh!"
+                  : "Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
+
+        if meetingRecorder.autoRefineDualTrack,
+           let audioURL = res.audioURL,
+           MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
+           let targetID,
+           (savedRecord?.allowCloudAI ?? false) {
+            let sttMode = config.aiSettings.godaMitDefaultSTTMode
+            if sttMode == .deepgramDiarize && !KeychainStore.load(.deepgramAPIKey).isEmpty {
+                Task { [weak self] in
+                    guard let self else { return }
+                    if let text = await self.meetingRecorder.transcribeDualTrackHybridDeepgram(
+                        mergedURL: audioURL,
+                        allowCloud: true,
+                        model: self.config.aiSettings.deepgramModel,
+                        glossary: self.config.aiSettings.godaMitGlossary
+                    ) {
+                        self.updateSavedMeetingTranscript(id: targetID, transcript: text)
+                        self.showToast("Đã tách đa người nói — bấm 'Gán tên' để đặt tên thật!")
+                    }
+                }
+            } else if !KeychainStore.load(.groqAPIKey).isEmpty {
+                Task { [weak self] in
+                    guard let self else { return }
+                    if let text = await self.meetingRecorder.transcribeDualTrackGroq(mergedURL: audioURL, allowCloud: true) {
+                        self.updateSavedMeetingTranscript(id: targetID, transcript: text)
+                        self.showToast("Đã tinh chỉnh transcript chuẩn 2 kênh (Bạn & Người bên kia)!")
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateSavedMeetingTranscript(id: UUID, transcript: String) {
+        guard var rec = DatabaseStore.shared.fetchMeetings().first(where: { $0.id == id }) else { return }
+        rec.transcript = transcript
+        rec.updatedAt = Date()
+        DatabaseStore.shared.saveMeeting(rec)
+        lastSegmentsMeetingID = id
+        meetingsRevision += 1
     }
 
     func startDetectedMeeting(label: String) {

@@ -96,7 +96,7 @@ final class MeetingsViewModel: ObservableObject {
 struct MeetingsView: View {
     @EnvironmentObject var app: AppState
     @StateObject private var vm = MeetingsViewModel()
-    @StateObject private var recorder = MeetingRecorder()
+    @ObservedObject private var recorder = MeetingRecorder.shared
 
     var body: some View {
         HStack(spacing: 0) {
@@ -213,10 +213,8 @@ struct MeetingsView: View {
         .onAppear {
             vm.reload()
             vm.sttMode = app.config.aiSettings.godaMitDefaultSTTMode
-            let rec = recorder
-            app.meetingDetector.isCurrentlyRecording = {
-                rec.isRecording
-            }
+            vm.recordingMeetingID = app.activeRecordingMeetingID
+            vm.lastSegmentsMeetingID = app.lastSegmentsMeetingID
             if let openID = app.pendingOpenMeetingID {
                 app.pendingOpenMeetingID = nil
                 if let found = vm.meetings.first(where: { $0.id == openID }) {
@@ -232,9 +230,14 @@ struct MeetingsView: View {
                 app.pendingAutoStartMeetingLabel = nil
                 if !recorder.isRecording {
                     vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
-                    startMeetingRecording()
+                    startMeetingRecording(fromCall: true)
                 }
             }
+        }
+        .onChange(of: app.meetingsRevision) { _, _ in
+            vm.recordingMeetingID = app.activeRecordingMeetingID
+            vm.lastSegmentsMeetingID = app.lastSegmentsMeetingID
+            vm.reload()
         }
         .onChange(of: app.pendingOpenMeetingID) { _, newID in
             guard let openID = newID else { return }
@@ -255,7 +258,7 @@ struct MeetingsView: View {
             app.pendingAutoStartMeetingLabel = nil
             if !recorder.isRecording {
                 vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
-                startMeetingRecording()
+                startMeetingRecording(fromCall: true)
             }
         }
         .onChange(of: recorder.isRecording) { _, recording in
@@ -271,8 +274,11 @@ struct MeetingsView: View {
             Button("Xóa", role: .destructive) {
                 if let c = vm.deleteCandidate {
                     let name = c.title
-                    if vm.recordingMeetingID == c.id && recorder.isRecording {
+                    if (vm.recordingMeetingID == c.id || app.activeRecordingMeetingID == c.id) && recorder.isRecording {
                         _ = recorder.stopRecording()
+                        app.meetingDetector.notifyRecordingStopped()
+                        MiniRecorderPanelController.shared.hide()
+                        app.activeRecordingMeetingID = nil
                         vm.recordingMeetingID = nil
                     }
                     vm.confirmDelete(c)
@@ -633,6 +639,12 @@ struct MeetingsView: View {
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
                                 .help("Ghi tách riêng file Mic & Loa, xong cuộc gọi tự ghép timestamp từng câu chính xác như Fireflies (cần bật Cloud OK & Groq key).")
+
+                            Toggle("Tự dừng ghi khi kết thúc cuộc gọi (~8s)", isOn: $recorder.autoStopWhenCallEnds)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .help("Tự động dừng & lưu biên bản sau 8 giây khi bạn tắt cuộc gọi Zalo/Zoom/Teams/Meet (không ảnh hưởng họp trực tiếp).")
 
                             Toggle("Hiện thanh ghi âm nổi trên cùng (Floating Bar)", isOn: $recorder.showFloatingMiniBar)
                                 .font(.caption)
@@ -1465,44 +1477,23 @@ struct MeetingsView: View {
         }
     }
 
-    private func startMeetingRecording() {
+    private func startMeetingRecording(fromCall: Bool = false) {
         vm.recordingMeetingID = vm.draft?.id
         vm.lastSegmentsMeetingID = vm.draft?.id
+        app.activeRecordingMeetingID = vm.draft?.id
+        app.lastSegmentsMeetingID = vm.draft?.id
         recorder.startRecording(enableLiveSpeech: true)
+        app.meetingDetector.notifyRecordingStarted(fromCall: fromCall)
         if recorder.showFloatingMiniBar {
             showMiniBar()
         }
     }
 
-    private func stopAndSaveActiveRecording() {
-        guard recorder.isRecording else { return }
-        let targetID = vm.recordingMeetingID ?? vm.draft?.id
-        let res = recorder.stopRecording()
-        vm.recordingMeetingID = nil
-        vm.lastSegmentsMeetingID = targetID
-
-        var updatedRecord: MeetingRecord?
-        if let targetID {
-            updatedRecord = vm.updateMeeting(id: targetID) { rec in
-                rec.audioFilePath = res.audioURL?.path
-                rec.durationSeconds = res.duration
-                if !res.liveText.isEmpty {
-                    rec.transcript = rec.transcript.isEmpty ? res.liveText : (rec.transcript + "\n" + res.liveText)
-                }
-            }
-        }
-        app.showToast("Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
-        if recorder.autoRefineDualTrack,
-           let audioURL = res.audioURL,
-           MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
-           let targetID,
-           (updatedRecord?.allowCloudAI ?? false) {
-            if vm.sttMode == .deepgramDiarize && !KeychainStore.load(.deepgramAPIKey).isEmpty {
-                Task { await runMultiSpeakerRefine(url: audioURL, meetingID: targetID) }
-            } else if !KeychainStore.load(.groqAPIKey).isEmpty {
-                Task { await runDualTrackRefine(url: audioURL, meetingID: targetID) }
-            }
-        }
+    private func stopAndSaveActiveRecording(autoStopped: Bool = false) {
+        app.stopActiveMeetingRecording(autoStopped: autoStopped)
+        vm.recordingMeetingID = app.activeRecordingMeetingID
+        vm.lastSegmentsMeetingID = app.lastSegmentsMeetingID
+        vm.reload()
     }
 
     private func showMiniBar() {

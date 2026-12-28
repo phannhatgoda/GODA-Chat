@@ -27,15 +27,21 @@ final class MeetingDetector: ObservableObject {
     @Published var activeAudioApps: [String] = []
 
     private var timer: Timer?
+    private var recordingWatchTimer: Timer?
     private var processListenerBlock: AudioObjectPropertyListenerBlock?
     private var perProcessListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
     private var pendingEventWork: DispatchWorkItem?
     private var lastSuggestedAt: Date = .distantPast
     private var missedPollStreak: Int = 0
+    private var sawCallDuringRecording: Bool = false
+    private var recordingNoCallStreak: Int = 0
+    nonisolated static let endCallConfirmChecks: Int = 4 // 4 x 2s = 8s of no call audio & no call window before auto-stop
 
     var isCurrentlyRecording: (() -> Bool)?
     var detectModeProvider: (() -> CallDetectMode)?
+    var autoStopEnabledProvider: (() -> Bool)?
     var onAutoStartMeeting: ((String) -> Void)?
+    var onAutoStopMeeting: (() -> Void)?
 
     private struct AudioProc {
         let pid: pid_t
@@ -153,6 +159,8 @@ final class MeetingDetector: ObservableObject {
     func stopMonitoring() {
         timer?.invalidate()
         timer = nil
+        recordingWatchTimer?.invalidate()
+        recordingWatchTimer = nil
         pendingEventWork?.cancel()
         pendingEventWork = nil
         if let block = processListenerBlock {
@@ -277,19 +285,85 @@ final class MeetingDetector: ObservableObject {
         lastSuggestedAt = Date()
     }
 
+    func notifyRecordingStarted(fromCall: Bool) {
+        sawCallDuringRecording = fromCall || (Self.detectCallContext().callLabel != nil) || ActiveSpeakerReader.hasActiveCallWindow()
+        recordingNoCallStreak = 0
+        recordingWatchTimer?.invalidate()
+        // Poll every 2.0s while recording to detect call end cleanly within ~8s
+        recordingWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkNow()
+            }
+        }
+    }
+
+    func notifyRecordingStopped() {
+        recordingWatchTimer?.invalidate()
+        recordingWatchTimer = nil
+        sawCallDuringRecording = false
+        recordingNoCallStreak = 0
+    }
+
+    /// Pure unit-testable state step for call-end auto-stop decision.
+    nonisolated static func nextAutoStopState(
+        callStillActive: Bool,
+        sawCall: Bool,
+        currentMissStreak: Int,
+        autoStopEnabled: Bool,
+        threshold: Int = endCallConfirmChecks
+    ) -> (sawCall: Bool, missStreak: Int, shouldStop: Bool) {
+        if callStillActive {
+            return (true, 0, false)
+        }
+        guard sawCall && autoStopEnabled else {
+            return (sawCall, 0, false)
+        }
+        let next = currentMissStreak + 1
+        return (true, next, next >= threshold)
+    }
+
     func checkNow() {
+        if isCurrentlyRecording?() == true {
+            showSuggestionBanner = false
+            let detection = Self.detectCallContext()
+            let hasCallWindow = ActiveSpeakerReader.hasActiveCallWindow()
+            let callStillActive = (detection.callLabel != nil) || hasCallWindow
+            let autoStopOn = autoStopEnabledProvider?() ?? true
+            let step = Self.nextAutoStopState(
+                callStillActive: callStillActive,
+                sawCall: sawCallDuringRecording,
+                currentMissStreak: recordingNoCallStreak,
+                autoStopEnabled: autoStopOn
+            )
+            sawCallDuringRecording = step.sawCall
+            recordingNoCallStreak = step.missStreak
+
+            if step.shouldStop {
+                notifyRecordingStopped()
+                statusSummary = "Cuộc gọi đã kết thúc — đã tự dừng ghi âm"
+                onAutoStopMeeting?()
+                return
+            }
+            if callStillActive {
+                let lbl = detection.callLabel ?? "Cuộc gọi"
+                statusSummary = autoStopOn
+                    ? "Đang ghi \(lbl) (tự dừng khi tắt cuộc gọi)"
+                    : "Đang ghi \(lbl)"
+            } else if sawCallDuringRecording && autoStopOn {
+                let rem = max(1, (Self.endCallConfirmChecks - recordingNoCallStreak) * 2)
+                statusSummary = "Cuộc gọi vừa tắt — tự dừng ghi sau ~\(rem)s…"
+            } else {
+                statusSummary = "Đang ghi âm thủ công (họp trực tiếp)"
+            }
+            return
+        }
+
         let mode = detectModeProvider?() ?? .suggest
         guard mode != .off else {
             showSuggestionBanner = false
             detectedLabel = nil
             activeAudioApps = []
             statusSummary = "Đang tắt tự phát hiện cuộc gọi"
-            return
-        }
-
-        if isCurrentlyRecording?() == true {
-            showSuggestionBanner = false
-            statusSummary = "Đang ghi âm cuộc họp (tạm dừng dò tự động)"
             return
         }
 
