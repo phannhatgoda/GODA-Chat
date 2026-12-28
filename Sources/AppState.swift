@@ -46,6 +46,7 @@ final class AppState: ObservableObject {
     private var sleepTimer: Timer?
     private var scheduleTimer: Timer?
     private var autoCaptureTimer: Timer?
+    private var badgePollTimer: Timer?
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -284,6 +285,10 @@ final class AppState: ObservableObject {
             NotificationManager.shared.updateDockBadge(total: self.config.showDockBadge ? total : 0)
         }
 
+        pool.onFaviconChanged = { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+
         pool.onDownloadStarted = { [weak self] record in
             self?.downloads.insert(record, at: 0)
         }
@@ -450,6 +455,12 @@ final class AppState: ObservableObject {
                 let session = self.pool.session(for: acc)
                 let msgs = await session.extractCurrentMessages()
                 DatabaseStore.shared.saveMessages(msgs)
+            }
+        }
+
+        badgePollTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pool.pollAwakeBadges()
             }
         }
     }

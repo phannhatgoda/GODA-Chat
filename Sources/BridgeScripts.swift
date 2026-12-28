@@ -250,6 +250,137 @@ enum BridgeScripts {
             return 0;
           };
 
+          const isRedBadgeColor = (bg) => {
+            if (!bg) return false;
+            const m = bg.match(/rgba?\\((\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i);
+            if (!m) return false;
+            const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
+            return r >= 165 && g <= 95 && b <= 95;
+          };
+
+          const hasRedBg = (el) => {
+            let cur = el;
+            for (let depth = 0; depth < 3 && cur; depth++) {
+              try {
+                if (isRedBadgeColor(getComputedStyle(cur).backgroundColor)) return true;
+              } catch (_) {}
+              cur = cur.parentElement;
+            }
+            return false;
+          };
+
+          const parseZaloUnread = (title) => {
+            const tm = title.match(/[\\(\\[](\\d+\\+?)[\\)\\]]/);
+            let count = tm ? (parseInt(tm[1], 10) || 0) : 0;
+
+            // 0) Check #favico href ONLY as a numeric unread hint if Zalo encodes noti count in URL (never used as icon image!)
+            const favEl = document.getElementById('favico') || document.querySelector('link[rel*="icon" i]');
+            const favHref = (favEl?.getAttribute('href') || '').trim();
+            const favNum = favHref.match(/(?:favicon|noti|badge)[_-](\\d{1,2})\\.(?:png|ico|svg)/i);
+            if (favNum) count = Math.max(count, parseInt(favNum[1], 10) || 0);
+
+            // 1) Check Zalo left blue navigation rail (top Messages tab badge: x < 85, y in 40..240)
+            let railBadge = 0;
+            const railSelectors = '[data-id="div_Main_TabMsg"] *, [data-translate-title*="Tin nhắn" i] *, .leftbar-tab *, #main-tab *, [class*="badge" i], [class*="unread" i], [class*="noti" i], i[class*="fa-num-"], i[class*="fa-"]';
+            document.querySelectorAll(railSelectors).forEach(el => {
+              const cls = typeof el.className === 'string' ? el.className : '';
+              const numCls = cls.match(/fa-num-(\\d+)/i) || cls.match(/fa-(\\d+)[_-]?plus/i);
+              const r = el.getBoundingClientRect();
+
+              if (numCls && ((r.width > 0 && r.left < 85 && r.top >= 35 && r.top <= 240) || el.closest('[data-id="div_Main_TabMsg"], .leftbar-tab'))) {
+                railBadge = Math.max(railBadge, parseInt(numCls[1], 10) || 0);
+                return;
+              }
+              if (r.width > 0 && r.height > 0 && r.left < 85 && r.top >= 35 && r.top <= 240 && el.children.length === 0) {
+                const txt = (el.textContent || '').trim();
+                if (/^\\d{1,3}\\+?$/.test(txt) && hasRedBg(el)) {
+                  railBadge = Math.max(railBadge, parseInt(txt, 10) || 0);
+                }
+              }
+            });
+            if (railBadge > count) count = railBadge;
+
+            // 2) Fallback: sum bright-RED unread circles in conversation list (x: 60..560)
+            //    Strictly require RED background so white/grey group member counts (e.g. "5") are NEVER counted!
+            if (count === 0) {
+              let convSum = 0;
+              document.querySelectorAll('div, span, i').forEach(el => {
+                if (el.children.length > 0) return;
+                const txt = (el.textContent || '').trim();
+                if (!/^\\d{1,2}\\+?$/.test(txt) && txt !== 'N') return;
+                const r = el.getBoundingClientRect();
+                if (r.left < 60 || r.left > 560 || r.top < 70 || r.width < 11 || r.width > 38 || r.height < 11 || r.height > 30) return;
+                if (hasRedBg(el)) {
+                  const n = txt === 'N' ? 1 : (parseInt(txt, 10) || 1);
+                  if (n > 0 && n < 200) convSum += n;
+                }
+              });
+              if (convSum > count) count = convSum;
+            }
+            return count;
+          };
+
+          const parseOutlookUnread = (title) => {
+            const tm = title.match(/[\\(\\[](\\d+\\+?)[\\)\\]]/) || title.match(/(\\d+)\\s*(?:mục\\s+|thư\\s+|items?\\s+)?(?:chưa đọc|unread)/i);
+            let maxN = tm ? (parseInt(tm[1], 10) || 0) : 0;
+
+            const isInboxLabel = (s) => /(?:^|\\b)(?:hộp thư đến|inbox)(?:\\b|$)/i.test(s || '');
+
+            // 1) Inspect Inbox / Hộp thư đến folder treeitem directly (case-insensitive, supports "3 mục chưa đọc" / "3 thư chưa đọc" / "3 unread items"!)
+            const candidateNodes = new Set(
+              document.querySelectorAll(
+                '[data-folder-name="inbox" i], [role="treeitem"][title*="Hộp thư đến" i], [role="treeitem"][title*="Inbox" i], [role="treeitem"][aria-label*="Hộp thư đến" i], [role="treeitem"][aria-label*="Inbox" i]'
+              )
+            );
+            document.querySelectorAll('[role="treeitem"]').forEach(node => {
+              const txt = (node.textContent || '').trim();
+              if (txt.length <= 80 && isInboxLabel(txt)) candidateNodes.add(node);
+            });
+
+            candidateNodes.forEach(node => {
+              const aria = (node.getAttribute('aria-label') || '') + ' ' + (node.getAttribute('title') || '');
+              const m1 = aria.match(/(\\d+)\\s*(?:mục\\s+|thư\\s+|tin\\s+|email\\s+|items?\\s+|messages?\\s+)?(?:chưa đọc|unread)/i)
+                || aria.match(/(?:chưa đọc|unread)\\D{0,12}(\\d+)/i);
+              if (m1) maxN = Math.max(maxN, parseInt(m1[1], 10) || 0);
+
+              // Also check plain numeric badge spans inside the Inbox treeitem row
+              node.querySelectorAll('span, div').forEach(ch => {
+                if (ch.children.length > 0) return;
+                const t = (ch.textContent || '').trim();
+                if (/^\\d{1,4}\\+?$/.test(t)) {
+                  const r = ch.getBoundingClientRect();
+                  if (r.width > 0 && r.height > 0) {
+                    maxN = Math.max(maxN, parseInt(t, 10) || 0);
+                  }
+                }
+              });
+            });
+
+            // 2) Fallback: aria-label unread markers in left folder pane
+            if (maxN === 0) {
+              document.querySelectorAll('[aria-label*="chưa đọc" i], [aria-label*="unread" i]').forEach(el => {
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.left > 360) return;
+                const holder = el.closest('[data-folder-name="inbox" i], [role="treeitem"], [aria-label*="Hộp thư đến" i], [aria-label*="Inbox" i]');
+                if (!holder) return;
+                const hText = (holder.getAttribute('aria-label') || '') + ' ' + (holder.textContent || '');
+                if (!isInboxLabel(hText)) return;
+                const txt = (el.textContent || el.getAttribute('aria-label') || '').trim();
+                const m = txt.match(/(\\d+)/);
+                if (m) maxN = Math.max(maxN, parseInt(m[1], 10) || 0);
+              });
+            }
+
+            // 3) Fallback when folder tree is collapsed: count visible unread email rows in Inbox list
+            if (maxN === 0) {
+              const unreadRows = document.querySelectorAll(
+                '[role="option"][aria-label*="chưa đọc" i], [role="option"][aria-label*="unread" i], [data-convid] [aria-label*="chưa đọc" i], [data-convid] [aria-label*="unread" i]'
+              );
+              if (unreadRows.length > 0) maxN = unreadRows.length;
+            }
+            return maxN;
+          };
+
           const parseBadge = () => {
             const title = document.title || '';
             const titleMatch = title.match(/[\\(\\[](\\d+\\+?)[\\)\\]]/);
@@ -259,24 +390,9 @@ enum BridgeScripts {
             if (ad === 'messenger') {
               count = parseMessengerUnread(title);
             } else if (ad === 'outlook') {
-              const unreadEls = document.querySelectorAll('[aria-label*="chưa đọc"], [aria-label*="unread"], span[title*="unread"]');
-              let maxN = count;
-              unreadEls.forEach(el => {
-                const txt = (el.textContent || el.getAttribute('aria-label') || '').trim();
-                const m = txt.match(/(\\d+)/);
-                if (m && (el.closest('[data-folder-name*="inbox" i]') || el.closest('[aria-label*="Hộp thư đến" i]') || el.closest('[aria-label*="Inbox" i]'))) {
-                  maxN = Math.max(maxN, parseInt(m[1], 10) || 0);
-                }
-              });
-              count = maxN;
+              count = parseOutlookUnread(title);
             } else if (ad === 'zalo') {
-              const badges = document.querySelectorAll('.leftbar-tab .badge, .tab-main .unread-dot, .conv-item-unread, [data-id*="unread"]');
-              let total = 0;
-              badges.forEach(b => {
-                const n = parseInt((b.textContent || '').trim(), 10);
-                if (!Number.isNaN(n) && n > 0 && n < 1000) total += n;
-              });
-              if (total > count) count = total;
+              count = parseZaloUnread(title);
             } else if (ad === 'fptChat') {
               // FPT Chat has a separate red Bell/Notifications feed badge ("99+") on the left rail!
               // Strictly ignore the Bell/Notifications/Place/Todo/Calendar tabs so only REAL unread chats count!
@@ -364,22 +480,48 @@ enum BridgeScripts {
           };
 
           setInterval(() => { parseBadge(); }, 3500);
-          const titleEl = document.querySelector('title');
-          if (titleEl) {
-            new MutationObserver(checkBadge).observe(titleEl, { childList: true });
-          }
+          let headObserverAttached = false;
+          const attachTitleObserver = () => {
+            if (headObserverAttached) return;
+            const head = document.head || document.documentElement;
+            if (!head) return;
+            headObserverAttached = true;
+            new MutationObserver(() => { checkBadge(); }).observe(head, {
+              childList: true,
+              subtree: true,
+              characterData: true,
+              attributes: true,
+              attributeFilter: ['href']
+            });
+          };
+          document.addEventListener('DOMContentLoaded', () => {
+            attachTitleObserver();
+            setTimeout(parseBadge, 1200);
+          });
+          attachTitleObserver();
           window.addEventListener('load', () => {
+            attachTitleObserver();
             setTimeout(parseBadge, 1500);
           });
 
-          // 4) Dynamic favicon lookup
+          // 4) Clean static favicon lookup (NEVER use dynamic canvas data: URLs or badged favicons with baked giant numbers!)
           const reportFavicon = () => {
-            const link = document.querySelector('link[rel*="icon" i]');
-            if (link && link.href) {
-              post('godaFavicon', { url: link.href });
+            if (window.__GODA_ADAPTER__ === 'zalo') {
+              post('godaFavicon', { url: 'https://chat.zalo.me/favicon-96x96.v1.png' });
+              return;
+            }
+            const links = Array.from(document.querySelectorAll('link[rel*="icon" i]'));
+            for (const link of links) {
+              const href = (link.href || '').trim();
+              if (!href || href.startsWith('data:') || href.startsWith('blob:')) continue;
+              if (/(?:favicon|noti|icon)[_-]\\d{1,2}\\.(?:png|ico|svg)(?:$|[?#])|unread|badge/i.test(href)) continue;
+              post('godaFavicon', { url: href });
+              return;
             }
           };
-          window.addEventListener('load', () => setTimeout(reportFavicon, 2000));
+          window.addEventListener('load', () => setTimeout(reportFavicon, 1500));
+
+          window.__GODA_CHECK_BADGE__ = () => { parseBadge(); };
 
           window.__GODA_RESET_BADGE__ = () => {
             stableBadge = 0;

@@ -41,6 +41,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
 
     var onNotification: ((ChatAccount, String, String) -> Void)?
     var onBadgeChanged: ((UUID, Int) -> Void)?
+    var onFaviconChanged: ((UUID) -> Void)?
     var onDownloadStarted: ((DownloadRecord) -> Void)?
     var onDownloadFinished: ((UUID, URL, Bool) -> Void)?
     var openFilesAfterDownload: Bool = false
@@ -262,6 +263,23 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         return openedCount
     }
 
+    /// Rejects dynamic canvas `data:` / `blob:` favicons and badged favicon URLs (e.g. Zalo's `favicon_1.ico` with giant red numbers baked in!).
+    static func isCleanStaticFaviconURL(_ urlString: String, adapter: AdapterKind) -> Bool {
+        let lower = urlString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else { return false }
+        if lower.contains("unread") || lower.contains("badge") { return false }
+        if adapter == .zalo {
+            // Allow standard static Zalo favicon paths (favicon-96x96.png, favicon.ico), reject badged variants like favicon_1.ico / noti_2.png
+            if let regex = try? NSRegularExpression(pattern: #"(favicon|noti|icon)[_-]\d{1,2}\.(png|ico|svg)"#, options: .caseInsensitive) {
+                let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+                if regex.firstMatch(in: lower, range: range) != nil {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     // MARK: - WKScriptMessageHandler
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         switch message.name {
@@ -270,6 +288,8 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
             let title = (dict["title"] as? String) ?? ""
             let body = (dict["body"] as? String) ?? ""
             onNotification?(account, title, body)
+            // Immediately refresh badge count when a web notification arrives (never dispatch synthetic 'load'!)
+            webView.evaluateJavaScript("setTimeout(() => { window.__GODA_CHECK_BADGE__?.(); }, 350); setTimeout(() => { window.__GODA_CHECK_BADGE__?.(); }, 1800);")
 
         case "godaBadge":
             guard let dict = message.body as? [String: Any] else { return }
@@ -284,6 +304,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         case "godaFavicon":
             guard let dict = message.body as? [String: Any],
                   let urlStr = dict["url"] as? String,
+                  Self.isCleanStaticFaviconURL(urlStr, adapter: account.adapter),
                   urlStr != lastFaviconURL,
                   let url = URL(string: urlStr) else { return }
             lastFaviconURL = urlStr
@@ -291,6 +312,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
                 if let (data, _) = try? await URLSession.shared.data(from: url),
                    let img = NSImage(data: data) {
                     self.favicon = img
+                    self.onFaviconChanged?(self.accountID)
                 }
             }
 
@@ -472,6 +494,7 @@ final class WebViewPool: ObservableObject {
 
     var onNotification: ((ChatAccount, String, String) -> Void)?
     var onBadgeChanged: ((UUID, Int) -> Void)?
+    var onFaviconChanged: ((UUID) -> Void)?
     var onDownloadStarted: ((DownloadRecord) -> Void)?
     var onDownloadFinished: ((UUID, URL, Bool) -> Void)?
     var openFilesAfterDownload: Bool = false {
@@ -506,6 +529,7 @@ final class WebViewPool: ObservableObject {
         s.openFilesAfterDownload = openFilesAfterDownload
         s.onNotification = onNotification
         s.onBadgeChanged = onBadgeChanged
+        s.onFaviconChanged = onFaviconChanged
         s.onDownloadStarted = onDownloadStarted
         s.onDownloadFinished = onDownloadFinished
         sessions[account.id] = s
@@ -570,6 +594,14 @@ final class WebViewPool: ObservableObject {
 
     func awakeCount() -> Int {
         sessions.values.filter { !$0.isSleeping }.count
+    }
+
+    /// Actively nudges awake (including background/detached) WebViews to refresh their unread badge count
+    /// so macOS WebKit timer throttling on offscreen tabs never delays Zalo/Outlook/Messenger badges!
+    func pollAwakeBadges() {
+        for session in sessions.values where !session.isSleeping {
+            session.webView.evaluateJavaScript("window.__GODA_CHECK_BADGE__?.();")
+        }
     }
 
     func totalUnread() -> Int {
