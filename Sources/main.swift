@@ -24,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func handleRefreshStatusBar() {
+    @MainActor @objc private func handleRefreshStatusBar() {
         syncStatusBarItem()
     }
 
