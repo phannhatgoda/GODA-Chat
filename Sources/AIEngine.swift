@@ -92,7 +92,7 @@ enum AIEngine {
             return ["claude-sonnet-4-5", "claude-opus-4-5", "claude-3-5-haiku-latest"]
         case .openAIAPIKey:
             return ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"]
-        case .godaOpsToken:
+        case .godaOpsToken, .licenseKey, .trialStartTimestamp:
             return []
         }
     }
@@ -158,8 +158,8 @@ enum AIEngine {
             let models = arr.compactMap { $0["id"] as? String }.sorted()
             return (true, models.isEmpty ? defaultModels(for: keyType) : models, "Key hợp lệ — đã tải \(models.count) model Claude.")
 
-        case .godaOpsToken:
-            return (true, [], "Đã lưu token.")
+        case .godaOpsToken, .licenseKey, .trialStartTimestamp:
+            return (true, [], "Đã lưu.")
         }
     }
 
