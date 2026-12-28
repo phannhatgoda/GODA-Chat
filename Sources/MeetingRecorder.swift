@@ -38,6 +38,8 @@ private final class MeetingWavMixer: @unchecked Sendable {
     private var lastSysLevel: Float = 0
     private var micEMA: Float = 0
     private var sysEMA: Float = 0
+    private var micWindowEnergy: Double = 0
+    private var sysWindowEnergy: Double = 0
     private var lastSpeaker: String = "Bạn"
 
     /// Called OUTSIDE `lock` with clean mixed 16 kHz mono Float32 samples + dominant speaker ("Bạn" / "Người bên kia").
@@ -61,7 +63,44 @@ private final class MeetingWavMixer: @unchecked Sendable {
         lastSysLevel = 0
         micEMA = 0
         sysEMA = 0
+        micWindowEnergy = 0
+        sysWindowEnergy = 0
         lastSpeaker = "Bạn"
+    }
+
+    /// Consumes accumulated Mic vs System energy over the current utterance window and resets for the next bubble.
+    /// Much more accurate than instant RMS — immune to short breaths, pauses, or tiny line echoes!
+    func consumeUtteranceSpeaker() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sysEnabled else { return "Bạn" }
+        let m = micWindowEnergy
+        let s = sysWindowEnergy
+        micWindowEnergy = 0
+        sysWindowEnergy = 0
+
+        // System audio (digital PCM) tends to be ~20-35% louder than room mic acoustics
+        if s > 0.0005 || m > 0.0005 {
+            if s > m * 1.35 {
+                lastSpeaker = "Người bên kia"
+            } else if m > s * 0.90 {
+                lastSpeaker = "Bạn"
+            }
+        }
+        return lastSpeaker
+    }
+
+    func peekUtteranceSpeaker() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sysEnabled else { return "Bạn" }
+        if sysWindowEnergy > micWindowEnergy * 1.40 && sysWindowEnergy > 0.0008 {
+            return "Người bên kia"
+        }
+        if micWindowEnergy > sysWindowEnergy * 0.95 && micWindowEnergy > 0.0008 {
+            return "Bạn"
+        }
+        return lastSpeaker
     }
 
     func disableSystemAudioMixing() {
@@ -96,9 +135,9 @@ private final class MeetingWavMixer: @unchecked Sendable {
 
     private func dominantSpeakerLocked() -> String {
         guard sysEnabled else { return "Bạn" }
-        if sysEMA > micEMA * 1.15 && sysEMA > 0.012 {
+        if sysEMA > micEMA * 1.35 && sysEMA > 0.018 {
             lastSpeaker = "Người bên kia"
-        } else if micEMA > 0.012 {
+        } else if micEMA > 0.014 {
             lastSpeaker = "Bạn"
         }
         return lastSpeaker
@@ -116,7 +155,10 @@ private final class MeetingWavMixer: @unchecked Sendable {
         }
         let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &micFracPos)
         let rms = Self.computeRMS(resampled)
-        micEMA = micEMA * 0.65 + rms * 0.35
+        micEMA = micEMA * 0.72 + rms * 0.28
+        if rms > 0.012 {
+            micWindowEnergy += Double(rms * rms) * Double(resampled.count)
+        }
         lastMicLevel = max(lastMicLevel, Self.rmsToBar(rms))
         micFIFO.append(contentsOf: resampled)
         emitted = flushAvailableLocked()
@@ -141,7 +183,10 @@ private final class MeetingWavMixer: @unchecked Sendable {
         sysEnabled = true
         let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &sysFracPos)
         let rms = Self.computeRMS(resampled)
-        sysEMA = sysEMA * 0.65 + rms * 0.35
+        sysEMA = sysEMA * 0.72 + rms * 0.28
+        if rms > 0.018 {
+            sysWindowEnergy += Double(rms * rms) * Double(resampled.count)
+        }
         lastSysLevel = max(lastSysLevel, Self.rmsToBar(rms))
         sysFIFO.append(contentsOf: resampled)
         emitted = flushAvailableLocked()
@@ -711,6 +756,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechToken: UUID = UUID()
     private var committedPrefixLength: Int = 0
+    private var lastFullSpeechText: String = ""
     private var activeSegmentID: UUID?
     private var activeSegmentSpeaker: String = "Bạn"
     private var lastSpeechUpdateAt: Date = .distantPast
@@ -841,6 +887,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.liveTranscript = ""
         self.segments = []
         self.committedPrefixLength = 0
+        self.lastFullSpeechText = ""
         self.activeSegmentID = nil
         self.activeSegmentSpeaker = "Bạn"
         self.lastSpeechUpdateAt = .distantPast
@@ -933,8 +980,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 guard let self, self.isRecording else { return }
                 self.elapsedSeconds += 0.25
                 self.audioLevel = self.wavMixer.consumePeakLevel()
-                if let aid = self.activeSegmentID, Date().timeIntervalSince(self.lastSpeechUpdateAt) > 4.0 {
-                    self.settleLiveSegment(id: aid)
+                if let aid = self.activeSegmentID, Date().timeIntervalSince(self.lastSpeechUpdateAt) > 3.5 {
+                    self.settleLiveSegment(id: aid, finalizedSpeaker: self.wavMixer.consumeUtteranceSpeaker())
+                    // CRITICAL: advance committedPrefixLength so Apple Speech's next partial result NEVER duplicates settled text!
+                    self.committedPrefixLength = max(self.committedPrefixLength, self.lastFullSpeechText.count)
                     self.activeSegmentID = nil
                 }
                 if enableLiveSpeech && !self.gotAnyResult && !self.speechStatusLine.contains("Lỗi") {
@@ -950,7 +999,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         speechToken = token
         recognitionTask?.cancel()
         committedPrefixLength = 0
-        if let oldID = activeSegmentID { settleLiveSegment(id: oldID) }
+        lastFullSpeechText = ""
+        if let oldID = activeSegmentID {
+            settleLiveSegment(id: oldID, finalizedSpeaker: wavMixer.consumeUtteranceSpeaker())
+        }
         activeSegmentID = nil
 
         let req = SFSpeechAudioBufferRecognitionRequest()
@@ -973,7 +1025,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         self.retryCount = 0
                         self.lastSpeechUpdateAt = Date()
                         self.speechStatusLine = "Nhận dạng trực tiếp: Đang chạy (Bạn + Người kia)"
-                        let spk = self.wavMixer.currentSpeaker()
+                        let spk = self.wavMixer.peekUtteranceSpeaker()
                         self.updateRealtimeSegments(speaker: spk, from: full, isFinal: result.isFinal)
                         self.liveTranscript = self.formattedTranscript()
                     }
@@ -1012,12 +1064,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
     }
 
-    private func settleLiveSegment(id: UUID) {
+    private func settleLiveSegment(id: UUID, finalizedSpeaker: String? = nil) {
         if let idx = segments.firstIndex(where: { $0.id == id }) {
             let old = segments[idx]
             segments[idx] = TranscriptSegment(
                 id: old.id,
-                speaker: old.speaker,
+                speaker: finalizedSpeaker ?? old.speaker,
                 timestampText: old.timestampText,
                 text: old.text,
                 isLive: false
@@ -1057,23 +1109,30 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private func updateRealtimeSegments(speaker: String, from fullText: String, isFinal: Bool) {
         let trimmed = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        lastFullSpeechText = trimmed
 
-        // If the dominant speaker switched (and we already have words in the live bubble), commit and start a new bubble!
-        if let activeID = activeSegmentID, activeSegmentSpeaker != speaker,
-           let idx = segments.firstIndex(where: { $0.id == activeID }),
-           segments[idx].text.count >= 8 {
-            settleLiveSegment(id: activeID)
-            committedPrefixLength = max(committedPrefixLength, min(trimmed.count, committedPrefixLength + segments[idx].text.count))
-            activeSegmentID = nil
+        // Guard against Apple Speech shortening a revised string slightly
+        if committedPrefixLength > trimmed.count {
+            committedPrefixLength = trimmed.count
+            return
         }
 
-        let safeOffset = min(committedPrefixLength, trimmed.count)
-        let tailStart = trimmed.index(trimmed.startIndex, offsetBy: safeOffset)
+        let tailStart = trimmed.index(trimmed.startIndex, offsetBy: committedPrefixLength)
         let chunk = String(trimmed[tailStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chunk.isEmpty else { return }
 
         if let activeID = activeSegmentID, let idx = segments.firstIndex(where: { $0.id == activeID }) {
-            segments[idx].text = chunk
+            // Update bubble text smoothly AND refine speaker label using integrated utterance energy (NO mid-word splitting!)
+            let refinedSpeaker = speaker
+            let old = segments[idx]
+            segments[idx] = TranscriptSegment(
+                id: old.id,
+                speaker: refinedSpeaker,
+                timestampText: old.timestampText,
+                text: chunk,
+                isLive: !isFinal
+            )
+            activeSegmentSpeaker = refinedSpeaker
         } else {
             activeSegmentSpeaker = speaker
             let newSeg = TranscriptSegment(
@@ -1088,12 +1147,36 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
 
         let endsSentence = chunk.hasSuffix(".") || chunk.hasSuffix("?") || chunk.hasSuffix("!")
-        if isFinal || chunk.count >= 135 || (endsSentence && chunk.count >= 45) {
+        let shouldSplitLong = chunk.count >= 160 && chunk.contains(" ")
+
+        if isFinal || (endsSentence && chunk.count >= 35) {
             if let activeID = activeSegmentID {
-                settleLiveSegment(id: activeID)
+                let winner = wavMixer.consumeUtteranceSpeaker()
+                settleLiveSegment(id: activeID, finalizedSpeaker: winner)
             }
             committedPrefixLength = trimmed.count
             activeSegmentID = nil
+        } else if shouldSplitLong {
+            // ALWAYS split cleanly at the LAST whitespace word boundary — NEVER chop a word in half!
+            if let lastSpace = chunk.lastIndex(of: " "),
+               lastSpace > chunk.index(chunk.startIndex, offsetBy: min(80, chunk.count - 1)) {
+                let head = String(chunk[..<lastSpace]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let winner = wavMixer.consumeUtteranceSpeaker()
+                if let activeID = activeSegmentID, let idx = segments.firstIndex(where: { $0.id == activeID }) {
+                    let old = segments[idx]
+                    segments[idx] = TranscriptSegment(
+                        id: old.id,
+                        speaker: winner,
+                        timestampText: old.timestampText,
+                        text: head,
+                        isLive: false
+                    )
+                }
+                // Advance offset strictly past head + trailing whitespace inside `trimmed`
+                let rawHeadCount = chunk.distance(from: chunk.startIndex, to: lastSpace) + 1
+                committedPrefixLength = min(trimmed.count, committedPrefixLength + rawHeadCount)
+                activeSegmentID = nil
+            }
         }
     }
 

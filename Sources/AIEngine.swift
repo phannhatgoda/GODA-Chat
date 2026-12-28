@@ -485,19 +485,20 @@ enum AIEngine {
 
         let systemPrompt = """
         Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & GODA OPS).
-        Hãy đọc transcript cuộc họp tiếng Việt dưới đây và soạn **Biên bản cuộc họp hoàn chỉnh, rõ ràng, dễ hành động**.
+        Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối và soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
+        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "2 không 17" / "2.027" -> "2027").
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
         {
-          "summary": "Tóm tắt điều hành 2-4 câu súc tích",
-          "discussions": ["Nội dung thảo luận chính 1", "Nội dung 2"],
-          "decisions": ["Quyết định đã chốt 1", "Quyết định 2"],
+          "summary": "Tóm tắt điều hành 2-4 câu súc tích bao quát tất cả chủ đề chính",
+          "discussions": ["Chủ đề/nội dung thảo luận chính 1 (đủ chi tiết & số liệu)", "Chủ đề 2", "Chủ đề 3"],
+          "decisions": ["Quyết định đã chốt 1 (để mảng rỗng [] nếu chỉ trao đổi/chưa chốt)"],
           "actionItems": [
-            { "task": "Việc cần làm ngắn gọn bắt đầu bằng động từ", "owner": "Tên người phụ trách", "dueDate": "YYYY-MM-DD hoặc null", "priority": "high|medium|low" }
+            { "task": "Việc cần làm cụ thể bắt đầu bằng động từ", "owner": "Tên người phụ trách", "dueDate": "YYYY-MM-DD hoặc null", "priority": "high|medium|low" }
           ],
-          "risks": ["Rủi ro hoặc điểm cần lưu ý"],
-          "nextSteps": ["Bước tiếp theo"]
+          "risks": ["Rủi ro hoặc điểm cần lưu ý thực sự được nhắc tới"],
+          "nextSteps": ["Bước tiếp theo cụ thể nếu có"]
         }
         Chỉ dùng thông tin có trong transcript, KHÔNG bịa đặt. Viết tiếng Việt chuẩn, chuyên nghiệp.
         """
