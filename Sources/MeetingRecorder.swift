@@ -538,139 +538,258 @@ final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 }
 
-// MARK: - Input-only Mic Capture via AVCaptureSession
+// MARK: - Hardware-native Mic Capture via AVAudioEngine (supports shared Bluetooth HFP 16kHz + auto-recovery!)
 
-private final class MicCaptureDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+private final class MicEngineCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
+    private var defaultInputListener: AudioObjectPropertyListenerBlock?
+    private var restartWorkItem: DispatchWorkItem?
+    private var wantRunning: Bool = false
+    private var lastFrameAt: Date = .distantPast
     private let mixer: MeetingWavMixer
-    init(mixer: MeetingWavMixer) {
+    private let explicitDeviceUID: String?
+
+    init(mixer: MeetingWavMixer, deviceUID: String?) {
         self.mixer = mixer
-        super.init()
+        if let uid = deviceUID, !uid.isEmpty {
+            self.explicitDeviceUID = uid
+        } else {
+            self.explicitDeviceUID = nil
+        }
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer),
-              let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return }
-        let asbd = asbdPtr.pointee
-        let sr = asbd.mSampleRate
-        let channels = max(1, Int(asbd.mChannelsPerFrame))
-        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
-        let bits = Int(asbd.mBitsPerChannel)
-        guard sr > 0 else { return }
-
-        var blockBuffer: CMBlockBuffer?
-        var neededSize = 0
-        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: &neededSize,
-            bufferListOut: nil,
-            bufferListSize: 0,
-            blockBufferAllocator: nil,
-            blockBufferMemoryAllocator: nil,
-            flags: 0,
-            blockBufferOut: nil
-        )
-        guard neededSize > 0 else { return }
-
-        let rawMem = UnsafeMutableRawPointer.allocate(byteCount: neededSize, alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { rawMem.deallocate() }
-        let ablPtr = rawMem.bindMemory(to: AudioBufferList.self, capacity: 1)
-
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: ablPtr,
-            bufferListSize: neededSize,
-            blockBufferAllocator: nil,
-            blockBufferMemoryAllocator: nil,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            blockBufferOut: &blockBuffer
-        )
-        guard status == noErr else { return }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
-        if isFloat {
-            if isNonInterleaved {
-                guard let first = buffers.first, let d0 = first.mData else { return }
-                let frames = Int(first.mDataByteSize) / MemoryLayout<Float>.size
-                guard frames > 0 else { return }
-                if buffers.count == 1 {
-                    mixer.appendMic(d0.assumingMemoryBound(to: Float.self), count: frames, inputSampleRate: sr)
-                } else {
-                    var mono = [Float](repeating: 0, count: frames)
-                    let scale = 1.0 / Float(buffers.count)
-                    for b in buffers {
-                        guard let ptr = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                        let n = min(frames, Int(b.mDataByteSize) / MemoryLayout<Float>.size)
-                        for i in 0..<n { mono[i] += ptr[i] * scale }
-                    }
-                    mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
-                }
-            } else {
-                guard let first = buffers.first, let d0 = first.mData else { return }
-                let frames = (Int(first.mDataByteSize) / MemoryLayout<Float>.size) / channels
-                guard frames > 0 else { return }
-                let floats = d0.assumingMemoryBound(to: Float.self)
-                if channels == 1 {
-                    mixer.appendMic(floats, count: frames, inputSampleRate: sr)
-                } else {
-                    var mono = [Float](repeating: 0, count: frames)
-                    let scale = 1.0 / Float(channels)
-                    for i in 0..<frames {
-                        var sum: Float = 0
-                        for c in 0..<channels { sum += floats[i * channels + c] }
-                        mono[i] = sum * scale
-                    }
-                    mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
-                }
-            }
-        } else if bits == 16 {
-            guard let first = buffers.first, let d0 = first.mData else { return }
-            let i16 = d0.assumingMemoryBound(to: Int16.self)
-            let frames = isNonInterleaved
-                ? (Int(first.mDataByteSize) / MemoryLayout<Int16>.size)
-                : ((Int(first.mDataByteSize) / MemoryLayout<Int16>.size) / channels)
-            guard frames > 0 else { return }
-            var mono = [Float](repeating: 0, count: frames)
-            if isNonInterleaved {
-                let scale = 1.0 / (32768.0 * Float(buffers.count))
-                for b in buffers {
-                    guard let ptr = b.mData?.assumingMemoryBound(to: Int16.self) else { continue }
-                    let n = min(frames, Int(b.mDataByteSize) / MemoryLayout<Int16>.size)
-                    for i in 0..<n { mono[i] += Float(ptr[i]) * scale }
-                }
-            } else {
-                let scale = 1.0 / (32768.0 * Float(channels))
-                for i in 0..<frames {
-                    var sum: Float = 0
-                    for c in 0..<channels { sum += Float(i16[i * channels + c]) }
-                    mono[i] = sum * scale
-                }
-            }
-            mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
-        } else if bits == 32 {
-            guard let first = buffers.first, let d0 = first.mData else { return }
-            let i32 = d0.assumingMemoryBound(to: Int32.self)
-            let frames = (Int(first.mDataByteSize) / MemoryLayout<Int32>.size) / (isNonInterleaved ? 1 : channels)
-            guard frames > 0 else { return }
-            var mono = [Float](repeating: 0, count: frames)
-            let scale = 1.0 / (2147483648.0 * Float(isNonInterleaved ? max(1, buffers.count) : channels))
-            if isNonInterleaved {
-                for b in buffers {
-                    guard let ptr = b.mData?.assumingMemoryBound(to: Int32.self) else { continue }
-                    let n = min(frames, Int(b.mDataByteSize) / MemoryLayout<Int32>.size)
-                    for i in 0..<n { mono[i] += Float(ptr[i]) * scale }
-                }
-            } else {
-                for i in 0..<frames {
-                    var sum: Float = 0
-                    for c in 0..<channels { sum += Float(i32[i * channels + c]) }
-                    mono[i] = sum * scale
-                }
-            }
-            mono.withUnsafeBufferPointer { if let base = $0.baseAddress { mixer.appendMic(base, count: frames, inputSampleRate: sr) } }
+    func start() throws {
+        lock.lock()
+        wantRunning = true
+        lock.unlock()
+        if explicitDeviceUID == nil {
+            installDefaultInputListener()
         }
+        try startEngineInternal()
+    }
+
+    private static func audioDeviceID(forUID uid: String) -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var sz: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz) == noErr,
+              sz > 0 else { return AudioDeviceID(kAudioObjectUnknown) }
+        var devs = [AudioDeviceID](repeating: AudioDeviceID(kAudioObjectUnknown), count: Int(sz) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &devs) == noErr else {
+            return AudioDeviceID(kAudioObjectUnknown)
+        }
+        var uidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for dev in devs where dev != AudioDeviceID(kAudioObjectUnknown) {
+            var cfStr: Unmanaged<CFString>?
+            var uSz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            if AudioObjectGetPropertyData(dev, &uidAddr, 0, nil, &uSz, &cfStr) == noErr,
+               let devUID = cfStr?.takeRetainedValue() as String?,
+               devUID == uid {
+                return dev
+            }
+        }
+        return AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private func startEngineInternal() throws {
+        stopEngineOnly()
+
+        let eng = AVAudioEngine()
+        let input = eng.inputNode
+
+        if let uid = explicitDeviceUID {
+            var devID = Self.audioDeviceID(forUID: uid)
+            if devID != AudioDeviceID(kAudioObjectUnknown), let audioUnit = input.audioUnit {
+                _ = AudioUnitSetProperty(
+                    audioUnit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &devID,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+            }
+        }
+
+        let hwFmt = input.inputFormat(forBus: 0)
+        guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0 else {
+            throw NSError(domain: "GODAMiT", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Không tìm thấy Micro đầu vào hợp lệ (kiểm tra Cài đặt hệ thống › Âm thanh)."
+            ])
+        }
+
+        // CRITICAL: format: nil delivers the exact native hardware format (e.g. 16kHz 1ch for Buds3 FE HFP)
+        // with ZERO forced sample-rate conversion or Bluetooth profile conflicts!
+        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+            guard let self else { return }
+            let frames = Int(buffer.frameLength)
+            guard frames > 0 else { return }
+            let sr = buffer.format.sampleRate
+            guard sr > 0 else { return }
+            let chCount = max(1, Int(buffer.format.channelCount))
+
+            self.lock.lock()
+            self.lastFrameAt = Date()
+            self.lock.unlock()
+
+            if let floatChannels = buffer.floatChannelData {
+                if chCount == 1 {
+                    self.mixer.appendMic(floatChannels[0], count: frames, inputSampleRate: sr)
+                } else {
+                    var mono = [Float](repeating: 0, count: frames)
+                    let scale = 1.0 / Float(chCount)
+                    for c in 0..<chCount {
+                        let ptr = floatChannels[c]
+                        for i in 0..<frames { mono[i] += ptr[i] * scale }
+                    }
+                    mono.withUnsafeBufferPointer { bp in
+                        if let base = bp.baseAddress {
+                            self.mixer.appendMic(base, count: frames, inputSampleRate: sr)
+                        }
+                    }
+                }
+            } else if let i16Channels = buffer.int16ChannelData {
+                var mono = [Float](repeating: 0, count: frames)
+                let scale = 1.0 / (32768.0 * Float(chCount))
+                for c in 0..<chCount {
+                    let ptr = i16Channels[c]
+                    for i in 0..<frames { mono[i] += Float(ptr[i]) * scale }
+                }
+                mono.withUnsafeBufferPointer { bp in
+                    if let base = bp.baseAddress {
+                        self.mixer.appendMic(base, count: frames, inputSampleRate: sr)
+                    }
+                }
+            } else if let i32Channels = buffer.int32ChannelData {
+                var mono = [Float](repeating: 0, count: frames)
+                let scale = 1.0 / (2147483648.0 * Float(chCount))
+                for c in 0..<chCount {
+                    let ptr = i32Channels[c]
+                    for i in 0..<frames { mono[i] += Float(ptr[i]) * scale }
+                }
+                mono.withUnsafeBufferPointer { bp in
+                    if let base = bp.baseAddress {
+                        self.mixer.appendMic(base, count: frames, inputSampleRate: sr)
+                    }
+                }
+            }
+        }
+
+        let obs = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleRestart(delay: 0.45)
+        }
+
+        eng.prepare()
+        try eng.start()
+
+        lock.lock()
+        self.engine = eng
+        self.configObserver = obs
+        self.lastFrameAt = Date()
+        lock.unlock()
+    }
+
+    func checkHealthAndRecoverIfNeeded() {
+        lock.lock()
+        let shouldRun = wantRunning
+        let running = engine?.isRunning ?? false
+        let stalled = Date().timeIntervalSince(lastFrameAt)
+        lock.unlock()
+        guard shouldRun else { return }
+        if !running || stalled > 3.5 {
+            scheduleRestart(delay: 0.25)
+        }
+    }
+
+    private func scheduleRestart(delay: TimeInterval) {
+        lock.lock()
+        guard wantRunning else {
+            lock.unlock()
+            return
+        }
+        restartWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillWant = self.wantRunning
+            self.lock.unlock()
+            guard stillWant else { return }
+            try? self.startEngineInternal()
+        }
+        restartWorkItem = item
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func installDefaultInputListener() {
+        lock.lock()
+        let already = defaultInputListener != nil
+        lock.unlock()
+        guard !already else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRestart(delay: 0.5)
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .userInitiated), block) == noErr {
+            lock.lock()
+            defaultInputListener = block
+            lock.unlock()
+        }
+    }
+
+    private func removeDefaultInputListener() {
+        lock.lock()
+        let block = defaultInputListener
+        defaultInputListener = nil
+        lock.unlock()
+        guard let block else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .userInitiated), block)
+    }
+
+    private func stopEngineOnly() {
+        lock.lock()
+        let eng = engine
+        let obs = configObserver
+        engine = nil
+        configObserver = nil
+        lock.unlock()
+        if let obs { NotificationCenter.default.removeObserver(obs) }
+        if let eng {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        wantRunning = false
+        restartWorkItem?.cancel()
+        restartWorkItem = nil
+        lock.unlock()
+        removeDefaultInputListener()
+        stopEngineOnly()
     }
 }
 
@@ -688,15 +807,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var statusText: String = "Sẵn sàng ghi âm cuộc họp"
     @Published var lastAudioURL: URL?
 
-    // Audio source controls (fixes Bluetooth HFP dinosaur distortion!)
+    // Audio source controls — defaults to shared system/Bluetooth headset mic via AVAudioEngine (format: nil)
+    // so users can stand up & walk away wearing Buds3 FE / AirPods while recording BOTH sides clearly!
     @Published var availableInputs: [AudioInputOption] = []
     @Published var selectedInputUID: String = ""
-    @Published var autoAvoidBluetoothMic: Bool = true
+    @Published var autoAvoidBluetoothMic: Bool = false
     @Published var activeMicLabel: String = ""
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
-    @Published var preferCoreAudioTap: Bool = false // Safe default: ScreenCaptureKit 16kHz mono (proven 0 roar on Buds3 FE!); CoreAudio Tap is auto-skipped on Bluetooth!
-    @Published var protectBluetoothHFP: Bool = true
+    @Published var preferCoreAudioTap: Bool = false // Safe default: ScreenCaptureKit 16kHz mono; CoreAudio Tap is auto-skipped on Bluetooth!
+    @Published var protectBluetoothHFP: Bool = false
     @Published var bluetoothHFPBlockedNotice: String? = nil
     @Published var autoStopWhenCallEnds: Bool = true
     @Published var autoRefineDualTrack: Bool = true
@@ -727,9 +847,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var isSwitchingSystemCapture: Bool = false
     private let wavMixer = MeetingWavMixer()
     private let speechFeeder = SingleSpeechFeeder()
-    private var captureSession: AVCaptureSession?
-    private var micDelegate: MicCaptureDelegate?
-    private let micQueue = DispatchQueue(label: "com.goda.chat.miccapture")
+    private var micCapture: MicEngineCapture?
     private var systemGrabber: SystemAudioGrabber?
     private var processTapCapture: Any? // CoreAudioProcessTapCapture (macOS 14.2+)
     private let speakerReader = ActiveSpeakerReader.shared
@@ -785,7 +903,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             position: .unspecified
         )
         var options: [AudioInputOption] = [
-            AudioInputOption(id: "", name: "Tự động (bảo vệ tai nghe BT)", isBluetooth: false, isBuiltIn: false)
+            AudioInputOption(id: "", name: "Tự động (dùng chung Mic hệ thống / tai nghe)", isBluetooth: false, isBuiltIn: false)
         ]
         for dev in disc.devices {
             let bt = Self.isDeviceBluetooth(uniqueID: dev.uniqueID)
@@ -859,8 +977,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.activeMicLabel = micDevice.localizedName
 
         do {
-            // Mild 1.8x boost when recording via desk MacBook mic (auto-bypassing BT headset) so user's voice stays loud & clear!
-            let micGain: Float = resolved.bypassedBluetoothName != nil ? 1.8 : 1.0
+            // Mild boost: 1.8x for desk MacBook mic bypass, 1.2x for Bluetooth HFP headset mic so user's voice stays crisp!
+            let isUsingBTMic = Self.isDeviceBluetooth(uniqueID: micDevice.uniqueID)
+            let micGain: Float = resolved.bypassedBluetoothName != nil ? 1.8 : (isUsingBTMic ? 1.2 : 1.0)
             try wavMixer.startFile(at: outURL, micURL: micTrackURL, sysURL: sysTrackURL, mixSystemAudio: captureSystemAudio, micGain: micGain)
             self.lastAudioURL = outURL
             self.lastMicTrackURL = micTrackURL
@@ -890,31 +1009,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
             feeder.feed(floatSamples: samples)
         }
 
-        // 1) Start input-only AVCaptureSession
-        let session = AVCaptureSession()
+        // 1) Start hardware-native AVAudioEngine mic capture (format: nil -> exact 16kHz 1ch on Buds3 FE HFP, auto-recovers on route change!)
+        let explicitUID: String? = (selectedInputUID.isEmpty && resolved.bypassedBluetoothName == nil) ? nil : micDevice.uniqueID
+        let micEng = MicEngineCapture(mixer: wavMixer, deviceUID: explicitUID)
         do {
-            let input = try AVCaptureDeviceInput(device: micDevice)
-            guard session.canAddInput(input) else {
-                statusText = "Không gắn được Micro \"\(micDevice.localizedName)\"."
-                isRecording = false
-                wavMixer.finish()
-                return
-            }
-            session.addInput(input)
-
-            let output = AVCaptureAudioDataOutput()
-            let delegate = MicCaptureDelegate(mixer: wavMixer)
-            output.setSampleBufferDelegate(delegate, queue: micQueue)
-            guard session.canAddOutput(output) else {
-                statusText = "Không khởi tạo được luồng thu âm."
-                isRecording = false
-                wavMixer.finish()
-                return
-            }
-            session.addOutput(output)
-            self.micDelegate = delegate
-            self.captureSession = session
-            session.startRunning()
+            try micEng.start()
+            self.micCapture = micEng
         } catch {
             statusText = "Lỗi mở Micro: \(error.localizedDescription)"
             isRecording = false
@@ -966,6 +1066,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 self.audioLevel = self.wavMixer.consumePeakLevel()
                 self.hfpPollTick += 1
                 if self.hfpPollTick % 4 == 0 {
+                    self.micCapture?.checkHealthAndRecoverIfNeeded()
                     self.checkBluetoothHFPGuardTick()
                 }
                 if let aid = self.activeSegmentID, Date().timeIntervalSince(self.lastSpeechUpdateAt) > 3.5 {
@@ -1188,11 +1289,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
         timer = nil
         wavMixer.onMixed16k = nil
 
-        if let session = captureSession {
-            session.stopRunning()
-        }
-        captureSession = nil
-        micDelegate = nil
+        micCapture?.stop()
+        micCapture = nil
 
         speechFeeder.endAndClear()
         recognitionTask?.cancel()
@@ -1306,7 +1404,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     func stopRecording() -> (audioURL: URL?, duration: Double, liveText: String) {
-        guard isRecording || captureSession != nil || systemGrabber != nil || processTapCapture != nil else {
+        guard isRecording || micCapture != nil || systemGrabber != nil || processTapCapture != nil else {
             return (lastAudioURL, elapsedSeconds, formattedTranscript())
         }
         let dur = elapsedSeconds

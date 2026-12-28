@@ -615,11 +615,12 @@ struct MeetingsView: View {
                                 .disabled(recorder.isRecording)
                             }
 
-                            Toggle("Tự tránh Micro Bluetooth (chống méo tiếng)", isOn: $recorder.autoAvoidBluetoothMic)
+                            Toggle("Tự tránh Micro Bluetooth (chuyển sang Mic MacBook)", isOn: $recorder.autoAvoidBluetoothMic)
                                 .font(.caption)
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
                                 .disabled(recorder.isRecording)
+                                .help("Mặc định tắt để dùng chung Micro tai nghe Bluetooth (đi xa máy tính vẫn thu rõ giọng bạn). Bật nếu muốn ép dùng Micrô MacBook Air.")
 
                             Toggle("Thu cả tiếng người bên kia (System Audio)", isOn: $recorder.captureSystemAudio)
                                 .font(.caption)
@@ -627,11 +628,11 @@ struct MeetingsView: View {
                                 .controlSize(.mini)
                                 .disabled(recorder.isRecording)
 
-                            Toggle("Bảo vệ tai nghe BT HFP (chặn tiếng méo 6×)", isOn: $recorder.protectBluetoothHFP)
+                            Toggle("Tạm tắt thu loa khi BT HFP (chế độ dự phòng)", isOn: $recorder.protectBluetoothHFP)
                                 .font(.caption)
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
-                                .help("Khi Zalo/Teams đang mở Micro tai nghe Bluetooth (HFP), tự tạm ngừng thu loa để không làm méo giọng cuộc gọi và tự bật lại ngay khi bạn chuyển Micro trong Zalo sang Micrô MacBook Air.")
+                                .help("Mặc định tắt để thu đủ cả 2 phía cùng tai nghe Bluetooth (16kHz Mono). Chỉ bật nếu bạn gặp kẹt âm thanh Bluetooth trên macOS.")
 
                             Toggle("Ưu tiên CoreAudio Process Tap (cách ly app gọi)", isOn: $recorder.preferCoreAudioTap)
                                 .font(.caption)
@@ -749,37 +750,23 @@ struct MeetingsView: View {
                                     Image(systemName: "shield.checkmark.fill")
                                         .foregroundColor(.green)
                                         .font(.caption)
-                                    Text("Đã tự dùng **\(recorder.activeMicLabel)** để không làm bóp tiếng tai nghe **\(btName)**.")
+                                    Text("Đã chuyển sang **\(recorder.activeMicLabel)** (tránh Micro BT **\(btName)**).")
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                 }
                                 .padding(7)
                                 .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                            } else if recorder.isSelectedInputBluetooth && (!recorder.autoAvoidBluetoothMic || !recorder.selectedInputUID.isEmpty) {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundColor(.orange)
+                            } else if recorder.isSelectedInputBluetooth, let btName = recorder.systemDefaultBluetoothName {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "headphones")
+                                        .foregroundColor(GodaTheme.royalBlue)
                                         .font(.caption)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("Đang dùng Micro Bluetooth — để tránh biến dạng âm thanh cuộc gọi (Zalo/Meet), nên dùng Micro MacBook (vẫn nghe qua tai nghe bình thường).")
-                                            .font(.caption2)
-                                            .foregroundColor(.secondary)
-                                        if let builtIn = recorder.recommendedBuiltInMic, !recorder.isRecording {
-                                            Button("Chuyển sang \(builtIn.name)") {
-                                                recorder.selectedInputUID = builtIn.id
-                                            }
-                                            .controlSize(.mini)
-                                            .buttonStyle(.borderedProminent)
-                                            .tint(GodaTheme.royalBlue)
-                                        }
-                                    }
+                                    Text("Dùng chung Micro tai nghe **\(btName)** (16 kHz HFP + tự hồi phục — đứng xa máy vẫn thu rõ cả 2 phía).")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
                                 }
-                                .padding(8)
-                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                            } else if let btName = recorder.systemDefaultBluetoothName, let builtIn = recorder.recommendedBuiltInMic {
-                                Text("Sẵn sàng bảo vệ tai nghe **\(btName)**: khi ghi sẽ tự thu qua **\(builtIn.name)**.")
-                                    .font(.caption2)
-                                    .foregroundColor(.green)
+                                .padding(7)
+                                .background(GodaTheme.royalBlue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                             }
 
                             HStack(spacing: 6) {
