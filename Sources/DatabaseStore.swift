@@ -91,6 +91,12 @@ final class DatabaseStore {
                     payload_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_followups_due ON follow_ups(due_at ASC);
+
+                CREATE TABLE IF NOT EXISTS work_memory (
+                    key TEXT PRIMARY KEY,
+                    updated_at REAL NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
             """)
         }
     }
@@ -601,12 +607,43 @@ final class DatabaseStore {
         }
     }
 
+    func saveWorkMemory(_ profile: WorkMemoryProfile) {
+        queue.sync {
+            guard let db else { return }
+            guard let data = try? JSONEncoder().encode(profile),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            let sql = "INSERT OR REPLACE INTO work_memory (key, updated_at, payload_json) VALUES ('primary', ?, ?);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970)
+            sqlite3_bind_text(stmt, 2, json, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+    }
+
+    func loadWorkMemory() -> WorkMemoryProfile {
+        queue.sync {
+            guard let db else { return WorkMemoryProfile() }
+            let sql = "SELECT payload_json FROM work_memory WHERE key = 'primary' LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return WorkMemoryProfile() }
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_step(stmt) == SQLITE_ROW, let json = colString(stmt, 0),
+               let decoded = try? JSONDecoder().decode(WorkMemoryProfile.self, from: Data(json.utf8)) {
+                return decoded
+            }
+            return WorkMemoryProfile()
+        }
+    }
+
     func wipeAllLocalData() {
         queue.sync {
             exec("DELETE FROM captured_messages;")
             exec("DELETE FROM notifications;")
             exec("DELETE FROM digest_reports;")
             exec("DELETE FROM cloud_audit;")
+            exec("DELETE FROM work_memory;")
             exec("VACUUM;")
         }
     }

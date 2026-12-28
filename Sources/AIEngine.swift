@@ -1043,11 +1043,14 @@ enum AIEngine {
             ? ""
             : "\nGhi chú tay nhanh của người dùng (ƯU TIÊN CAO NHẤT — dùng làm khung trọng tâm & mở rộng bằng số liệu/chi tiết từ transcript):\n\(String(userNotesTrimmed.prefix(4000)))\n"
 
+        let memoryBlock = WorkIntelligenceEngine.buildMemoryContextPrompt(from: DatabaseStore.shared.loadWorkMemory())
+        let memorySection = memoryBlock.isEmpty ? "" : "\n\(memoryBlock)\n"
+
         let systemPrompt = """
         Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & Granola).
         Ngày diễn ra cuộc họp là **\(isoMeetingDate)** (\(dateFmt.string(from: meeting.meetingDate))).
         Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối\(userNotesTrimmed.isEmpty ? "" : " VÀ kết hợp chặt chẽ với ghi chú tay nhanh của người dùng") để soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
-        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "tích kịch" -> "ticket", "cấp quân bẩn quyền" -> "cấp phân quyền / bản quyền", "2 không 17" / "2.027" -> "2027").\(glossaryNote)
+        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "tích kịch" -> "ticket", "cấp quân bẩn quyền" -> "cấp phân quyền / bản quyền", "2 không 17" / "2.027" -> "2027").\(glossaryNote)\(memorySection)
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
@@ -1289,9 +1292,11 @@ enum AIEngine {
 
     private static func makeDigestSystemPrompt() -> String {
         let today = ISO8601DateFormatter().string(from: Date()).prefix(10)
+        let memoryBlock = WorkIntelligenceEngine.buildMemoryContextPrompt(from: DatabaseStore.shared.loadWorkMemory())
+        let memorySection = memoryBlock.isEmpty ? "" : "\n\(memoryBlock)\n"
         return """
         Bạn là trợ lý điều hành cao cấp (GODA AI) chuyên tóm tắt chat nhóm & email công việc tiếng Việt.
-        Hôm nay là \(today).
+        Hôm nay là \(today).\(memorySection)
 
         QUY TẮC PHÂN TÍCH SÂU (QUAN TRỌNG):
         1. **Phân biệt rõ vai trò người nhận Email/Tin nhắn:**
@@ -1361,6 +1366,43 @@ enum AIEngine {
     }
 
     // MARK: - Provider HTTP Clients
+    static func callOllamaPublic(endpoint: String, model: String, system: String, user: String, jsonMode: Bool) async -> (String?, String?) {
+        await callOllama(endpoint: endpoint, model: model, system: system, user: user, jsonMode: jsonMode)
+    }
+
+    static func callCloudProviderPublic(
+        provider: AIProviderMode,
+        settings: AISettings,
+        system: String,
+        user: String,
+        auditScope: String
+    ) async -> (text: String, engineUsed: String)? {
+        switch provider {
+        case .gemini:
+            let key = KeychainStore.load(.geminiAPIKey)
+            guard !key.isEmpty, let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: system, user: user) else { return nil }
+            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+            return (txt, "Google Gemini (\(settings.geminiModel))")
+        case .groq:
+            let key = KeychainStore.load(.groqAPIKey)
+            guard !key.isEmpty, let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: system, user: user) else { return nil }
+            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+            return (txt, "Groq (\(settings.groqModel))")
+        case .anthropic:
+            let key = KeychainStore.load(.anthropicAPIKey)
+            guard !key.isEmpty, let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: system, user: user) else { return nil }
+            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+            return (txt, "Claude (\(settings.anthropicModel))")
+        case .openAICompat:
+            let key = KeychainStore.load(.openAIAPIKey)
+            guard !key.isEmpty, let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: system, user: user) else { return nil }
+            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+            return (txt, "OpenAI (\(settings.openAIModel))")
+        default:
+            return nil
+        }
+    }
+
     private static func callOllama(endpoint: String, model: String, system: String, user: String, jsonMode: Bool) async -> (String?, String?) {
         let base = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)/api/chat") else { return (nil, "URL Ollama lỗi") }

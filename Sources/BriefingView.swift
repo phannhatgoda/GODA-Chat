@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 final class BriefingViewModel: ObservableObject {
+    @Published var workspaceTab: GodaAIWorkspaceTab = .dashboard
     @Published var lookbackHours: Int = 24
     @Published var includeOnlyPinned: Bool = false
     @Published var selectedScopeAccountID: UUID? = nil // nil = ALL accounts
@@ -29,6 +30,7 @@ struct BriefingView: View {
     @EnvironmentObject var app: AppState
     @ObservedObject var digest: DigestManager
     @StateObject private var vm = BriefingViewModel()
+    @StateObject private var dashVM = WorkDashboardViewModel()
 
     private var targetAccounts: [ChatAccount] {
         if let id = vm.selectedScopeAccountID,
@@ -67,39 +69,111 @@ struct BriefingView: View {
                 onEnded: { app.saveConfig() }
             )
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if digest.isRunning {
-                        HStack(spacing: 10) {
-                            ProgressView().scaleEffect(0.8)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("GODA AI đang xử lý…")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(GodaTheme.navy)
-                                Text(digest.statusText.isEmpty ? "Đang quét hội thoại và phân tích…" : digest.statusText)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+            VStack(spacing: 0) {
+                // Sleek top mode bar: Dashboard (default!) | Briefing Detail | Work Memory
+                HStack(spacing: 8) {
+                    ForEach(GodaAIWorkspaceTab.allCases) { tab in
+                        let selected = vm.workspaceTab == tab
+                        Button {
+                            vm.workspaceTab = tab
+                            if tab == .dashboard || tab == .memory {
+                                dashVM.reload(app: app)
                             }
-                            Spacer()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(tab.title)
+                                    .font(.system(size: 12, weight: selected ? .bold : .medium))
+                            }
+                            .foregroundColor(selected ? .white : .primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(selected ? GodaTheme.navy : Color.secondary.opacity(0.1), in: Capsule())
                         }
-                        .padding(14)
-                        .background(GodaTheme.goldTint, in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(GodaTheme.gold, lineWidth: 1.5))
-                        .padding(.horizontal, 20)
-                        .padding(.top, 16)
+                        .buttonStyle(.plain)
                     }
+                    Spacer()
+                    if vm.workspaceTab == .dashboard {
+                        Button {
+                            dashVM.reload(app: app)
+                            app.showToast("Đã làm mới dữ liệu Dashboard")
+                        } label: {
+                            Label("Làm mới", systemImage: "arrow.clockwise")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color(NSColor.controlBackgroundColor).opacity(0.55))
 
-                    if let report = digest.selectedReport {
-                        reportDetail(report)
-                            .padding(20)
-                    } else if !digest.isRunning {
-                        emptyBriefingState
-                            .padding(40)
+                Divider()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if digest.isRunning {
+                            HStack(spacing: 10) {
+                                ProgressView().scaleEffect(0.8)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("GODA AI đang xử lý…")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundColor(GodaTheme.navy)
+                                    Text(digest.statusText.isEmpty ? "Đang quét hội thoại và phân tích…" : digest.statusText)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(14)
+                            .background(GodaTheme.goldTint, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(GodaTheme.gold, lineWidth: 1.5))
+                            .padding(.horizontal, 20)
+                            .padding(.top, 16)
+                        }
+
+                        switch vm.workspaceTab {
+                        case .dashboard:
+                            WorkDashboardContentView(
+                                vm: dashVM,
+                                onOpenMemoryTab: {
+                                    dashVM.reload(app: app)
+                                    vm.workspaceTab = .memory
+                                },
+                                onOpenBriefingTab: {
+                                    vm.workspaceTab = .briefing
+                                }
+                            )
+                        case .briefing:
+                            if let report = digest.selectedReport {
+                                reportDetail(report)
+                                    .padding(20)
+                            } else if !digest.isRunning {
+                                emptyBriefingState
+                                    .padding(40)
+                            }
+                        case .memory:
+                            WorkMemoryStudioView(vm: dashVM)
+                        }
                     }
                 }
             }
             .frame(maxWidth: .infinity)
             .background(Color(NSColor.windowBackgroundColor))
+            .onAppear {
+                dashVM.reload(app: app)
+            }
+            .onChange(of: digest.reports.count) { _, _ in
+                dashVM.recompute(app: app)
+            }
+            .onChange(of: app.meetingsRevision) { _, _ in
+                dashVM.recompute(app: app)
+            }
+            .onChange(of: app.followUps.count) { _, _ in
+                dashVM.recompute(app: app)
+            }
         }
         .sheet(isPresented: $vm.showAddSchedule) {
             AddScheduleSheet { newSch in
@@ -224,6 +298,7 @@ struct BriefingView: View {
                     ? "\(scopeTitle) • \(vm.lookbackHours <= 24 ? "\(vm.lookbackHours)h" : "\(vm.lookbackHours / 24) ngày")"
                     : "Tất cả • \(vm.lookbackHours <= 24 ? "\(vm.lookbackHours)h" : "\(vm.lookbackHours / 24) ngày")"
                 app.showToast("Đang bắt đầu tóm tắt \(scopeTitle)…")
+                vm.workspaceTab = .briefing
                 Task {
                     _ = await app.digest.runDigest(
                         accounts: accountsSnapshot,
@@ -317,6 +392,7 @@ struct BriefingView: View {
 
                         Button {
                             vm.selectedScopeAccountID = acc.id
+                            vm.workspaceTab = .briefing
                             app.showToast("Đang bắt đầu tóm tắt riêng \(acc.name)…")
                             Task {
                                 _ = await app.digest.runDigest(
@@ -463,6 +539,7 @@ struct BriefingView: View {
                     HStack(spacing: 6) {
                         Button {
                             digest.selectedReportID = r.id
+                            vm.workspaceTab = .briefing
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(r.title)
