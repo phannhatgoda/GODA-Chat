@@ -82,6 +82,7 @@ final class AppState: ObservableObject {
 
         notifications = DatabaseStore.shared.fetchNotifications()
         followUps = DatabaseStore.shared.fetchFollowUps()
+        NotificationManager.shared.defaultAutoDismissSeconds = config.notificationAutoDismissSeconds
         isLocked = config.enableTouchIDLock
 
         updateManager.autoCheckEnabled = { [weak self] in self?.config.autoCheckUpdates ?? true }
@@ -267,7 +268,8 @@ final class AppState: ObservableObject {
                     title: title,
                     body: body,
                     showPreviewGlobally: allowPreview,
-                    soundEnabled: self.config.notificationSoundEnabled
+                    soundEnabled: self.config.notificationSoundEnabled,
+                    autoDismissSeconds: self.config.notificationAutoDismissSeconds
                 )
             }
         }
@@ -389,6 +391,7 @@ final class AppState: ObservableObject {
         guard let acc = config.accounts.first(where: { $0.id == id }) else { return }
         config.selectedAccountID = id
         activeScreen = .account(id)
+        NotificationManager.shared.clearDeliveredNotifications(for: id)
         pool.session(for: acc).wakeIfNeeded()
         // Enforce max concurrent awake accounts immediately when switching!
         pool.checkAutoSleep(activeAccountID: id, defaultMinutes: config.defaultAutoSleepMinutes, maxAwake: config.maxAwakeAccounts)

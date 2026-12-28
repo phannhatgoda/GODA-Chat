@@ -46,6 +46,8 @@
     <string>GODA Chat lưu file tải về từ các dịch vụ chat và email vào thư mục Tải về.</string>
     <key>NSRemindersFullAccessUsageDescription</key>
     <string>GODA Chat cần quyền Lời nhắc để đẩy đầu việc từ GODA AI và biên bản họp GODA MiT thẳng vào ứng dụng Lời nhắc (Apple Reminders).</string>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>banner</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

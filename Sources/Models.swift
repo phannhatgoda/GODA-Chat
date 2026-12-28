@@ -595,6 +595,7 @@ struct AppConfig: Codable {
     // Notifications & Privacy
     var showNotificationPreviewGlobally: Bool = true
     var notificationSoundEnabled: Bool = true
+    var notificationAutoDismissSeconds: Int = 5 // 0 = follow macOS; >0 auto-closes stuck banners/alerts
     var hidePreviewWhenLocked: Bool = true
 
     // Lock
@@ -673,6 +674,7 @@ struct AppConfig: Codable {
         autoInstallUpdates = (try? c.decode(Bool.self, forKey: .autoInstallUpdates)) ?? false
         showNotificationPreviewGlobally = (try? c.decode(Bool.self, forKey: .showNotificationPreviewGlobally)) ?? true
         notificationSoundEnabled = (try? c.decode(Bool.self, forKey: .notificationSoundEnabled)) ?? true
+        notificationAutoDismissSeconds = (try? c.decode(Int.self, forKey: .notificationAutoDismissSeconds)) ?? 5
         hidePreviewWhenLocked = (try? c.decode(Bool.self, forKey: .hidePreviewWhenLocked)) ?? true
         enableTouchIDLock = (try? c.decode(Bool.self, forKey: .enableTouchIDLock)) ?? false
         lockOnScreenSleep = (try? c.decode(Bool.self, forKey: .lockOnScreenSleep)) ?? true

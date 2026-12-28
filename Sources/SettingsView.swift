@@ -756,6 +756,32 @@ struct SettingsView: View {
                         .onChange(of: app.config.showNotificationPreviewGlobally) { _, _ in app.saveConfig() }
                     Toggle("Âm báo", isOn: $app.config.notificationSoundEnabled)
                         .onChange(of: app.config.notificationSoundEnabled) { _, _ in app.saveConfig() }
+                    Divider()
+                    HStack {
+                        Text("Tự đóng biểu ngữ thông báo")
+                        Spacer()
+                        Picker("", selection: $app.config.notificationAutoDismissSeconds) {
+                            Text("3 giây").tag(3)
+                            Text("5 giây (khuyên dùng)").tag(5)
+                            Text("8 giây").tag(8)
+                            Text("12 giây").tag(12)
+                            Text("Theo macOS").tag(0)
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+                        .onChange(of: app.config.notificationAutoDismissSeconds) { _, val in
+                            NotificationManager.shared.defaultAutoDismissSeconds = val
+                            app.saveConfig()
+                        }
+                        Button("Xóa noti đang treo") {
+                            NotificationManager.shared.clearAllDeliveredNotifications()
+                            app.showToast("Đã đóng toàn bộ thông báo macOS đang hiển thị")
+                        }
+                        .controlSize(.small)
+                    }
+                    Text("Nếu macOS đang đặt kiểu 'Cảnh báo' (giữ mãi trên màn hình), tùy chọn trên sẽ tự gỡ banner đúng giờ. Bạn cũng có thể chuyển sang 'Biểu ngữ' trong Cài đặt hệ thống › Thông báo.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
                 .padding(8)
             }
