@@ -641,6 +641,12 @@ struct MeetingsView: View {
                                 .disabled(recorder.isRecording)
                                 .help("Tách riêng âm thanh của ZaloCall/Zoom/Teams mà không cần Ghi màn hình hay bị lọt tiếng YouTube (tự fallback sang ScreenCaptureKit nếu cần).")
 
+                            Toggle("Tinh chỉnh trực tiếp 2 kênh bằng Groq (~6s/lần)", isOn: $recorder.liveGroqRefine)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .help("Khi bật Cloud OK & có Groq API key, tự động tách chuẩn 2 kênh Bạn & Đối tác ngay trong lúc đang gọi mỗi ~6 giây.")
+
                             Toggle("Tự chuẩn hóa 2 kênh sau khi dừng (Groq Whisper)", isOn: $recorder.autoRefineDualTrack)
                                 .font(.caption)
                                 .toggleStyle(.switch)
@@ -1490,7 +1496,7 @@ struct MeetingsView: View {
         vm.lastSegmentsMeetingID = vm.draft?.id
         app.activeRecordingMeetingID = vm.draft?.id
         app.lastSegmentsMeetingID = vm.draft?.id
-        recorder.startRecording(enableLiveSpeech: true)
+        recorder.startRecording(enableLiveSpeech: true, allowCloud: vm.draft?.allowCloudAI ?? false)
         app.meetingDetector.notifyRecordingStarted(fromCall: fromCall)
         if recorder.showFloatingMiniBar {
             showMiniBar()

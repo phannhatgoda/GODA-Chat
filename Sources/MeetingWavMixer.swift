@@ -13,6 +13,12 @@ final class MeetingWavMixer: @unchecked Sendable {
     private var sysTrackHandle: FileHandle?
     private var sysTrackBytes: UInt32 = 0
 
+    // Rolling in-memory 16kHz Int16 ring buffers for live dual-track Groq Whisper streaming (max 30s = ~1.9MB)
+    private var liveMicRing: [Int16] = []
+    private var liveSysRing: [Int16] = []
+    private var liveRingStartSample: Int = 0
+    private let maxLiveRingSamples: Int = 16_000 * 30
+
     private var micFracPos: Double = 0
     private var sysFracPos: Double = 0
     private var micFIFO: [Float] = []
@@ -82,6 +88,76 @@ final class MeetingWavMixer: @unchecked Sendable {
         micVoiceTicks = 0
         sysVoiceTicks = 0
         lastSpeaker = "Bạn"
+        liveMicRing.removeAll(keepingCapacity: true)
+        liveSysRing.removeAll(keepingCapacity: true)
+        liveRingStartSample = 0
+    }
+
+    struct LiveDualChunk {
+        let micWav: Data
+        let sysWav: Data
+        let micRMS: Float
+        let sysRMS: Float
+        let startSample: Int
+        let endSample: Int
+    }
+
+    /// Snapshots [fromSample ..< endSample] of both tracks into standalone 16kHz mono WAV blobs
+    /// without touching FileHandles on disk (zero I/O contention during live recording!).
+    func extractLiveDualChunk(fromSample: Int, minSamples: Int = 16_000 * 5) -> LiveDualChunk? {
+        lock.lock()
+        defer { lock.unlock() }
+        let totalEnd = liveRingStartSample + min(liveMicRing.count, liveSysRing.count)
+        let effectiveStart = max(fromSample, liveRingStartSample)
+        let available = totalEnd - effectiveStart
+        guard available >= minSamples else { return nil }
+        let startOffset = effectiveStart - liveRingStartSample
+        let endOffset = startOffset + available
+        let micSlice = Array(liveMicRing[startOffset..<endOffset])
+        let sysSlice = Array(liveSysRing[startOffset..<endOffset])
+
+        func rmsInt16(_ arr: [Int16]) -> Float {
+            guard !arr.isEmpty else { return 0 }
+            var sum: Double = 0
+            for v in arr {
+                let f = Double(v) / 32768.0
+                sum += f * f
+            }
+            return Float(sqrt(sum / Double(arr.count)))
+        }
+        func wrapWav(_ arr: [Int16]) -> Data {
+            let byteCount = UInt32(arr.count * 2)
+            var data = Self.makeWavHeader(sampleRate: UInt32(targetRate), channels: 1, bitsPerSample: 16, dataSize: byteCount)
+            arr.withUnsafeBytes { raw in data.append(contentsOf: raw) }
+            return data
+        }
+
+        return LiveDualChunk(
+            micWav: wrapWav(micSlice),
+            sysWav: wrapWav(sysSlice),
+            micRMS: rmsInt16(micSlice),
+            sysRMS: rmsInt16(sysSlice),
+            startSample: effectiveStart,
+            endSample: totalEnd
+        )
+    }
+
+    private func appendLiveRingLocked(mic: [Float]?, sys: [Float]?, count: Int) {
+        guard count > 0 else { return }
+        liveMicRing.reserveCapacity(liveMicRing.count + count)
+        liveSysRing.reserveCapacity(liveSysRing.count + count)
+        for i in 0..<count {
+            let mv = (mic != nil && i < mic!.count && mic![i].isFinite) ? max(-1.0, min(1.0, mic![i])) : 0
+            let sv = (sys != nil && i < sys!.count && sys![i].isFinite) ? max(-1.0, min(1.0, sys![i])) : 0
+            liveMicRing.append(Int16(mv * 32767.0))
+            liveSysRing.append(Int16(sv * 32767.0))
+        }
+        let excess = liveMicRing.count - maxLiveRingSamples
+        if excess > 0 {
+            liveMicRing.removeFirst(excess)
+            liveSysRing.removeFirst(excess)
+            liveRingStartSample += excess
+        }
     }
 
     /// Consumes accumulated voice-activity ticks over the current utterance window and resets for the next bubble.
@@ -231,16 +307,18 @@ final class MeetingWavMixer: @unchecked Sendable {
         hasSeenSystemAudio = true
         let resampled = resample(samples, count: count, inputRate: inputSampleRate, fracPos: &sysFracPos)
         let rms = Self.computeRMS(resampled)
+        // Track remote office ambient noise floor up to 0.065 so noisy caller rooms NEVER falsely lock speaker to "Người bên kia"!
         if rms < sysNoiseFloor {
             sysNoiseFloor = sysNoiseFloor * 0.80 + rms * 0.20
-        } else if rms < sysNoiseFloor * 1.4 {
-            sysNoiseFloor = sysNoiseFloor * 0.97 + rms * 0.03
+        } else if rms < sysNoiseFloor * 2.2 {
+            sysNoiseFloor = sysNoiseFloor * 0.94 + rms * 0.06
         }
-        sysNoiseFloor = max(0.001, min(0.015, sysNoiseFloor))
-        let sysExcess = max(0, rms - max(0.008, sysNoiseFloor * 1.5))
+        sysNoiseFloor = max(0.001, min(0.065, sysNoiseFloor))
+        let sysThreshold = max(0.012, sysNoiseFloor * 1.65)
+        let sysExcess = max(0, rms - sysThreshold)
         sysEMA = sysEMA * 0.68 + rms * 0.32
         sysSpeechEMA = sysSpeechEMA * 0.62 + sysExcess * 0.38
-        if sysExcess > 0.010 {
+        if sysExcess > max(0.012, sysNoiseFloor * 0.55) {
             sysVoiceTicks += 1
         }
         lastSysLevel = max(lastSysLevel, Self.rmsToBar(rms))
@@ -266,6 +344,7 @@ final class MeetingWavMixer: @unchecked Sendable {
                 writeTrackLocked(chunk, to: micTrackHandle, bytes: &micTrackBytes)
                 // Keep sys.wav sample-aligned if BT HFP guard pauses and later auto-resumes system capture!
                 writeSilenceLocked(count: chunk.count, to: sysTrackHandle, bytes: &sysTrackBytes)
+                appendLiveRingLocked(mic: chunk, sys: nil, count: chunk.count)
                 out.append((chunk, "Bạn"))
             }
             return out
@@ -276,8 +355,10 @@ final class MeetingWavMixer: @unchecked Sendable {
             let mSlice = Array(micFIFO.prefix(common))
             let sSlice = Array(sysFIFO.prefix(common))
             var mixed = [Float](repeating: 0, count: common)
+            // Keep mic prominent (0.95) & gently tame digital PCM sys (0.65) in the mixed live-STT feed
+            // so loud remote voices never drown out the user's mic in Apple Speech!
             for i in 0..<common {
-                mixed[i] = max(-1.0, min(1.0, mSlice[i] * 0.90 + sSlice[i] * 0.90))
+                mixed[i] = max(-1.0, min(1.0, mSlice[i] * 0.95 + sSlice[i] * 0.65))
             }
             micFIFO.removeFirst(common)
             sysFIFO.removeFirst(common)
@@ -285,6 +366,7 @@ final class MeetingWavMixer: @unchecked Sendable {
             // Exact sample-aligned dual tracks for pinpoint timestamp diarization!
             writeTrackLocked(mSlice, to: micTrackHandle, bytes: &micTrackBytes)
             writeTrackLocked(sSlice, to: sysTrackHandle, bytes: &sysTrackBytes)
+            appendLiveRingLocked(mic: mSlice, sys: sSlice, count: common)
             out.append((mixed, spk))
         }
 
@@ -298,6 +380,7 @@ final class MeetingWavMixer: @unchecked Sendable {
             writeChunkLocked(chunk)
             writeTrackLocked(chunk, to: micTrackHandle, bytes: &micTrackBytes)
             writeSilenceLocked(count: drainCount, to: sysTrackHandle, bytes: &sysTrackBytes)
+            appendLiveRingLocked(mic: chunk, sys: nil, count: drainCount)
             out.append((chunk, "Bạn"))
         }
         if sysFIFO.count > 3200 {
@@ -307,6 +390,7 @@ final class MeetingWavMixer: @unchecked Sendable {
             writeChunkLocked(chunk)
             writeTrackLocked(chunk, to: sysTrackHandle, bytes: &sysTrackBytes)
             writeSilenceLocked(count: drainCount, to: micTrackHandle, bytes: &micTrackBytes)
+            appendLiveRingLocked(mic: nil, sys: chunk, count: drainCount)
             out.append((chunk, "Người bên kia"))
         }
         return out

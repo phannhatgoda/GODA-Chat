@@ -820,6 +820,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var bluetoothHFPBlockedNotice: String? = nil
     @Published var autoStopWhenCallEnds: Bool = true
     @Published var autoRefineDualTrack: Bool = true
+    @Published var liveGroqRefine: Bool = true
     @Published var showFloatingMiniBar: Bool = true
     @Published var isSystemAudioActive: Bool = false
     @Published var activeSystemAudioEngine: String = ""
@@ -845,6 +846,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var hfpPollTick: Int = 0
     private var hfpClearStreak: Int = 0
     private var isSwitchingSystemCapture: Bool = false
+    private var allowCloudForCurrentRecording: Bool = false
+    private var liveGroqCursorSample: Int = 0
+    private var liveGroqInFlight: Bool = false
+    private var liveGroqUtterances: [DiarizedUtterance] = []
+    private var liveGroqActive: Bool = false
     private let wavMixer = MeetingWavMixer()
     private let speechFeeder = SingleSpeechFeeder()
     private var micCapture: MicEngineCapture?
@@ -916,8 +922,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
     }
 
-    func startRecording(enableLiveSpeech: Bool = true) {
+    func startRecording(enableLiveSpeech: Bool = true, allowCloud: Bool = false) {
         guard !isRecording else { return }
+        self.allowCloudForCurrentRecording = allowCloud
         refreshInputDevices()
 
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
@@ -977,9 +984,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.activeMicLabel = micDevice.localizedName
 
         do {
-            // Mild boost: 1.8x for desk MacBook mic bypass, 1.2x for Bluetooth HFP headset mic so user's voice stays crisp!
+            // Balanced boost: 2.2x on Bluetooth HFP mic (Buds3 FE) & 1.8x on desk MacBook bypass so user's voice matches digital PCM sys.wav!
             let isUsingBTMic = Self.isDeviceBluetooth(uniqueID: micDevice.uniqueID)
-            let micGain: Float = resolved.bypassedBluetoothName != nil ? 1.8 : (isUsingBTMic ? 1.2 : 1.0)
+            let micGain: Float = resolved.bypassedBluetoothName != nil ? 1.8 : (isUsingBTMic ? 2.2 : 1.0)
             try wavMixer.startFile(at: outURL, micURL: micTrackURL, sysURL: sysTrackURL, mixSystemAudio: captureSystemAudio, micGain: micGain)
             self.lastAudioURL = outURL
             self.lastMicTrackURL = micTrackURL
@@ -1001,6 +1008,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.gotAnyResult = false
         self.retryCount = 0
         self.speechToken = UUID()
+        self.liveGroqCursorSample = 0
+        self.liveGroqInFlight = false
+        self.liveGroqUtterances = []
+        self.liveGroqActive = false
         self.isRecording = true
 
         // Feed ONE single SFSpeechRecognizer task from the mixed 16kHz mono stream (both Bạn & Người bên kia!)
@@ -1068,6 +1079,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 if self.hfpPollTick % 4 == 0 {
                     self.micCapture?.checkHealthAndRecoverIfNeeded()
                     self.checkBluetoothHFPGuardTick()
+                }
+                if self.hfpPollTick % 26 == 0 {
+                    // Every ~6.5s: run live dual-track Groq Whisper chunking when Cloud OK + Groq key present!
+                    self.triggerLiveGroqChunkIfReady()
                 }
                 if let aid = self.activeSegmentID, Date().timeIntervalSince(self.lastSpeechUpdateAt) > 3.5 {
                     self.settleLiveSegment(id: aid, finalizedSpeaker: self.displaySpeakerName(for: self.wavMixer.consumeUtteranceSpeaker()))
@@ -1431,6 +1446,81 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return (savedURL, dur, savedText)
     }
 
+    /// Streams newly recorded ~6.5s dual-track slices (Mic = Bạn, System = Remote Partner) to Groq Whisper
+    /// in real time so live bubbles match post-call accuracy & exact speaker separation while you're still on the call!
+    private func triggerLiveGroqChunkIfReady() {
+        guard isRecording, liveGroqRefine, allowCloudForCurrentRecording, !liveGroqInFlight else { return }
+        let apiKey = KeychainStore.load(.groqAPIKey)
+        guard !apiKey.isEmpty else { return }
+        guard let chunk = wavMixer.extractLiveDualChunk(fromSample: liveGroqCursorSample, minSamples: 16_000 * 5) else {
+            return
+        }
+        liveGroqInFlight = true
+        liveGroqCursorSample = chunk.endSample
+        let token = speechToken
+        let offsetSec = Double(chunk.startSample) / 16_000.0
+        let myName = displaySpeakerName(for: "Bạn")
+        let fallbackRemote = displaySpeakerName(for: "Người bên kia")
+        let runMic = chunk.micRMS > 0.013
+        let runSys = isSystemAudioActive && chunk.sysRMS > 0.015
+
+        guard runMic || runSys else {
+            liveGroqInFlight = false
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.liveGroqInFlight = false }
+
+            async let micRes: (segments: [WhisperSeg], errorMessage: String?) = runMic
+                ? self.fetchGroqVerboseSegments(audioData: chunk.micWav, filename: "live-mic.wav", apiKey: apiKey)
+                : (segments: [], errorMessage: nil)
+            async let sysRes: (segments: [WhisperSeg], errorMessage: String?) = runSys
+                ? self.fetchGroqVerboseSegments(audioData: chunk.sysWav, filename: "live-sys.wav", apiKey: apiKey)
+                : (segments: [], errorMessage: nil)
+            let (mOut, sOut) = await (micRes, sysRes)
+
+            guard self.isRecording, self.speechToken == token else { return }
+
+            var added: [DiarizedUtterance] = []
+            for seg in mOut.segments {
+                guard let txt = Self.cleanWhisperSegment(seg) else { continue }
+                added.append(DiarizedUtterance(start: offsetSec + seg.start, end: offsetSec + seg.end, speaker: myName, text: txt))
+            }
+            for seg in sOut.segments {
+                guard let txt = Self.cleanWhisperSegment(seg) else { continue }
+                let absStart = offsetSec + seg.start
+                let who = self.speakerReader.remoteSpeaker(at: absStart, fallback: fallbackRemote)
+                added.append(DiarizedUtterance(start: absStart, end: offsetSec + seg.end, speaker: who, text: txt))
+            }
+            guard !added.isEmpty else { return }
+
+            self.liveGroqActive = true
+            self.liveGroqUtterances = Self.mergeDiarizedUtterances(self.liveGroqUtterances + added)
+
+            // Preserve any currently typing Apple Speech live bubble at the very bottom!
+            let trailingLive: TranscriptSegment? = self.activeSegmentID.flatMap { aid in
+                self.segments.first(where: { $0.id == aid && $0.isLive })
+            }
+            var rebuilt: [TranscriptSegment] = self.liveGroqUtterances.map { u in
+                TranscriptSegment(
+                    id: UUID(),
+                    speaker: u.speaker,
+                    timestampText: self.formatDuration(u.start),
+                    text: u.text,
+                    isLive: false
+                )
+            }
+            if let live = trailingLive {
+                rebuilt.append(live)
+            }
+            self.segments = rebuilt
+            self.liveTranscript = self.formattedTranscript()
+            self.speechStatusLine = "Nhận dạng trực tiếp: Groq 2 kênh LIVE (\(myName) & \(fallbackRemote))"
+        }
+    }
+
     func displaySpeakerName(for rawLabel: String) -> String {
         if rawLabel == "Bạn" {
             let custom = mySpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1438,7 +1528,13 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         if rawLabel == "Người bên kia" {
             let custom = remoteSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
-            return custom.isEmpty ? "Người bên kia" : custom
+            if !custom.isEmpty && custom != "Người bên kia" {
+                return custom
+            }
+            if let detected = speakerReader.currentRemoteSpeaker, !detected.isEmpty {
+                return detected
+            }
+            return "Người bên kia"
         }
         return rawLabel
     }
@@ -1491,6 +1587,24 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let end: Double
         let text: String
         let no_speech_prob: Double?
+        let avg_logprob: Double?
+        let compression_ratio: Double?
+
+        init(
+            start: Double,
+            end: Double,
+            text: String,
+            no_speech_prob: Double?,
+            avg_logprob: Double? = nil,
+            compression_ratio: Double? = nil
+        ) {
+            self.start = start
+            self.end = end
+            self.text = text
+            self.no_speech_prob = no_speech_prob
+            self.avg_logprob = avg_logprob
+            self.compression_ratio = compression_ratio
+        }
     }
 
     struct DiarizedUtterance: Equatable {
@@ -1593,20 +1707,34 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
     static func cleanWhisperSegment(_ seg: WhisperSeg) -> String? {
         if let nsp = seg.no_speech_prob, nsp > 0.72 { return nil }
+        if let lp = seg.avg_logprob, lp < -1.05 { return nil }
+        if let cr = seg.compression_ratio, cr > 2.6 { return nil }
         let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 2 else { return nil }
         let lower = t.lowercased()
         let hallucinations = [
             "hãy subscribe", "đăng ký kênh", "cảm ơn các bạn đã theo dõi",
             "cảm ơn đã xem", "hẹn gặp lại các bạn", "amara.org", "subtitle by",
-            "subtitles by", "ghiền mì gõ", "la la school"
+            "subtitles by", "ghiền mì gõ", "la la school",
+            "thanks for watching", "thank you for watching", "thank you yeah"
         ]
         if hallucinations.contains(where: { lower.contains($0) }) { return nil }
+        if (lower == "thank you" || lower == "thank you." || lower == "you" || lower == "yeah"),
+           (seg.no_speech_prob ?? 0) > 0.35 {
+            return nil
+        }
         return t
     }
 
     private func fetchGroqVerboseSegments(audioURL: URL, apiKey: String) async -> (segments: [WhisperSeg], errorMessage: String?) {
-        guard let audioData = try? Data(contentsOf: audioURL), audioData.count > 2048,
+        guard let audioData = try? Data(contentsOf: audioURL), audioData.count > 2048 else {
+            return ([], nil)
+        }
+        return await fetchGroqVerboseSegments(audioData: audioData, filename: audioURL.lastPathComponent, apiKey: apiKey)
+    }
+
+    private func fetchGroqVerboseSegments(audioData: Data, filename: String, apiKey: String) async -> (segments: [WhisperSeg], errorMessage: String?) {
+        guard audioData.count > 2048,
               let url = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions") else {
             return ([], nil)
         }
@@ -1628,7 +1756,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         appendField("response_format", "verbose_json")
         appendField("timestamp_granularities[]", "segment")
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(audioURL.lastPathComponent)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
         body.append(audioData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
