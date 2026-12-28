@@ -86,6 +86,18 @@ final class AppState: ObservableObject {
         startMeetingDetector()
         DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
 
+        // Gently wake any accounts pinned "Luôn thức" so they stay online right after launch
+        let pinnedAwake = config.accounts.filter { $0.alwaysAwake }
+        if !pinnedAwake.isEmpty {
+            Task { @MainActor in
+                for acc in pinnedAwake {
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard self.config.accounts.contains(where: { $0.id == acc.id && $0.alwaysAwake }) else { continue }
+                    self.pool.session(for: acc).wakeIfNeeded()
+                }
+            }
+        }
+
         Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             self.updateManager.checkSilentlyIfDue()
@@ -334,7 +346,21 @@ final class AppState: ObservableObject {
     func updateAccount(_ updated: ChatAccount) {
         guard let idx = config.accounts.firstIndex(where: { $0.id == updated.id }) else { return }
         config.accounts[idx] = updated
+        pool.existingSession(for: updated.id)?.updateAccount(updated)
+        objectWillChange.send()
         saveConfig()
+    }
+
+    func toggleAlwaysAwake(_ acc: ChatAccount) {
+        var copy = acc
+        copy.alwaysAwake.toggle()
+        updateAccount(copy)
+        if copy.alwaysAwake {
+            pool.session(for: copy).wakeIfNeeded()
+            showToast("Đã bật Luôn thức cho \(copy.name) (không tự ngủ)")
+        } else {
+            showToast("Đã tắt Luôn thức cho \(copy.name) (tự ngủ sau \(copy.autoSleepMinutes)p)")
+        }
     }
 
     func sleepAccount(_ id: UUID) {
@@ -346,8 +372,15 @@ final class AppState: ObservableObject {
     }
 
     func sleepAllBackgroundAccounts() {
+        let keptAwake = config.accounts.filter {
+            $0.alwaysAwake && $0.id != activeAccount?.id && pool.existingSession(for: $0.id) != nil
+        }.count
         pool.sleepAllExcept(activeAccount?.id)
-        showToast("Đã cho ngủ mọi tab nền — giải phóng RAM ngay!")
+        if keptAwake > 0 {
+            showToast("Đã cho ngủ tab nền (giữ nguyên \(keptAwake) tài khoản Luôn thức)")
+        } else {
+            showToast("Đã cho ngủ mọi tab nền — giải phóng RAM ngay!")
+        }
     }
 
     func deleteAccount(_ id: UUID) {

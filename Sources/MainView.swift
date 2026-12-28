@@ -256,6 +256,9 @@ struct MainView: View {
                                     app.sleepAccount(acc.id)
                                 }
                             }
+                            Button(acc.alwaysAwake ? "Bỏ ghim Luôn thức" : "Luôn thức (không tự ngủ)") {
+                                app.toggleAlwaysAwake(acc)
+                            }
                             Button("Tải lại") { app.pool.session(for: acc).reload() }
                             Divider()
                             Button("Về trang chủ") { app.pool.session(for: acc).loadHome() }
@@ -502,6 +505,15 @@ struct MainView: View {
                 }
                 .buttonStyle(.borderless)
                 .help(acc.isMuted ? "Đang tắt tiếng" : "Tắt tiếng tab này")
+
+                Button {
+                    app.toggleAlwaysAwake(acc)
+                } label: {
+                    Image(systemName: acc.alwaysAwake ? "bolt.fill" : "bolt")
+                        .foregroundColor(acc.alwaysAwake ? Color(hex: "#C9853E") : .primary)
+                }
+                .buttonStyle(.borderless)
+                .help(acc.alwaysAwake ? "Đang ghim Luôn thức (bấm để tắt)" : "Ghim Luôn thức (không bao giờ tự ngủ)")
 
                 Button {
                     app.sleepAccount(acc.id)
@@ -788,9 +800,9 @@ struct SidebarAccountTile: View {
                                 .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                 .foregroundColor(isSelected ? .primary : .secondary)
                                 .lineLimit(1)
-                            Text(isSleeping ? "Đang ngủ" : (account.allowCloudAI ? "Cloud OK" : "Local"))
+                            Text(isSleeping ? "Đang ngủ" : (account.alwaysAwake ? "Luôn thức" : (account.allowCloudAI ? "Cloud OK" : "Local")))
                                 .font(.system(size: 9.5))
-                                .foregroundColor(isSleeping ? .secondary : (account.allowCloudAI ? .orange : .green))
+                                .foregroundColor(isSleeping ? .secondary : (account.alwaysAwake ? Color(hex: "#C9853E") : (account.allowCloudAI ? .orange : .green)))
                         }
                         Spacer(minLength: 2)
                         if unreadCount > 0 {
@@ -836,7 +848,7 @@ struct SidebarAccountTile: View {
         }
         .buttonStyle(.plain)
         .onHover { hover.isHovering = $0 }
-        .help("\(account.name) \(isSleeping ? "(Đang ngủ — tiết kiệm RAM)" : "(Đang chạy)") • \(account.allowCloudAI ? "AI Cloud cho phép" : "Chỉ AI Local")")
+        .help("\(account.name) \(isSleeping ? "(Đang ngủ — tiết kiệm RAM)" : (account.alwaysAwake ? "(Luôn thức)" : "(Đang chạy)")) • \(account.allowCloudAI ? "AI Cloud cho phép" : "Chỉ AI Local")")
     }
 
     private func avatarIcon(size: CGFloat) -> some View {
@@ -880,6 +892,16 @@ struct SidebarAccountTile: View {
                         Image(systemName: "moon.fill")
                             .font(.system(size: 8.5))
                             .foregroundColor(.secondary)
+                    )
+                    .offset(x: size * 0.32, y: size * 0.32)
+            } else if account.alwaysAwake {
+                Circle()
+                    .fill(Color(NSColor.windowBackgroundColor))
+                    .frame(width: 15, height: 15)
+                    .overlay(
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundColor(Color(hex: "#C9853E"))
                     )
                     .offset(x: size * 0.32, y: size * 0.32)
             }

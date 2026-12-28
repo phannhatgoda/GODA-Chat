@@ -247,9 +247,15 @@ struct SettingsView: View {
                                 Text(acc.urlString).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            Text(acc.alwaysAwake ? "Luôn thức" : "Ngủ sau \(acc.autoSleepMinutes)p")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            Toggle("Luôn thức", isOn: Binding(
+                                get: { acc.alwaysAwake },
+                                set: { _ in
+                                    app.toggleAlwaysAwake(acc)
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.caption2)
+                            .help("Không bao giờ tự ngủ để luôn nhận tin nhắn/thông báo tức thì")
                             Button("Nhân bản") { app.duplicateAccount(acc) }.controlSize(.small)
                             Toggle("Giảm hiệu ứng", isOn: Binding(
                                 get: { acc.reduceMotion },
@@ -290,6 +296,10 @@ struct SettingsView: View {
                         .frame(width: 150)
                         .onChange(of: app.config.maxAwakeAccounts) { _, _ in app.saveConfig() }
                     }
+                    let alwaysAwakeCount = app.config.accounts.filter(\.alwaysAwake).count
+                    Text("Tài khoản bật \"Luôn thức\" (\(alwaysAwakeCount)) sẽ tự mở khi khởi động và không bị cho ngủ bởi giới hạn tab nền.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                     HStack {
                         Text("Đang thức \(app.pool.awakeCount()) trên \(app.config.accounts.count) tài khoản.")
                             .font(.caption2).foregroundColor(.secondary)
