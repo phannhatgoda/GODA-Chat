@@ -19,6 +19,9 @@ final class MeetingsViewModel: ObservableObject {
     @Published var speakerRenameDraft: [String: String] = [:]
     @Published var syncAttendeesOnRename: Bool = true
     @Published var syncMinutesOnRename: Bool = false
+    @Published var isSuggestingSpeakers: Bool = false
+    @Published var speakerSuggestions: [String: AIEngine.SpeakerNameSuggestion] = [:]
+    @Published var speakerSuggestStatus: String = ""
 
     func reload() {
         meetings = DatabaseStore.shared.fetchMeetings()
@@ -1078,28 +1081,91 @@ struct MeetingsView: View {
             map[spk.name] = spk.name
         }
         vm.speakerRenameDraft = map
+        vm.speakerSuggestions = [:]
+        vm.speakerSuggestStatus = ""
         vm.showSpeakerRenamePopover = true
     }
 
+    private func runAutoIdentifySpeakers(_ speakers: [MeetingRecorder.DetectedSpeaker]) async {
+        guard var d = vm.draft else { return }
+        if recorder.isRecording && vm.recordingMeetingID == d.id && !recorder.segments.isEmpty {
+            d.transcript = recorder.formattedTranscript()
+        }
+        vm.isSuggestingSpeakers = true
+        vm.speakerSuggestStatus = "Đang đọc lời giới thiệu & ngữ cảnh để đoán tên…"
+        defer { vm.isSuggestingSpeakers = false }
+
+        let res = await AIEngine.suggestSpeakerNames(
+            meeting: d,
+            speakerLabels: speakers.map(\.name),
+            settings: app.config.aiSettings
+        )
+        var byLabel: [String: AIEngine.SpeakerNameSuggestion] = [:]
+        var autoFilled = 0
+        for s in res.suggestions {
+            byLabel[s.speakerLabel] = s
+            let currentVal = (vm.speakerRenameDraft[s.speakerLabel] ?? s.speakerLabel).trimmingCharacters(in: .whitespacesAndNewlines)
+            if (s.confidence == "high" || s.confidence == "medium"), currentVal == s.speakerLabel {
+                vm.speakerRenameDraft[s.speakerLabel] = s.suggestedName
+                autoFilled += 1
+            }
+        }
+        vm.speakerSuggestions = byLabel
+        if res.suggestions.isEmpty {
+            vm.speakerSuggestStatus = res.note ?? "Chưa tìm thấy tên rõ ràng — bạn có thể tự nhập bên dưới."
+        } else {
+            vm.speakerSuggestStatus = "Gợi ý \(res.suggestions.count)/\(speakers.count) người (\(res.engineUsed)) — đã điền sẵn \(autoFilled) tên. Kiểm tra rồi bấm 'Áp dụng tất cả'."
+        }
+    }
+
     private func speakerRenamePopover(_ speakers: [MeetingRecorder.DetectedSpeaker]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let draftCounts: [String: Int] = speakers.reduce(into: [:]) { acc, spk in
+            let v = (vm.speakerRenameDraft[spk.name] ?? spk.name).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !v.isEmpty { acc[v, default: 0] += 1 }
+        }
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("Gán tên nhanh từng người nói", systemImage: "person.2.fill")
                     .font(.headline)
                     .foregroundColor(GodaTheme.navy)
                 Spacer()
-                Text("\(speakers.count) người")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+                Button {
+                    Task { await runAutoIdentifySpeakers(speakers) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if vm.isSuggestingSpeakers {
+                            ProgressView().scaleEffect(0.55).frame(width: 12, height: 12)
+                        } else {
+                            Image(systemName: "sparkles")
+                        }
+                        Text(vm.isSuggestingSpeakers ? "Đang đoán…" : "AI tự đoán tên")
+                    }
+                    .font(.caption.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(GodaTheme.royalBlue)
+                .controlSize(.small)
+                .disabled(vm.isSuggestingSpeakers)
             }
-            Text("Đổi nhãn `Speaker 1/2/3...` thành tên thật — chỉ sửa nhãn đầu dòng, không làm sai nội dung lời thoại.")
+            Text("Đổi nhãn `Speaker 1/2/3...` thành tên thật — hoặc bấm **AI tự đoán tên** để đọc lời giới thiệu & gợi ý kèm bằng chứng.")
                 .font(.caption)
                 .foregroundColor(.secondary)
+            if !vm.speakerSuggestStatus.isEmpty {
+                Text(vm.speakerSuggestStatus)
+                    .font(.caption2)
+                    .foregroundColor(vm.speakerSuggestions.isEmpty ? .orange : Color(hex: "#1E40AF"))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(hex: "#EFF6FF"), in: RoundedRectangle(cornerRadius: 6))
+            }
             Divider()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(speakers) { spk in
+                        let currentName = (vm.speakerRenameDraft[spk.name] ?? spk.name).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let isDup = (draftCounts[currentName] ?? 0) > 1
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
                                 Text(spk.name)
@@ -1118,18 +1184,39 @@ struct MeetingsView: View {
                                     .foregroundColor(.secondary)
                                     .frame(width: 44, alignment: .trailing)
                             }
-                            if !spk.sampleText.isEmpty {
+                            if let sug = vm.speakerSuggestions[spk.name] {
+                                let badgeColor: Color = sug.confidence == "high" ? .green : (sug.confidence == "medium" ? .orange : .secondary)
+                                let badgeLabel = sug.confidence == "high" ? "Cao" : (sug.confidence == "medium" ? "TB" : "Thấp")
+                                HStack(spacing: 6) {
+                                    Text("Gợi ý: \(sug.suggestedName) (\(badgeLabel))")
+                                        .font(.caption2.bold())
+                                        .foregroundColor(badgeColor)
+                                    if !sug.evidence.isEmpty {
+                                        Text(sug.evidence)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .padding(.leading, 104)
+                            } else if !spk.sampleText.isEmpty {
                                 Text("“\(spk.sampleText)”")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
                                     .padding(.leading, 104)
                             }
+                            if isDup {
+                                Text("⚠ Trùng tên với người nói khác — nên thêm họ/vai trò để dễ phân biệt.")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                                    .padding(.leading, 104)
+                            }
                         }
                     }
                 }
             }
-            .frame(maxHeight: 240)
+            .frame(maxHeight: 260)
 
             Divider()
             Toggle("Tự điền danh sách vào mục 'Người tham dự'", isOn: $vm.syncAttendeesOnRename)
@@ -1150,7 +1237,7 @@ struct MeetingsView: View {
             }
         }
         .padding(14)
-        .frame(width: 410)
+        .frame(width: 450)
     }
 
     private func applyQuickSpeakerRename(_ speakers: [MeetingRecorder.DetectedSpeaker]) {

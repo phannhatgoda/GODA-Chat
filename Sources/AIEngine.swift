@@ -489,6 +489,274 @@ enum AIEngine {
         return withMarkdown(buildOfflineReport(messages: cleaned, periodLabel: periodLabel, accountNames: accountNames, allLinks: allLinks, note: note))
     }
 
+    // MARK: - AI Auto-Identify Speakers from Meeting Context (Host Introductions / Self-Intros)
+
+    struct SpeakerNameSuggestion: Equatable {
+        let speakerLabel: String
+        let suggestedName: String
+        let confidence: String // "high" | "medium" | "low"
+        let evidence: String
+    }
+
+    static func parseSpeakerSuggestionsJSON(_ raw: String, allowedLabels: Set<String>) -> [SpeakerNameSuggestion] {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: .newlines)
+            if lines.count >= 3 {
+                cleaned = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        struct RawItem: Decodable {
+            let label: String?
+            let speaker: String?
+            let name: String?
+            let suggestedName: String?
+            let confidence: String?
+            let evidence: String?
+            let reason: String?
+        }
+        struct Wrapper: Decodable {
+            let suggestions: [RawItem]?
+        }
+
+        let lowerToOriginal = Dictionary(uniqueKeysWithValues: allowedLabels.map { ($0.lowercased(), $0) })
+        let items: [RawItem]
+        if let startObj = cleaned.firstIndex(of: "{"),
+           let endObj = cleaned.lastIndex(of: "}"),
+           startObj < endObj,
+           let data = String(cleaned[startObj...endObj]).data(using: .utf8),
+           let wrapped = try? JSONDecoder().decode(Wrapper.self, from: data),
+           let list = wrapped.suggestions {
+            items = list
+        } else if let startArr = cleaned.firstIndex(of: "["),
+                  let endArr = cleaned.lastIndex(of: "]"),
+                  startArr < endArr,
+                  let data = String(cleaned[startArr...endArr]).data(using: .utf8),
+                  let list = try? JSONDecoder().decode([RawItem].self, from: data) {
+            items = list
+        } else {
+            return []
+        }
+
+        let invalidNames: Set<String> = [
+            "unknown", "n/a", "none", "null", "không rõ", "chưa rõ", "chưa biết", "người nói"
+        ]
+        var seen: Set<String> = []
+        var out: [SpeakerNameSuggestion] = []
+        for it in items {
+            let rawLabel = (it.label ?? it.speaker ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let matchedLabel = lowerToOriginal[rawLabel.lowercased()], !seen.contains(matchedLabel) else { continue }
+            let rawName = (it.name ?? it.suggestedName ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+            guard rawName.count >= 2 && rawName.count <= 48 else { continue }
+            let nameLower = rawName.lowercased()
+            if nameLower == matchedLabel.lowercased() || invalidNames.contains(nameLower) || nameLower.hasPrefix("speaker ") {
+                continue
+            }
+            let confRaw = (it.confidence ?? "medium").lowercased()
+            let conf: String
+            if confRaw.contains("high") || confRaw.contains("cao") { conf = "high" }
+            else if confRaw.contains("low") || confRaw.contains("thấp") { conf = "low" }
+            else { conf = "medium" }
+            let ev = (it.evidence ?? it.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            seen.insert(matchedLabel)
+            out.append(SpeakerNameSuggestion(speakerLabel: matchedLabel, suggestedName: rawName, confidence: conf, evidence: String(ev.prefix(120))))
+        }
+        return out
+    }
+
+    /// Zero-latency offline heuristic for clear Vietnamese/English self-intros and direct host handoffs.
+    static func inferSpeakerNamesOffline(from transcript: String, allowedLabels: [String]) -> [SpeakerNameSuggestion] {
+        struct Turn { let ts: String; let speaker: String; let text: String }
+        var turns: [Turn] = []
+        for line in transcript.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { continue }
+            let ts = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let rest = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
+            guard let colon = rest.firstIndex(of: ":") else { continue }
+            let spk = String(rest[..<colon]).trimmingCharacters(in: .whitespaces)
+            let body = String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !spk.isEmpty && !body.isEmpty { turns.append(Turn(ts: ts, speaker: spk, text: body)) }
+        }
+        let allowedSet = Set(allowedLabels)
+        var found: [String: SpeakerNameSuggestion] = [:]
+
+        // Keep trigger words case-insensitive (?i:...) while requiring CAPITALIZED proper names ([\p{Lu}][\p{Ll}]*)
+        // so Vietnamese trailing lowercase words like "bên thiết", "nói trước", "báo cáo" are NEVER captured!
+        let selfIntroRegex = try? NSRegularExpression(
+            pattern: #"\b(?i:mình|em|tôi|anh|chị|i'm|i am|my name is)\s+(?i:là|tên|tên là)\s+((?:\p{Lu}\p{Ll}+)(?:\s+\p{Lu}\p{Ll}+){0,2})\b"#
+        )
+        let hostHandoffRegex = try? NSRegularExpression(
+            pattern: #"\b(?i:mời|xin mời|nhờ|chuyển sang|đến lượt|tiếp theo là)\s+((?:(?i:anh|chị|bạn|em|sếp)\s+)?\p{Lu}\p{Ll}+(?:\s+\p{Lu}\p{Ll}+){0,2})\b"#
+        )
+        let stopWords: Set<String> = [
+            "anh", "chị", "bạn", "em", "sếp", "bên", "nói", "xem", "báo", "cáo", "phát", "biểu",
+            "trình", "bày", "chia", "sẻ", "đọc", "chúng", "tôi", "mình", "nhóm", "mọi", "người", "trước", "đi"
+        ]
+
+        // 1) Explicit self-introductions (high confidence)
+        for t in turns where allowedSet.contains(t.speaker) && found[t.speaker] == nil {
+            guard let re = selfIntroRegex else { break }
+            let ns = t.text as NSString
+            if let m = re.firstMatch(in: t.text, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 {
+                let candidate = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let firstWord = candidate.components(separatedBy: " ").first?.lowercased() ?? ""
+                if candidate.count >= 2 && !stopWords.contains(firstWord) {
+                    found[t.speaker] = SpeakerNameSuggestion(
+                        speakerLabel: t.speaker,
+                        suggestedName: candidate,
+                        confidence: "high",
+                        evidence: "\(t.ts) — \"\(String(t.text.prefix(65)))\""
+                    )
+                }
+            }
+        }
+
+        // 2) Host handoff -> next DIFFERENT speaker (medium confidence)
+        for i in 0..<max(0, turns.count - 1) {
+            let cur = turns[i]
+            let nxt = turns[i + 1]
+            guard nxt.speaker != cur.speaker, allowedSet.contains(nxt.speaker), found[nxt.speaker] == nil else { continue }
+            guard let re = hostHandoffRegex else { break }
+            let ns = cur.text as NSString
+            if let m = re.firstMatch(in: cur.text, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 {
+                var words = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .whitespaces)
+                while let last = words.last, stopWords.contains(last.lowercased()) { words.removeLast() }
+                // Require at least one real capitalized name token (not just an honorific like "bạn"/"anh")
+                let realNameTokens = words.filter { !stopWords.contains($0.lowercased()) }
+                let candidate = words.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.count >= 2 && !realNameTokens.isEmpty {
+                    found[nxt.speaker] = SpeakerNameSuggestion(
+                        speakerLabel: nxt.speaker,
+                        suggestedName: candidate,
+                        confidence: "medium",
+                        evidence: "Sau \(cur.speaker) (\(cur.ts)): \"\(String(cur.text.prefix(55)))\""
+                    )
+                }
+            }
+        }
+
+        return allowedLabels.compactMap { found[$0] }
+    }
+
+    static func suggestSpeakerNames(
+        meeting: MeetingRecord,
+        speakerLabels: [String],
+        settings: AISettings
+    ) async -> (suggestions: [SpeakerNameSuggestion], engineUsed: String, note: String?) {
+        let cleanLabels = speakerLabels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleanLabels.isEmpty, !meeting.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ([], "Offline", "Chưa có lời thoại để phân tích.")
+        }
+
+        let transcript = sanitizeText(meeting.transcript)
+        let excerpt: String
+        if transcript.count <= 15_000 {
+            excerpt = transcript
+        } else {
+            excerpt = String(transcript.prefix(11_500)) + "\n...\n" + String(transcript.suffix(3_000))
+        }
+        let glossaryTerms = MeetingRecorder.parseGlossaryTerms(settings.godaMitGlossary)
+        let glossaryHint = glossaryTerms.isEmpty ? "" : "\nDanh sách tên riêng / nhân sự gợi ý (giữ đúng chính tả): \(glossaryTerms.joined(separator: ", "))."
+
+        let systemPrompt = """
+        Bạn là chuyên gia phân tích transcript cuộc họp tiếng Việt.
+        Nhiệm vụ: dựa vào lời giới thiệu đầu cuộc họp, cách tự xưng ("em Minh", "mình là Dương"), hoặc khi host mời ai nói ("mời chị Dương báo cáo" -> lượt người nói ngay sau đó trả lời), hãy suy đoán TÊN THẬT cho từng nhãn người nói dưới đây:
+        \(cleanLabels.joined(separator: ", "))\(glossaryHint)
+
+        Quy tắc chặt chẽ:
+        - CHỈ đoán khi có bằng chứng rõ trong transcript. Nếu không chắc, BỎ QUA nhãn đó (KHÔNG bịa tên).
+        - Không gán cùng một tên cho 2 nhãn khác nhau trừ khi thực sự rõ ràng.
+        - Trả về DUY NHẤT JSON hợp lệ:
+        {"suggestions":[{"label":"Speaker 1","name":"Anh Nhật","confidence":"high|medium|low","evidence":"00:12 - câu trích ngắn làm bằng chứng"}]}
+        """
+        let userPrompt = "Transcript:\n\(excerpt)"
+
+        var rawText: String?
+        var engineUsed = ""
+        var reason: String?
+
+        let tryOllama: () async -> String? = {
+            let status = await checkOllama(endpoint: settings.ollamaEndpoint)
+            guard status.online else { reason = "Ollama chưa chạy"; return nil }
+            let model = settings.ollamaModel.isEmpty ? (status.models.first ?? "qwen2.5:7b") : settings.ollamaModel
+            let (txt, err) = await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: userPrompt, jsonMode: true)
+            if txt == nil { reason = err ?? "Ollama lỗi" }
+            return txt
+        }
+
+        let tryCloudList: ([AIProviderMode]) async -> Void = { order in
+            guard meeting.allowCloudAI else {
+                reason = "Bật 'Cloud OK' để dùng \(meeting.aiMode.rawValue) đoán tên"
+                return
+            }
+            let safeUser = PrivacyRedactor.redact(userPrompt, settings: settings).text
+            for p in order {
+                switch p {
+                case .gemini:
+                    let key = KeychainStore.load(.geminiAPIKey)
+                    guard !key.isEmpty else { continue }
+                    if let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "Gemini (\(settings.geminiModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "GODA MiT Đoán tên", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                case .groq:
+                    let key = KeychainStore.load(.groqAPIKey)
+                    guard !key.isEmpty else { continue }
+                    if let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "Groq (\(settings.groqModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "GODA MiT Đoán tên", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                case .anthropic:
+                    let key = KeychainStore.load(.anthropicAPIKey)
+                    guard !key.isEmpty else { continue }
+                    if let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "Claude (\(settings.anthropicModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: "GODA MiT Đoán tên", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                case .openAICompat:
+                    let key = KeychainStore.load(.openAIAPIKey)
+                    guard !key.isEmpty else { continue }
+                    if let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser) {
+                        rawText = txt; engineUsed = "OpenAI (\(settings.openAIModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: "GODA MiT Đoán tên", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    }
+                default: break
+                }
+                if rawText != nil { break }
+            }
+        }
+
+        switch meeting.aiMode {
+        case .localFirst:
+            if let r = await tryOllama() {
+                rawText = r; engineUsed = "Ollama Local (\(settings.ollamaModel))"
+            } else if meeting.allowCloudAI && settings.allowFallbackToCloud {
+                await tryCloudList([.groq, .gemini, .anthropic, .openAICompat])
+            }
+        case .ollama, .appleLocal:
+            if let r = await tryOllama() {
+                rawText = r; engineUsed = "Ollama Local (\(settings.ollamaModel))"
+            }
+        case .gemini, .groq, .anthropic, .openAICompat:
+            await tryCloudList([meeting.aiMode])
+        case .offlineRule:
+            break
+        }
+
+        let allowedSet = Set(cleanLabels)
+        if let raw = rawText {
+            let parsed = parseSpeakerSuggestionsJSON(raw, allowedLabels: allowedSet)
+            if !parsed.isEmpty {
+                return (parsed, engineUsed, nil)
+            }
+        }
+
+        let offline = inferSpeakerNamesOffline(from: transcript, allowedLabels: cleanLabels)
+        let note = reason ?? (offline.isEmpty ? "Chưa thấy đoạn giới thiệu rõ tên trong transcript." : "Đã dùng phân tích nhanh Offline.")
+        return (offline, offline.isEmpty ? (engineUsed.isEmpty ? "Offline" : engineUsed) : "Offline Heuristic", note)
+    }
+
     // MARK: - AI Meeting Minutes Generator (GODA MiT)
     static func generateMeetingMinutes(
         meeting: MeetingRecord,
