@@ -476,6 +476,12 @@ struct MeetingsView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
 
+                        if !recorder.speechStatusLine.isEmpty && (recorder.isRecording || recorder.speechStatusLine.contains("Lỗi")) {
+                            Text(recorder.speechStatusLine)
+                                .font(.caption2)
+                                .foregroundColor(recorder.speechStatusLine.contains("Lỗi") ? .red : GodaTheme.royalBlue)
+                        }
+
                         Divider()
 
                         // Audio Source Controls (fixes Bluetooth HFP dinosaur distortion!)
