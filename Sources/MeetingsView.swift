@@ -64,9 +64,9 @@ struct MeetingsView: View {
             // Left list of saved meetings
             VStack(spacing: 0) {
                 HStack {
-                    Label("GODA Họp", systemImage: "waveform.and.mic")
+                    Label("GODA MiT", systemImage: "waveform.and.mic")
                         .font(.headline)
-                        .foregroundColor(Color(hex: "#1D4ED8"))
+                        .foregroundColor(Color(hex: "#0F766E"))
                     Spacer()
                     Button {
                         vm.createNew()
@@ -152,7 +152,7 @@ struct MeetingsView: View {
                     Image(systemName: "waveform.and.doc")
                         .font(.system(size: 46))
                         .foregroundColor(Color(hex: "#1D4ED8").opacity(0.75))
-                    Text("GODA Họp — AI Ghi biên bản cuộc họp")
+                    Text("GODA MiT — AI Ghi biên bản cuộc họp")
                         .font(.title3.bold())
                     Text("Ghi âm trực tiếp hoặc tải file âm thanh, chép lời tiếng Việt Local (macOS Speech / Whisper CLI) hoặc Cloud, sinh biên bản bằng GODA AI, sửa như Docs, xuất file .docx chuẩn và gửi thẳng qua Zalo / FPT Chat / Outlook.")
                         .multilineTextAlignment(.center)
@@ -223,24 +223,88 @@ struct MeetingsView: View {
                     .disabled(vm.isGenerating)
                 }
 
-                // Compact metadata row
-                HStack(spacing: 12) {
+                // Compact metadata row + explicit AI Engine selector for GODA MiT
+                HStack(spacing: 10) {
                     Picker("", selection: binding(\.template)) {
                         ForEach(MeetingTemplate.allCases) { t in Text(t.rawValue).tag(t) }
                     }
                     .labelsHidden()
-                    .frame(width: 165)
+                    .frame(width: 155)
                     .controlSize(.small)
 
                     TextField("Địa điểm / Kênh", text: binding(\.location))
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 140)
+                        .frame(width: 120)
                         .controlSize(.small)
 
                     TextField("Người tham dự (vd: Anh A, Chị Hạnh…)", text: binding(\.attendees))
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                 }
+
+                // Explicit AI & STT engine configuration bar right inside GODA MiT
+                HStack(spacing: 8) {
+                    Image(systemName: vm.draft?.aiMode.isCloud == true ? "cloud.fill" : "desktopcomputer")
+                        .font(.caption)
+                        .foregroundColor(vm.draft?.aiMode.isCloud == true ? .orange : .green)
+                    Text("AI viết biên bản:")
+                        .font(.caption.bold())
+                    Picker("", selection: binding(\.aiMode)) {
+                        ForEach(AIProviderMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 205)
+                    .controlSize(.small)
+                    .onChange(of: vm.draft?.aiMode) { _, newMode in
+                        if let mode = newMode, mode.isCloud, vm.draft?.allowCloudAI == false {
+                            vm.draft?.allowCloudAI = true
+                            app.showToast("Đã bật Cloud OK cho cuộc họp này (\(mode.rawValue))")
+                        }
+                        vm.saveDraft()
+                    }
+
+                    if let mode = vm.draft?.aiMode, mode.isCloud {
+                        let hasKey: Bool = {
+                            switch mode {
+                            case .gemini: return !KeychainStore.load(.geminiAPIKey).isEmpty
+                            case .groq: return !KeychainStore.load(.groqAPIKey).isEmpty
+                            case .anthropic: return !KeychainStore.load(.anthropicAPIKey).isEmpty
+                            case .openAICompat: return !KeychainStore.load(.openAIAPIKey).isEmpty
+                            default: return true
+                            }
+                        }()
+                        if !hasKey {
+                            Button("Nhập API key…") {
+                                app.activeScreen = .settings
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                            .controlSize(.mini)
+                        } else {
+                            Text("Đã có key (Keychain)")
+                                .font(.caption2)
+                                .foregroundColor(.green)
+                        }
+                    } else if vm.draft?.aiMode == .ollama {
+                        Text("Model: \(app.config.aiSettings.ollamaModel)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer()
+                    Button("Cài đặt AI") {
+                        app.activeScreen = .settings
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.borderless)
+                    .foregroundColor(Color(hex: "#1D4ED8"))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
 
                 // Tabs + Copy / Export / Send toolbar
                 HStack(spacing: 8) {

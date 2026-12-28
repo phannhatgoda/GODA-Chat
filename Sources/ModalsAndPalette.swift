@@ -172,7 +172,7 @@ struct CommandPaletteView: View {
                     paletteRow(icon: "sparkles", title: "Mở GODA AI & Tóm tắt ngay", tint: Color(hex: "#F59E0B")) {
                         app.activeScreen = .godaAI; dismiss()
                     }
-                    paletteRow(icon: "waveform.and.mic", title: "Mở GODA Họp (Ghi âm & Biên bản AI)", tint: Color(hex: "#0F766E")) {
+                    paletteRow(icon: "waveform.and.mic", title: "Mở GODA MiT (Ghi âm & Biên bản AI)", tint: Color(hex: "#0F766E")) {
                         app.activeScreen = .meetings; dismiss()
                     }
                     paletteRow(icon: "plus.circle.fill", title: "Thêm tài khoản mới", tint: Color(hex: "#1D4ED8")) {

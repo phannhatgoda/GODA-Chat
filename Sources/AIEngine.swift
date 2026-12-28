@@ -351,11 +351,12 @@ enum AIEngine {
         return withMarkdown(buildOfflineReport(messages: cleaned, periodLabel: periodLabel, accountNames: accountNames, allLinks: allLinks, note: note))
     }
 
-    // MARK: - AI Meeting Minutes Generator (GODA Họp)
+    // MARK: - AI Meeting Minutes Generator (GODA MiT)
     static func generateMeetingMinutes(
         meeting: MeetingRecord,
         settings: AISettings
     ) async -> MeetingMinutesAIResult {
+        let selectedMode = meeting.aiMode
         let cleanTranscript = sanitizeText(meeting.transcript)
         let dateFmt = DateFormatter()
         dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
@@ -390,66 +391,101 @@ enum AIEngine {
 
         var rawText: String?
         var engineUsed = "Offline Rule-Based (100% Local)"
+        var reason: String?
 
-        // Local-first pipeline
-        if !settings.preferredMode.isCloud || !meeting.allowCloudAI {
-            if case .localFirst = settings.preferredMode {
-                #if canImport(FoundationModels)
-                if #available(macOS 26.0, *), case .available = SystemLanguageModel.default.availability {
-                    let s = LanguageModelSession(instructions: systemPrompt)
-                    rawText = try? await s.respond(to: userPrompt).content
-                    if rawText != nil { engineUsed = "Apple Intelligence (Local)" }
-                }
-                #endif
+        let tryApple: () async -> String? = {
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *), case .available = SystemLanguageModel.default.availability {
+                let s = LanguageModelSession(instructions: systemPrompt)
+                let resp = try? await s.respond(to: userPrompt).content
+                if resp == nil { reason = "Apple Intelligence không phản hồi" }
+                return resp
             }
-            if rawText == nil {
-                let status = await checkOllama(endpoint: settings.ollamaEndpoint)
-                if status.online {
-                    let model = settings.ollamaModel.isEmpty ? (status.models.first ?? "qwen2.5:7b") : settings.ollamaModel
-                    let (txt, _) = await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: userPrompt, jsonMode: true)
-                    if let txt {
-                        rawText = txt
-                        engineUsed = "Ollama Local (\(model))"
-                    }
-                }
-            }
+            #endif
+            reason = "Apple Intelligence chưa sẵn sàng"
+            return nil
         }
 
-        // Cloud BYOK only if explicitly enabled for this meeting
-        if rawText == nil && meeting.allowCloudAI && (settings.preferredMode.isCloud || settings.allowFallbackToCloud) {
+        let tryOllama: () async -> String? = {
+            let status = await checkOllama(endpoint: settings.ollamaEndpoint)
+            guard status.online else {
+                reason = "Ollama chưa chạy"
+                return nil
+            }
+            let model = settings.ollamaModel.isEmpty ? (status.models.first ?? "qwen2.5:7b") : settings.ollamaModel
+            let (txt, err) = await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: userPrompt, jsonMode: true)
+            if txt == nil { reason = err ?? "Ollama lỗi" }
+            return txt
+        }
+
+        let tryCloudList: ([AIProviderMode]) async -> Void = { order in
+            guard meeting.allowCloudAI else {
+                reason = "Đã chặn Cloud — bật 'Cloud OK' để dùng \(selectedMode.rawValue)"
+                return
+            }
             let redacted = PrivacyRedactor.redact(userPrompt, settings: settings)
             let safeUser = redacted.text
-            let order: [AIProviderMode] = settings.preferredMode.isCloud ? [settings.preferredMode] : [.gemini, .groq, .anthropic, .openAICompat]
             for p in order {
                 switch p {
                 case .gemini:
                     let key = KeychainStore.load(.geminiAPIKey)
-                    if !key.isEmpty, let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser) {
+                    guard !key.isEmpty else { reason = "Chưa nhập Gemini API key"; continue }
+                    if let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser) {
                         rawText = txt; engineUsed = "Google Gemini (\(settings.geminiModel))"
-                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                    }
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else { reason = "Lỗi gọi Gemini API" }
                 case .groq:
                     let key = KeychainStore.load(.groqAPIKey)
-                    if !key.isEmpty, let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser) {
+                    guard !key.isEmpty else { reason = "Chưa nhập Groq API key"; continue }
+                    if let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser) {
                         rawText = txt; engineUsed = "Groq (\(settings.groqModel))"
-                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                    }
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else { reason = "Lỗi gọi Groq API" }
                 case .anthropic:
                     let key = KeychainStore.load(.anthropicAPIKey)
-                    if !key.isEmpty, let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser) {
+                    guard !key.isEmpty else { reason = "Chưa nhập Claude API key"; continue }
+                    if let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser) {
                         rawText = txt; engineUsed = "Claude (\(settings.anthropicModel))"
-                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                    }
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else { reason = "Lỗi gọi Claude API" }
                 case .openAICompat:
                     let key = KeychainStore.load(.openAIAPIKey)
-                    if !key.isEmpty, let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser) {
+                    guard !key.isEmpty else { reason = "Chưa nhập OpenAI API key"; continue }
+                    if let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser) {
                         rawText = txt; engineUsed = "OpenAI (\(settings.openAIModel))"
-                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: "Biên bản: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                    }
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else { reason = "Lỗi gọi OpenAI API" }
                 default: break
                 }
                 if rawText != nil { break }
             }
+        }
+
+        switch selectedMode {
+        case .localFirst:
+            if let r = await tryApple() {
+                rawText = r; engineUsed = "Apple Intelligence (Local)"
+            } else if let r = await tryOllama() {
+                rawText = r; engineUsed = "Ollama Local (\(settings.ollamaModel))"
+            } else if meeting.allowCloudAI && settings.allowFallbackToCloud {
+                await tryCloudList([.gemini, .groq, .anthropic, .openAICompat])
+            }
+        case .appleLocal:
+            if let r = await tryApple() {
+                rawText = r; engineUsed = "Apple Intelligence (Local)"
+            }
+        case .ollama:
+            if let r = await tryOllama() {
+                rawText = r; engineUsed = "Ollama Local (\(settings.ollamaModel))"
+            }
+        case .gemini, .groq, .anthropic, .openAICompat:
+            await tryCloudList([selectedMode])
+        case .offlineRule:
+            break
+        }
+
+        if rawText == nil, let reason {
+            engineUsed = "Offline Rule-Based (\(reason))"
         }
 
         struct MinutesPayload: Codable {

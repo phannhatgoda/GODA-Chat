@@ -256,7 +256,7 @@ struct DownloadRecord: Identifiable, Hashable {
     var isFailed: Bool = false
 }
 
-// MARK: - AI Meeting Minutes (GODA Họp)
+// MARK: - AI Meeting Minutes (GODA MiT)
 enum MeetingTemplate: String, Codable, CaseIterable, Identifiable {
     case general = "Họp chung"
     case weeklyStandup = "Họp tuần (Standup)"
@@ -296,6 +296,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var location: String = "Trực tuyến"
     var attendees: String = ""
     var template: MeetingTemplate = .general
+    var aiMode: AIProviderMode = .localFirst
     var allowCloudAI: Bool = false // Local-first by default!
     var engineUsed: String = ""
     var audioFilePath: String?
@@ -304,6 +305,59 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var minutesMarkdown: String = ""
     var actionItems: [MeetingActionItem] = []
     var updatedAt: Date = Date()
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        meetingDate: Date = Date(),
+        location: String = "Trực tuyến",
+        attendees: String = "",
+        template: MeetingTemplate = .general,
+        aiMode: AIProviderMode = .localFirst,
+        allowCloudAI: Bool = false,
+        engineUsed: String = "",
+        audioFilePath: String? = nil,
+        durationSeconds: Double = 0,
+        transcript: String = "",
+        minutesMarkdown: String = "",
+        actionItems: [MeetingActionItem] = [],
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.meetingDate = meetingDate
+        self.location = location
+        self.attendees = attendees
+        self.template = template
+        self.aiMode = aiMode
+        self.allowCloudAI = allowCloudAI
+        self.engineUsed = engineUsed
+        self.audioFilePath = audioFilePath
+        self.durationSeconds = durationSeconds
+        self.transcript = transcript
+        self.minutesMarkdown = minutesMarkdown
+        self.actionItems = actionItems
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        title = (try? c.decode(String.self, forKey: .title)) ?? "Cuộc họp"
+        meetingDate = (try? c.decode(Date.self, forKey: .meetingDate)) ?? Date()
+        location = (try? c.decode(String.self, forKey: .location)) ?? "Trực tuyến"
+        attendees = (try? c.decode(String.self, forKey: .attendees)) ?? ""
+        template = (try? c.decode(MeetingTemplate.self, forKey: .template)) ?? .general
+        aiMode = (try? c.decode(AIProviderMode.self, forKey: .aiMode)) ?? .localFirst
+        allowCloudAI = (try? c.decode(Bool.self, forKey: .allowCloudAI)) ?? false
+        engineUsed = (try? c.decode(String.self, forKey: .engineUsed)) ?? ""
+        audioFilePath = try? c.decode(String?.self, forKey: .audioFilePath)
+        durationSeconds = (try? c.decode(Double.self, forKey: .durationSeconds)) ?? 0
+        transcript = (try? c.decode(String.self, forKey: .transcript)) ?? ""
+        minutesMarkdown = (try? c.decode(String.self, forKey: .minutesMarkdown)) ?? ""
+        actionItems = (try? c.decode([MeetingActionItem].self, forKey: .actionItems)) ?? []
+        updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()
+    }
 }
 
 struct AppConfig: Codable {

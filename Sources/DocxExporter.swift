@@ -37,7 +37,7 @@ enum DocxExporter {
             <p class="meta"><b>Người tham dự:</b> \(escapeHTML(meeting.attendees.isEmpty ? "Chưa ghi nhận" : meeting.attendees))</p>
           </div>
           \(htmlBody)
-          <div class="footer">Biên bản được tạo &amp; chỉnh sửa bằng <b>GODA Chat • GODA Họp</b> (\(escapeHTML(meeting.engineUsed))).</div>
+          <div class="footer">Biên bản được tạo &amp; chỉnh sửa bằng <b>GODA Chat • GODA MiT</b> (\(escapeHTML(meeting.engineUsed))).</div>
         </body>
         </html>
         """
