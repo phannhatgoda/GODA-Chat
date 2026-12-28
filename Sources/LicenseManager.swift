@@ -50,7 +50,7 @@ final class LicenseManager: ObservableObject {
 
     /// Bật `true` khi bạn muốn khóa cứng tính năng Pro sau khi hết hạn dùng thử.
     /// Hiện để `false` (chế độ Preview mềm) để người dùng hiện tại xem đếm ngược & test nhập key mà chưa bị khóa.
-    static let enforcePaywall: Bool = false
+    nonisolated static let enforcePaywall: Bool = false
 
     /// Link trang nâng cấp Pro (thay bằng URL thanh toán / landing page của GODA ONE khi mở bán).
     static let upgradeURLString: String = "https://www.goda.media"

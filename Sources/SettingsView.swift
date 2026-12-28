@@ -315,6 +315,60 @@ struct SettingsView: View {
                         }
                         .controlSize(.small)
                     }
+
+                    Divider()
+
+                    Toggle("Bật lịch tự thức / tự ngủ theo giờ", isOn: $app.config.enableSleepWakeSchedule)
+                        .font(.subheadline.weight(.medium))
+                        .onChange(of: app.config.enableSleepWakeSchedule) { _, _ in app.saveConfig() }
+
+                    if app.config.enableSleepWakeSchedule {
+                        HStack(spacing: 16) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "sunrise.fill").foregroundColor(GodaTheme.goldBronze)
+                                Text("Tự thức:").font(.caption.bold())
+                                Picker("", selection: $app.config.autoWakeHour) {
+                                    ForEach(0..<24, id: \.self) { h in Text(String(format: "%02d", h)).tag(h) }
+                                }
+                                .labelsHidden().frame(width: 58)
+                                .onChange(of: app.config.autoWakeHour) { _, _ in app.saveConfig() }
+                                Text(":")
+                                Picker("", selection: $app.config.autoWakeMinute) {
+                                    ForEach([0, 15, 30, 45], id: \.self) { m in Text(String(format: "%02d", m)).tag(m) }
+                                }
+                                .labelsHidden().frame(width: 58)
+                                .onChange(of: app.config.autoWakeMinute) { _, _ in app.saveConfig() }
+                            }
+
+                            HStack(spacing: 6) {
+                                Image(systemName: "moon.stars.fill").foregroundColor(GodaTheme.navy)
+                                Text("Tự ngủ:").font(.caption.bold())
+                                Picker("", selection: $app.config.autoSleepHour) {
+                                    ForEach(0..<24, id: \.self) { h in Text(String(format: "%02d", h)).tag(h) }
+                                }
+                                .labelsHidden().frame(width: 58)
+                                .onChange(of: app.config.autoSleepHour) { _, _ in app.saveConfig() }
+                                Text(":")
+                                Picker("", selection: $app.config.autoSleepMinute) {
+                                    ForEach([0, 15, 30, 45], id: \.self) { m in Text(String(format: "%02d", m)).tag(m) }
+                                }
+                                .labelsHidden().frame(width: 58)
+                                .onChange(of: app.config.autoSleepMinute) { _, _ in app.saveConfig() }
+                            }
+                        }
+
+                        Toggle("Chỉ áp dụng Thứ 2 – Thứ 6", isOn: $app.config.sleepWakeWeekdaysOnly)
+                            .font(.caption)
+                            .onChange(of: app.config.sleepWakeWeekdaysOnly) { _, _ in app.saveConfig() }
+
+                        Toggle("Khi tới giờ tự ngủ, cho ngủ cả tài khoản \"Luôn thức\"", isOn: $app.config.sleepAlwaysAwakeOnSchedule)
+                            .font(.caption)
+                            .onChange(of: app.config.sleepAlwaysAwakeOnSchedule) { _, _ in app.saveConfig() }
+
+                        Text("Đang bật: Tự thức lúc \(String(format: "%02d:%02d", app.config.autoWakeHour, app.config.autoWakeMinute)) • Tự ngủ lúc \(String(format: "%02d:%02d", app.config.autoSleepHour, app.config.autoSleepMinute)) (\(app.config.sleepWakeWeekdaysOnly ? "Thứ 2 – Thứ 6" : "Mọi ngày")).")
+                            .font(.caption2)
+                            .foregroundColor(GodaTheme.royalBlue)
+                    }
                 }
                 .padding(8)
             }

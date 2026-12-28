@@ -1,6 +1,38 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
+
+final class SidebarDragVM: ObservableObject {
+    @Published var draggingAccountID: UUID? = nil
+}
+
+struct AccountReorderDropDelegate: DropDelegate {
+    let targetID: UUID
+    let app: AppState
+    let dragVM: SidebarDragVM
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID = dragVM.draggingAccountID, draggedID != targetID else { return }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            app.reorderAccount(draggedID: draggedID, onto: targetID, persist: false)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        if let draggedID = dragVM.draggingAccountID {
+            app.reorderAccount(draggedID: draggedID, onto: targetID, persist: true)
+        } else {
+            app.saveConfig()
+        }
+        dragVM.draggingAccountID = nil
+        return true
+    }
+}
 
 struct WebViewContainer: NSViewRepresentable {
     @ObservedObject var session: AccountWebSession
@@ -95,6 +127,7 @@ final class HoverStateVM: ObservableObject {
 
 struct MainView: View {
     @EnvironmentObject var app: AppState
+    @StateObject private var dragVM = SidebarDragVM()
 
     private var sidebarExpanded: Bool {
         app.config.sidebarWidth >= 136
@@ -247,6 +280,15 @@ struct MainView: View {
                             app.selectAccount(acc.id)
                         }
                         .padding(.horizontal, 6)
+                        .opacity(dragVM.draggingAccountID == acc.id ? 0.45 : 1.0)
+                        .onDrag {
+                            dragVM.draggingAccountID = acc.id
+                            return NSItemProvider(object: acc.id.uuidString as NSString)
+                        }
+                        .onDrop(
+                            of: [UTType.text],
+                            delegate: AccountReorderDropDelegate(targetID: acc.id, app: app, dragVM: dragVM)
+                        )
                         .contextMenu {
                             let isSleepingNow = (app.pool.existingSession(for: acc.id)?.isSleeping ?? true)
                             Button(isSleepingNow ? "Đánh thức" : "Cho ngủ (giải phóng RAM)") {

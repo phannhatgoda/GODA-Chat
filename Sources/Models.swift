@@ -538,6 +538,13 @@ struct AppConfig: Codable {
     // General & Window UX
     var defaultAutoSleepMinutes: Int = 15
     var maxAwakeAccounts: Int = 3 // Lazy + auto-sleep keeps RAM lean on 16GB Macs! (0 = unlimited)
+    var enableSleepWakeSchedule: Bool = false
+    var autoWakeHour: Int = 8
+    var autoWakeMinute: Int = 0
+    var autoSleepHour: Int = 18
+    var autoSleepMinute: Int = 30
+    var sleepWakeWeekdaysOnly: Bool = true
+    var sleepAlwaysAwakeOnSchedule: Bool = true
     var sidebarWidth: Double = 84
     var aiPanelWidth: Double = 330
     var splitViewRatio: Double = 0.5
@@ -606,6 +613,13 @@ struct AppConfig: Codable {
         quickReplies = (try? c.decode([QuickReplySnippet].self, forKey: .quickReplies)) ?? QuickReplySnippet.defaults
         defaultAutoSleepMinutes = (try? c.decode(Int.self, forKey: .defaultAutoSleepMinutes)) ?? 25
         maxAwakeAccounts = (try? c.decode(Int.self, forKey: .maxAwakeAccounts)) ?? 0
+        enableSleepWakeSchedule = (try? c.decode(Bool.self, forKey: .enableSleepWakeSchedule)) ?? false
+        autoWakeHour = (try? c.decode(Int.self, forKey: .autoWakeHour)) ?? 8
+        autoWakeMinute = (try? c.decode(Int.self, forKey: .autoWakeMinute)) ?? 0
+        autoSleepHour = (try? c.decode(Int.self, forKey: .autoSleepHour)) ?? 18
+        autoSleepMinute = (try? c.decode(Int.self, forKey: .autoSleepMinute)) ?? 30
+        sleepWakeWeekdaysOnly = (try? c.decode(Bool.self, forKey: .sleepWakeWeekdaysOnly)) ?? true
+        sleepAlwaysAwakeOnSchedule = (try? c.decode(Bool.self, forKey: .sleepAlwaysAwakeOnSchedule)) ?? true
         sidebarWidth = (try? c.decode(Double.self, forKey: .sidebarWidth)) ?? 84
         aiPanelWidth = (try? c.decode(Double.self, forKey: .aiPanelWidth)) ?? 330
         splitViewRatio = (try? c.decode(Double.self, forKey: .splitViewRatio)) ?? 0.5

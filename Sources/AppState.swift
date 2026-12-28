@@ -249,10 +249,14 @@ final class AppState: ObservableObject {
         showToast("Mở GODA MiT — bắt đầu ghi âm \(label)")
     }
 
+    private var lastAutoWakeDayKey: String = ""
+    private var lastAutoSleepDayKey: String = ""
+
     private func startTimers() {
         sleepTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.checkSleepWakeSchedule()
                 let activeID = self.activeAccount?.id
                 self.pool.checkAutoSleep(
                     activeAccountID: activeID,
@@ -402,6 +406,47 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
+    private func checkSleepWakeSchedule() {
+        guard config.enableSleepWakeSchedule else { return }
+        let cal = Calendar.current
+        let now = Date()
+        let weekday = cal.component(.weekday, from: now) // 1=Sun ... 7=Sat
+        if config.sleepWakeWeekdaysOnly && (weekday == 1 || weekday == 7) {
+            return
+        }
+        let hour = cal.component(.hour, from: now)
+        let minute = cal.component(.minute, from: now)
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let dayKey = df.string(from: now)
+
+        if hour == config.autoWakeHour && minute == config.autoWakeMinute && lastAutoWakeDayKey != dayKey {
+            lastAutoWakeDayKey = dayKey
+            let toWake = config.accounts.filter { $0.alwaysAwake || $0.includeInDigest }
+            Task { @MainActor in
+                for acc in toWake {
+                    self.pool.session(for: acc).wakeIfNeeded()
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+                self.showToast("Đã tự đánh thức \(toWake.count) tài khoản theo lịch (\(String(format: "%02d:%02d", self.config.autoWakeHour, self.config.autoWakeMinute)))")
+            }
+        }
+
+        if hour == config.autoSleepHour && minute == config.autoSleepMinute && lastAutoSleepDayKey != dayKey {
+            lastAutoSleepDayKey = dayKey
+            let activeID = activeAccount?.id
+            if config.sleepAlwaysAwakeOnSchedule {
+                for acc in config.accounts where acc.id != activeID {
+                    pool.removeSession(for: acc.id)
+                }
+                showToast("Đã tự cho ngủ các tài khoản nền theo lịch (\(String(format: "%02d:%02d", config.autoSleepHour, config.autoSleepMinute)))")
+            } else {
+                pool.sleepAllExcept(activeID)
+                showToast("Đã tự cho ngủ tab nền (giữ tài khoản Luôn thức) theo lịch")
+            }
+        }
+    }
+
     func moveAccount(from id: UUID, offset: Int) {
         guard let idx = config.accounts.firstIndex(where: { $0.id == id }) else { return }
         let newIdx = max(0, min(config.accounts.count - 1, idx + offset))
@@ -410,6 +455,20 @@ final class AppState: ObservableObject {
         config.accounts.insert(item, at: newIdx)
         for i in config.accounts.indices { config.accounts[i].sortOrder = i }
         saveConfig()
+    }
+
+    func reorderAccount(draggedID: UUID, onto targetID: UUID, persist: Bool = false) {
+        guard draggedID != targetID,
+              let fromIdx = config.accounts.firstIndex(where: { $0.id == draggedID }),
+              let toIdx = config.accounts.firstIndex(where: { $0.id == targetID }) else {
+            if persist { saveConfig() }
+            return
+        }
+        let moved = config.accounts.remove(at: fromIdx)
+        config.accounts.insert(moved, at: toIdx)
+        for i in config.accounts.indices { config.accounts[i].sortOrder = i }
+        objectWillChange.send()
+        if persist { saveConfig() }
     }
 
     func toggleSplitView() {
