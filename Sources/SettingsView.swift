@@ -41,6 +41,24 @@ final class SettingsViewModel: ObservableObject {
     @Published var ollamaStatusText = "Chưa kiểm tra"
     @Published var auditEntries: [CloudAuditEntry] = []
     @Published var notifStatus: UNAuthorizationStatus = .authorized
+
+    // Live reactive Keychain preview + verification status + fetched models!
+    @Published var keychainPreviews: [KeychainKey: String] = [:]
+    @Published var keyHasValue: [KeychainKey: Bool] = [:]
+    @Published var providerStatus: [KeychainKey: (ok: Bool, text: String)] = [:]
+    @Published var providerTesting: Set<KeychainKey> = []
+    @Published var availableModels: [KeychainKey: [String]] = [:]
+
+    func refreshKeychainCache() {
+        for k in KeychainKey.allCases {
+            let val = KeychainStore.load(k)
+            keyHasValue[k] = !val.isEmpty
+            keychainPreviews[k] = KeychainStore.maskedPreview(k)
+            if availableModels[k] == nil {
+                availableModels[k] = AIEngine.defaultModels(for: k)
+            }
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -112,6 +130,7 @@ struct SettingsView: View {
             .background(Color(NSColor.windowBackgroundColor))
         }
         .onAppear {
+            vm.refreshKeychainCache()
             vm.auditEntries = DatabaseStore.shared.fetchCloudAudit()
             Task { vm.notifStatus = await NotificationManager.shared.authorizationStatus() }
         }
@@ -769,28 +788,103 @@ struct SettingsView: View {
     }
 
     private func keyRow(label: String, keyType: KeychainKey, input: Binding<String>, model: Binding<String>) -> some View {
-        HStack {
-            Text(label).font(.caption.bold()).frame(width: 130, alignment: .leading)
-            SecureField("Keychain: \(KeychainStore.maskedPreview(keyType))", text: input)
-                .textFieldStyle(.roundedBorder)
-            TextField("Model", text: model)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 165)
-                .onChange(of: model.wrappedValue) { _, _ in app.saveConfig() }
-            Button("Lưu") {
-                if KeychainStore.save(input.wrappedValue, for: keyType) {
-                    input.wrappedValue = ""
-                    app.showToast("Đã lưu key \(label) vào macOS Keychain")
+        let isSaved = vm.keyHasValue[keyType] ?? !KeychainStore.load(keyType).isEmpty
+        let preview = vm.keychainPreviews[keyType] ?? KeychainStore.maskedPreview(keyType)
+        let isTesting = vm.providerTesting.contains(keyType)
+        let models = Array(Set((vm.availableModels[keyType] ?? AIEngine.defaultModels(for: keyType)) + [model.wrappedValue])).filter { !$0.isEmpty }.sorted()
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isSaved ? Color.green : Color.secondary.opacity(0.35))
+                        .frame(width: 7, height: 7)
+                    Text(label).font(.caption.bold())
                 }
-            }
-            .controlSize(.small)
-            if !KeychainStore.load(keyType).isEmpty {
-                Button("Xóa") {
-                    _ = KeychainStore.delete(keyType)
-                    app.showToast("Đã xóa key \(label)")
+                .frame(width: 140, alignment: .leading)
+
+                SecureField(isSaved ? "Đã lưu: \(preview)" : "Dán API key vào đây…", text: input)
+                    .textFieldStyle(.roundedBorder)
+
+                Picker("", selection: model) {
+                    ForEach(models, id: \.self) { m in
+                        Text(m).tag(m)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 210)
+                .onChange(of: model.wrappedValue) { _, _ in app.saveConfig() }
+
+                Button("Lưu") {
+                    guard !input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        app.showToast("Hãy dán API key trước khi bấm Lưu")
+                        return
+                    }
+                    if KeychainStore.save(input.wrappedValue, for: keyType) {
+                        input.wrappedValue = ""
+                        vm.refreshKeychainCache()
+                        app.showToast("Đã lưu key \(label) vào macOS Keychain")
+                        Task { await testProviderKey(keyType, modelBinding: model) }
+                    }
                 }
                 .controlSize(.small)
+
+                Button {
+                    Task { await testProviderKey(keyType, modelBinding: model) }
+                } label: {
+                    if isTesting {
+                        ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
+                    } else {
+                        Text("Kiểm tra")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!isSaved || isTesting)
+
+                if isSaved {
+                    Button("Xóa") {
+                        _ = KeychainStore.delete(keyType)
+                        vm.providerStatus.removeValue(forKey: keyType)
+                        vm.refreshKeychainCache()
+                        app.showToast("Đã xóa key \(label)")
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if let st = vm.providerStatus[keyType] {
+                HStack(spacing: 5) {
+                    Image(systemName: st.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                        .font(.caption2)
+                        .foregroundColor(st.ok ? .green : .red)
+                    Text(st.text)
+                        .font(.caption2)
+                        .foregroundColor(st.ok ? .green : .red)
+                }
+                .padding(.leading, 148)
+            } else if isSaved {
+                Text("Đã lưu trong Keychain (\(preview)) — bấm \"Kiểm tra\" để xác thực & tải danh sách model.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .padding(.leading, 148)
+            }
+            Divider().opacity(0.5)
+        }
+    }
+
+    private func testProviderKey(_ keyType: KeychainKey, modelBinding: Binding<String>) async {
+        vm.providerTesting.insert(keyType)
+        defer { vm.providerTesting.remove(keyType) }
+        let res = await AIEngine.testAPIKeyAndListModels(keyType: keyType, openAIBaseURL: app.config.aiSettings.openAIBaseURL)
+        vm.providerStatus[keyType] = (res.ok, res.message)
+        if res.ok && !res.models.isEmpty {
+            vm.availableModels[keyType] = res.models
+            if !res.models.contains(modelBinding.wrappedValue), let first = res.models.first {
+                modelBinding.wrappedValue = first
+                app.saveConfig()
             }
         }
+        app.showToast(res.message)
     }
 }

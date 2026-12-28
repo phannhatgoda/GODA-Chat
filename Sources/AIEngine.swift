@@ -82,6 +82,121 @@ enum AIEngine {
         return (true, names)
     }
 
+    static func defaultModels(for keyType: KeychainKey) -> [String] {
+        switch keyType {
+        case .geminiAPIKey:
+            return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+        case .groqAPIKey:
+            return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b"]
+        case .anthropicAPIKey:
+            return ["claude-sonnet-4-5", "claude-opus-4-5", "claude-3-5-haiku-latest"]
+        case .openAIAPIKey:
+            return ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"]
+        case .godaOpsToken:
+            return []
+        }
+    }
+
+    /// Validates a saved Keychain API key against the provider's live `/models` endpoint
+    /// and returns real available model IDs.
+    static func testAPIKeyAndListModels(keyType: KeychainKey, openAIBaseURL: String) async -> (ok: Bool, models: [String], message: String) {
+        let apiKey = KeychainStore.load(keyType)
+        guard !apiKey.isEmpty else {
+            return (false, [], "Chưa có API key trong Keychain.")
+        }
+
+        switch keyType {
+        case .groqAPIKey:
+            return await fetchOpenAIStyleModels(baseURL: "https://api.groq.com/openai/v1", apiKey: apiKey, providerLabel: "Groq")
+        case .openAIAPIKey:
+            return await fetchOpenAIStyleModels(baseURL: openAIBaseURL, apiKey: apiKey, providerLabel: "OpenAI-compat")
+        case .geminiAPIKey:
+            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(apiKey)") else {
+                return (false, [], "URL Gemini không hợp lệ.")
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                return (false, [], "Không kết nối được máy chủ Gemini.")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return (false, [], "Key Gemini không hợp lệ (HTTP \(http.statusCode)).")
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let arr = json["models"] as? [[String: Any]] else {
+                return (true, defaultModels(for: keyType), "Key hợp lệ (không đọc được danh sách model).")
+            }
+            let models = arr.compactMap { item -> String? in
+                guard let name = item["name"] as? String else { return nil }
+                let methods = (item["supportedGenerationMethods"] as? [String]) ?? []
+                guard methods.contains("generateContent") else { return nil }
+                let clean = name.replacingOccurrences(of: "models/", with: "")
+                return clean.contains("gemini") ? clean : nil
+            }.sorted()
+            return (true, models.isEmpty ? defaultModels(for: keyType) : models, "Key hợp lệ — đã tải \(models.count) model Gemini.")
+
+        case .anthropicAPIKey:
+            guard let url = URL(string: "https://api.anthropic.com/v1/models") else {
+                return (false, [], "URL Anthropic không hợp lệ.")
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                return (false, [], "Không kết nối được máy chủ Anthropic.")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return (false, [], "Key Claude không hợp lệ (HTTP \(http.statusCode)).")
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let arr = json["data"] as? [[String: Any]] else {
+                return (true, defaultModels(for: keyType), "Key Claude hợp lệ.")
+            }
+            let models = arr.compactMap { $0["id"] as? String }.sorted()
+            return (true, models.isEmpty ? defaultModels(for: keyType) : models, "Key hợp lệ — đã tải \(models.count) model Claude.")
+
+        case .godaOpsToken:
+            return (true, [], "Đã lưu token.")
+        }
+    }
+
+    private static func fetchOpenAIStyleModels(baseURL: String, apiKey: String, providerLabel: String) async -> (ok: Bool, models: [String], message: String) {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(base)/models") else {
+            return (false, [], "Base URL không hợp lệ.")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return (false, [], "Không kết nối được máy chủ \(providerLabel).")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                return (false, [], "Key \(providerLabel) bị từ chối (HTTP \(http.statusCode)) — kiểm tra lại key.")
+            }
+            return (false, [], "Lỗi \(providerLabel) (HTTP \(http.statusCode)).")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = json["data"] as? [[String: Any]] else {
+            return (true, [], "Key \(providerLabel) hợp lệ.")
+        }
+        // Filter out whisper/tts/embedding-only models so user picks chat/summary models cleanly
+        let models = arr.compactMap { item -> String? in
+            guard let id = item["id"] as? String else { return nil }
+            let low = id.lowercased()
+            if low.contains("whisper") || low.contains("tts") || low.contains("embed") || low.contains("guard") || low.contains("moderation") {
+                return nil
+            }
+            return id
+        }.sorted()
+        return (true, models, "Key \(providerLabel) hợp lệ — đã tải \(models.count) model.")
+    }
+
     /// Clean raw DOM/email noise (CSS blocks, duplicated timestamps, extra whitespace) before AI or offline analysis.
     static func sanitizeText(_ raw: String) -> String {
         var s = raw
