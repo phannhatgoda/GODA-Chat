@@ -163,8 +163,39 @@ struct AccountEditorSheet: View {
     }
 }
 
+@MainActor
 final class SearchTextModel: ObservableObject {
     @Published var text = ""
+    @Published var matchedMessages: [CapturedMessage] = []
+    @Published var matchedMeetings: [MeetingRecord] = []
+    @Published var isSearching: Bool = false
+    private var searchTask: Task<Void, Never>?
+
+    func updateQuery(_ q: String) {
+        searchTask?.cancel()
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else {
+            matchedMessages = []
+            matchedMeetings = []
+            isSearching = false
+            return
+        }
+        isSearching = true
+        searchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            let results = await Task.detached(priority: .userInitiated) {
+                (
+                    DatabaseStore.shared.searchMessages(query: trimmed, limit: 12),
+                    DatabaseStore.shared.searchMeetings(query: trimmed, limit: 8)
+                )
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.matchedMessages = results.0
+            self.matchedMeetings = results.1
+            self.isSearching = false
+        }
+    }
 }
 
 struct CommandPaletteView: View {
@@ -176,9 +207,15 @@ struct CommandPaletteView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-                TextField("Tìm tài khoản, lệnh nhanh, thông báo…", text: $vm.text)
+                TextField("Tìm toàn văn tin nhắn, email, biên bản họp, tài khoản…", text: $vm.text)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
+                    .onChange(of: vm.text) { _, newVal in
+                        vm.updateQuery(newVal)
+                    }
+                if vm.isSearching {
+                    ProgressView().scaleEffect(0.55).frame(width: 16, height: 16)
+                }
                 Button("Esc") { dismiss() }.buttonStyle(.borderless).font(.caption).foregroundColor(.secondary)
             }
             .padding(14)
@@ -187,62 +224,201 @@ struct CommandPaletteView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    let q = vm.text.folding(options: .diacriticInsensitive, locale: .current).lowercased()
+                    let q = DatabaseStore.normalizeForSearch(vm.text)
 
-                    paletteRow(icon: "sparkles", title: "Mở GODA AI & Tóm tắt ngay", tint: Color(hex: "#F0B55C")) {
-                        app.activeScreen = .godaAI; dismiss()
-                    }
-                    paletteRow(icon: "waveform.and.mic", title: "Mở GODA MiT (Ghi âm & Biên bản AI)", tint: Color(hex: "#C9853E")) {
-                        app.activeScreen = .meetings; dismiss()
-                    }
-                    paletteRow(icon: "plus.circle.fill", title: "Thêm tài khoản mới", tint: Color(hex: "#1E40AF")) {
-                        dismiss(); app.showAddAccountSheet = true
-                    }
-                    paletteRow(icon: "rectangle.split.2x1", title: app.isSplitView ? "Tắt Split View" : "Bật Split View (2 tài khoản)", tint: .secondary) {
-                        app.toggleSplitView(); dismiss()
-                    }
-                    paletteRow(icon: "gearshape.fill", title: "Cài đặt & Bảo mật AI", tint: .secondary) {
-                        app.activeScreen = .settings; dismiss()
+                    if q.isEmpty {
+                        // Keyboard shortcuts cheat-sheet pill bar (Superhuman speed!)
+                        HStack(spacing: 6) {
+                            shortcutChip("⌘1–9", "Tài khoản")
+                            shortcutChip("⌘⇧A", "GODA AI")
+                            shortcutChip("⌘⇧M", "GODA MiT")
+                            shortcutChip("⌘⇧R", "Ghi/Dừng")
+                            shortcutChip("⌘D", "Split View")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        Divider().padding(.vertical, 2)
                     }
 
-                    Divider().padding(.vertical, 4)
+                    // 1) Unified Global Search — GODA MiT Meetings
+                    if !vm.matchedMeetings.isEmpty {
+                        Text("Biên bản họp GODA MiT (\(vm.matchedMeetings.count))")
+                            .font(.caption2.bold())
+                            .foregroundColor(Color(hex: "#C9853E"))
+                            .padding(.horizontal, 10)
+                            .padding(.top, 4)
+                        ForEach(vm.matchedMeetings) { m in
+                            let snippet = Self.matchSnippet(in: [m.userNotes, m.minutesMarkdown, m.transcript].joined(separator: " "), query: vm.text)
+                            paletteRow(
+                                icon: "waveform.and.doc",
+                                title: m.title,
+                                subtitle: snippet.isEmpty ? m.template.rawValue : snippet,
+                                tint: Color(hex: "#C9853E")
+                            ) {
+                                app.pendingOpenMeetingID = m.id
+                                app.activeScreen = .meetings
+                                dismiss()
+                            }
+                        }
+                        Divider().padding(.vertical, 4)
+                    }
+
+                    // 2) Unified Global Search — Captured Messages & Emails (Zalo / FPT Chat / Messenger / Outlook)
+                    if !vm.matchedMessages.isEmpty {
+                        Text("Tin nhắn & Email (\(vm.matchedMessages.count))")
+                            .font(.caption2.bold())
+                            .foregroundColor(Color(hex: "#1E40AF"))
+                            .padding(.horizontal, 10)
+                            .padding(.top, 2)
+                        ForEach(vm.matchedMessages) { msg in
+                            let header = "\(msg.accountName) • \(msg.threadTitle.isEmpty ? msg.sender : msg.threadTitle)"
+                            let bodyPreview = "\(msg.sender): \(msg.content.replacingOccurrences(of: "\n", with: " "))"
+                            paletteRow(
+                                icon: msg.adapter == "outlook" || msg.adapter == "gmail" ? "envelope.fill" : "bubble.left.fill",
+                                title: header,
+                                subtitle: bodyPreview,
+                                tint: Color(hex: "#1E40AF")
+                            ) {
+                                let threadTarget = msg.threadTitle
+                                app.selectAccount(msg.accountID)
+                                if let acc = app.config.accounts.first(where: { $0.id == msg.accountID }), !threadTarget.isEmpty {
+                                    Task {
+                                        try? await Task.sleep(nanoseconds: 250_000_000)
+                                        let ok = await app.pool.session(for: acc).openThreadByTitle(threadTarget)
+                                        if !ok {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(threadTarget, forType: .string)
+                                        }
+                                    }
+                                }
+                                dismiss()
+                            }
+                        }
+                        Divider().padding(.vertical, 4)
+                    }
+
+                    if q.isEmpty || "goda ai tom tat".contains(q) {
+                        paletteRow(icon: "sparkles", title: "Mở GODA AI & Tóm tắt ngay", subtitle: "⌘⇧A", tint: Color(hex: "#F0B55C")) {
+                            app.activeScreen = .godaAI; dismiss()
+                        }
+                    }
+                    if q.isEmpty || "goda mit ghi am bien ban hop".contains(q) {
+                        paletteRow(icon: "waveform.and.mic", title: "Mở GODA MiT (Ghi âm & Biên bản AI)", subtitle: "⌘⇧M", tint: Color(hex: "#C9853E")) {
+                            app.activeScreen = .meetings; dismiss()
+                        }
+                        paletteRow(icon: "record.circle.fill", title: "Bắt đầu / Dừng ghi âm cuộc họp ngay", subtitle: "⌘⇧R", tint: .red) {
+                            dismiss()
+                            app.activeScreen = .meetings
+                            app.pendingToggleMeetingRecord = true
+                        }
+                    }
+                    if q.isEmpty || "them tai khoan add".contains(q) {
+                        paletteRow(icon: "plus.circle.fill", title: "Thêm tài khoản mới", subtitle: "⌘N", tint: Color(hex: "#1E40AF")) {
+                            dismiss(); app.showAddAccountSheet = true
+                        }
+                    }
+                    if q.isEmpty || "split view chia man".contains(q) {
+                        paletteRow(icon: "rectangle.split.2x1", title: app.isSplitView ? "Tắt Split View" : "Bật Split View (2 tài khoản)", subtitle: "⌘D", tint: .secondary) {
+                            app.toggleSplitView(); dismiss()
+                        }
+                    }
+                    if q.isEmpty || "cai dat bao mat settings ai".contains(q) {
+                        paletteRow(icon: "gearshape.fill", title: "Cài đặt & Bảo mật AI", subtitle: "", tint: .secondary) {
+                            app.activeScreen = .settings; dismiss()
+                        }
+                    }
 
                     let matchedAccounts = app.config.accounts.filter {
-                        q.isEmpty || $0.name.folding(options: .diacriticInsensitive, locale: .current).lowercased().contains(q)
+                        q.isEmpty || DatabaseStore.normalizeForSearch($0.name).contains(q)
                     }
-                    ForEach(matchedAccounts) { acc in
-                        paletteRow(icon: acc.symbolName, title: "Chuyển sang \(acc.name)", tint: Color(hex: acc.colorHex)) {
-                            app.selectAccount(acc.id); dismiss()
+                    if !matchedAccounts.isEmpty {
+                        Divider().padding(.vertical, 4)
+                        Text("Tài khoản (\(matchedAccounts.count))").font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 10)
+                        ForEach(Array(matchedAccounts.enumerated()), id: \.element.id) { idx, acc in
+                            paletteRow(
+                                icon: acc.symbolName,
+                                title: "Chuyển sang \(acc.name)",
+                                subtitle: idx < 9 ? "⌘\(idx + 1)" : "",
+                                tint: Color(hex: acc.colorHex)
+                            ) {
+                                app.selectAccount(acc.id); dismiss()
+                            }
                         }
                     }
 
                     if !q.isEmpty {
                         let matchedNotifs = app.notifications.filter {
-                            ($0.title + " " + $0.body).folding(options: .diacriticInsensitive, locale: .current).lowercased().contains(q)
-                        }.prefix(8)
+                            DatabaseStore.normalizeForSearch($0.title + " " + $0.body).contains(q)
+                        }.prefix(6)
                         if !matchedNotifs.isEmpty {
                             Divider().padding(.vertical, 4)
                             Text("Thông báo khớp").font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 10)
                             ForEach(Array(matchedNotifs)) { n in
-                                paletteRow(icon: "bell.fill", title: "\(n.accountName): \(n.title) — \(n.body)", tint: .blue) {
+                                paletteRow(icon: "bell.fill", title: n.accountName, subtitle: "\(n.title) — \(n.body)", tint: .blue) {
                                     app.selectAccount(n.accountID); dismiss()
                                 }
                             }
                         }
                     }
+
+                    if q.count >= 2 && !vm.isSearching && vm.matchedMessages.isEmpty && vm.matchedMeetings.isEmpty && matchedAccounts.isEmpty {
+                        Text("Không tìm thấy tin nhắn, email hay biên bản họp nào khớp \"\(vm.text)\".")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .padding(18)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
                 }
                 .padding(8)
             }
         }
-        .frame(width: 520, height: 380)
+        .frame(width: 600, height: 470)
     }
 
-    private func paletteRow(icon: String, title: String, tint: Color, action: @escaping () -> Void) -> some View {
+    private func shortcutChip(_ key: String, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            Text(key)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    private static func matchSnippet(in text: String, query: String) -> String {
+        let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !flat.isEmpty else { return "" }
+        let normFlat = DatabaseStore.normalizeForSearch(flat)
+        let normQ = DatabaseStore.normalizeForSearch(query)
+        guard !normQ.isEmpty, let range = normFlat.range(of: normQ) else {
+            return String(flat.prefix(90))
+        }
+        let pos = normFlat.distance(from: normFlat.startIndex, to: range.lowerBound)
+        let startOffset = max(0, pos - 28)
+        let sIdx = flat.index(flat.startIndex, offsetBy: min(startOffset, flat.count))
+        let eIdx = flat.index(sIdx, offsetBy: min(100, flat.distance(from: sIdx, to: flat.endIndex)))
+        return (startOffset > 0 ? "…" : "") + String(flat[sIdx..<eIdx])
+    }
+
+    private func paletteRow(icon: String, title: String, subtitle: String = "", tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: icon).foregroundColor(tint).frame(width: 20)
-                Text(title).font(.system(size: 13)).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    if !subtitle.isEmpty && !["⌘⇧A", "⌘⇧M", "⌘⇧R", "⌘N", "⌘D"].contains(subtitle) && !subtitle.hasPrefix("⌘") {
+                        Text(subtitle).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                    }
+                }
                 Spacer()
+                if subtitle.hasPrefix("⌘") {
+                    Text(subtitle)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -284,7 +460,7 @@ struct NotificationsDrawer: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    let q = vm.text.folding(options: .diacriticInsensitive, locale: .current).lowercased()
+                    let q = DatabaseStore.normalizeForSearch(vm.text)
                     let list = app.notifications.filter {
                         q.isEmpty || ($0.accountName + " " + $0.title + " " + $0.body).folding(options: .diacriticInsensitive, locale: .current).lowercased().contains(q)
                     }

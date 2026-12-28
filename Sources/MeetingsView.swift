@@ -22,6 +22,8 @@ final class MeetingsViewModel: ObservableObject {
     @Published var isSuggestingSpeakers: Bool = false
     @Published var speakerSuggestions: [String: AIEngine.SpeakerNameSuggestion] = [:]
     @Published var speakerSuggestStatus: String = ""
+    @Published var showMetaAndAIConfig: Bool = false
+    @Published var showHybridNotes: Bool = true
 
     func reload() {
         meetings = DatabaseStore.shared.fetchMeetings()
@@ -215,6 +217,17 @@ struct MeetingsView: View {
             app.meetingDetector.isCurrentlyRecording = {
                 rec.isRecording
             }
+            if let openID = app.pendingOpenMeetingID {
+                app.pendingOpenMeetingID = nil
+                if let found = vm.meetings.first(where: { $0.id == openID }) {
+                    vm.selectedMeetingID = found.id
+                    vm.draft = found
+                }
+            }
+            if app.pendingToggleMeetingRecord {
+                app.pendingToggleMeetingRecord = false
+                toggleMeetingRecordingFromShortcut()
+            }
             if let detected = app.pendingAutoStartMeetingLabel {
                 app.pendingAutoStartMeetingLabel = nil
                 if !recorder.isRecording {
@@ -222,6 +235,20 @@ struct MeetingsView: View {
                     startMeetingRecording()
                 }
             }
+        }
+        .onChange(of: app.pendingOpenMeetingID) { _, newID in
+            guard let openID = newID else { return }
+            app.pendingOpenMeetingID = nil
+            vm.reload()
+            if let found = vm.meetings.first(where: { $0.id == openID }) {
+                vm.selectedMeetingID = found.id
+                vm.draft = found
+            }
+        }
+        .onChange(of: app.pendingToggleMeetingRecord) { _, shouldToggle in
+            guard shouldToggle else { return }
+            app.pendingToggleMeetingRecord = false
+            toggleMeetingRecordingFromShortcut()
         }
         .onChange(of: app.pendingAutoStartMeetingLabel) { _, newValue in
             guard let detected = newValue, !detected.isEmpty else { return }
@@ -260,15 +287,37 @@ struct MeetingsView: View {
     private var meetingWorkspace: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
+                // Compact primary toolbar (clean on 13-14" MacBook Air!)
+                HStack(spacing: 8) {
                     TextField("Tiêu đề cuộc họp", text: binding(\.title))
                         .font(.title3.bold())
                         .textFieldStyle(.plain)
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            vm.showMetaAndAIConfig.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: vm.draft?.aiMode.isCloud == true ? "cloud.fill" : "desktopcomputer")
+                                .font(.caption2)
+                                .foregroundColor(vm.draft?.aiMode.isCloud == true ? .orange : .green)
+                            Text(vm.showMetaAndAIConfig ? "Ẩn thông tin" : "Thông tin & AI")
+                                .font(.caption2.bold())
+                            Image(systemName: vm.showMetaAndAIConfig ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.1), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
                     Toggle(isOn: binding(\.allowCloudAI)) {
-                        Label(vm.draft?.allowCloudAI == true ? "Cloud OK" : "Chỉ Local", systemImage: vm.draft?.allowCloudAI == true ? "cloud" : "lock.fill")
-                            .font(.caption.bold())
+                        Text(vm.draft?.allowCloudAI == true ? "Cloud OK" : "Local")
+                            .font(.caption2.bold())
                     }
                     .toggleStyle(.switch)
                     .controlSize(.mini)
@@ -277,134 +326,24 @@ struct MeetingsView: View {
                     Button {
                         Task { await runGenerateMinutes() }
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             if vm.isGenerating {
-                                ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
+                                ProgressView().scaleEffect(0.55).frame(width: 12, height: 12)
                             } else {
                                 Image(systemName: "sparkles")
                             }
-                            Text(vm.isGenerating ? "Đang viết biên bản…" : "AI Viết biên bản")
+                            Text(vm.isGenerating ? "Đang viết…" : "AI Viết biên bản")
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(hex: "#1E40AF"))
                     .controlSize(.small)
                     .disabled(vm.isGenerating)
-                }
-
-                HStack(spacing: 10) {
-                    Picker("", selection: binding(\.template)) {
-                        ForEach(MeetingTemplate.allCases) { t in Text(t.rawValue).tag(t) }
-                    }
-                    .labelsHidden()
-                    .frame(width: 155)
-                    .controlSize(.small)
-
-                    TextField("Địa điểm / Kênh", text: binding(\.location))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 120)
-                        .controlSize(.small)
-
-                    TextField("Người tham dự (vd: Anh A, Chị Hạnh…)", text: binding(\.attendees))
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                }
-
-                // Explicit AI engine selector right inside GODA MiT
-                HStack(spacing: 8) {
-                    Image(systemName: vm.draft?.aiMode.isCloud == true ? "cloud.fill" : "desktopcomputer")
-                        .font(.caption)
-                        .foregroundColor(vm.draft?.aiMode.isCloud == true ? .orange : .green)
-                    Text("AI viết biên bản:")
-                        .font(.caption.bold())
-                    Picker("", selection: binding(\.aiMode)) {
-                        ForEach(AIProviderMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 205)
-                    .controlSize(.small)
-                    .onChange(of: vm.draft?.aiMode) { _, newMode in
-                        if let mode = newMode, mode.isCloud, vm.draft?.allowCloudAI == false {
-                            vm.draft?.allowCloudAI = true
-                            app.showToast("Đã bật Cloud OK cho cuộc họp này (\(mode.rawValue))")
-                        }
-                        vm.saveDraft()
-                    }
-
-                    if let mode = vm.draft?.aiMode, mode.isCloud {
-                        let hasKey: Bool = {
-                            switch mode {
-                            case .gemini: return !KeychainStore.load(.geminiAPIKey).isEmpty
-                            case .groq: return !KeychainStore.load(.groqAPIKey).isEmpty
-                            case .anthropic: return !KeychainStore.load(.anthropicAPIKey).isEmpty
-                            case .openAICompat: return !KeychainStore.load(.openAIAPIKey).isEmpty
-                            default: return true
-                            }
-                        }()
-                        if !hasKey {
-                            Button("Nhập API key…") { app.activeScreen = .settings }
-                                .font(.caption2)
-                                .buttonStyle(.bordered)
-                                .tint(.orange)
-                                .controlSize(.mini)
-                        } else {
-                            Text("Đã có key (Keychain)").font(.caption2).foregroundColor(.green)
-                        }
-                    } else if vm.draft?.aiMode == .ollama {
-                        Text("Model: \(app.config.aiSettings.ollamaModel)")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-                    Button("Cài đặt AI") { app.activeScreen = .settings }
-                        .font(.caption2)
-                        .buttonStyle(.borderless)
-                        .foregroundColor(Color(hex: "#1E40AF"))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-
-                // Reordered Tabs: Ghi âm & Audio FIRST!
-                HStack(spacing: 8) {
-                    Picker("", selection: $vm.activeTab) {
-                        Text("Ghi âm & Audio").tag(0)
-                        Text("Transcript gốc").tag(1)
-                        Text("Biên bản (Sửa như Docs)").tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 400)
-
-                    Spacer()
-
-                    Button("Copy Transcript") {
-                        let txt = recorder.isRecording ? recorder.formattedTranscript() : (vm.draft?.transcript ?? "")
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(txt, forType: .string)
-                        app.showToast("Đã copy transcript cuộc họp")
-                    }
-                    .controlSize(.small)
-
-                    Button("Copy Biên bản") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(vm.draft?.minutesMarkdown ?? "", forType: .string)
-                        app.showToast("Đã copy biên bản cuộc họp")
-                    }
-                    .controlSize(.small)
-
-                    Menu("Xuất file") {
-                        Button("Tải về Word (.docx đã định dạng)…") { exportDocx() }
-                        Button("Tải về Web (.html đã định dạng)…") { exportHTML() }
-                        Button("Tải về Markdown (.md)…") { exportMarkdown() }
-                    }
-                    .controlSize(.small)
 
                     Button {
                         vm.showSendPicker = true
                     } label: {
-                        Label("Gửi nhanh…", systemImage: "paperplane.fill")
+                        Label("Gửi", systemImage: "paperplane.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(hex: "#C9853E"))
@@ -412,9 +351,127 @@ struct MeetingsView: View {
                     .popover(isPresented: $vm.showSendPicker) {
                         sendToAccountPopover
                     }
+
+                    Menu {
+                        Button("Copy Transcript") {
+                            let txt = recorder.isRecording ? recorder.formattedTranscript() : (vm.draft?.transcript ?? "")
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(txt, forType: .string)
+                            app.showToast("Đã copy transcript cuộc họp")
+                        }
+                        Button("Copy Biên bản") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(vm.draft?.minutesMarkdown ?? "", forType: .string)
+                            app.showToast("Đã copy biên bản cuộc họp")
+                        }
+                        Divider()
+                        Button("Xuất Word (.docx đã định dạng)…") { exportDocx() }
+                        Button("Xuất Web (.html đã định dạng)…") { exportHTML() }
+                        Button("Xuất Markdown (.md)…") { exportMarkdown() }
+                        Divider()
+                        Button("Cài đặt AI & Từ điển tên riêng…") { app.activeScreen = .settings }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 16))
+                            .foregroundColor(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 24)
+                    .help("Copy, xuất file & cài đặt")
+                }
+
+                // Collapsible metadata & AI configuration strip
+                if vm.showMetaAndAIConfig {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Picker("", selection: binding(\.template)) {
+                                ForEach(MeetingTemplate.allCases) { t in Text(t.rawValue).tag(t) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 155)
+                            .controlSize(.small)
+
+                            TextField("Địa điểm / Kênh", text: binding(\.location))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 130)
+                                .controlSize(.small)
+
+                            TextField("Người tham dự (vd: Anh A, Chị Hạnh…)", text: binding(\.attendees))
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("AI viết biên bản:")
+                                .font(.caption.bold())
+                            Picker("", selection: binding(\.aiMode)) {
+                                ForEach(AIProviderMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 205)
+                            .controlSize(.small)
+                            .onChange(of: vm.draft?.aiMode) { _, newMode in
+                                if let mode = newMode, mode.isCloud, vm.draft?.allowCloudAI == false {
+                                    vm.draft?.allowCloudAI = true
+                                    app.showToast("Đã bật Cloud OK cho cuộc họp này (\(mode.rawValue))")
+                                }
+                                vm.saveDraft()
+                            }
+
+                            if let mode = vm.draft?.aiMode, mode.isCloud {
+                                let hasKey: Bool = {
+                                    switch mode {
+                                    case .gemini: return !KeychainStore.load(.geminiAPIKey).isEmpty
+                                    case .groq: return !KeychainStore.load(.groqAPIKey).isEmpty
+                                    case .anthropic: return !KeychainStore.load(.anthropicAPIKey).isEmpty
+                                    case .openAICompat: return !KeychainStore.load(.openAIAPIKey).isEmpty
+                                    default: return true
+                                    }
+                                }()
+                                Text(hasKey ? "Đã có key ✓" : "Chưa có key")
+                                    .font(.caption2)
+                                    .foregroundColor(hasKey ? .green : .orange)
+                            } else if vm.draft?.aiMode == .ollama {
+                                Text("Model: \(app.config.aiSettings.ollamaModel)")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                // Clean tab bar + quick hint chip
+                HStack(spacing: 10) {
+                    Picker("", selection: $vm.activeTab) {
+                        Text("Ghi âm & Ghi chú").tag(0)
+                        Text("Transcript gốc").tag(1)
+                        Text("Biên bản (Docs)").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 390)
+
+                    Spacer()
+
+                    if !(vm.draft?.userNotes ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Label("Có ghi chú tay", systemImage: "note.text")
+                            .font(.caption2.bold())
+                            .foregroundColor(Color(hex: "#8F5810"))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(GodaTheme.goldTint, in: Capsule())
+                    }
+                    Text("⌘⇧R: Ghi/Dừng")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
             }
-            .padding(14)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
             .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
 
             Divider()
@@ -857,6 +914,47 @@ struct MeetingsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(Color(NSColor.windowBackgroundColor))
+
+                Divider()
+
+                // Granola-style Hybrid Notes: jot rough bullets while listening, AI prioritizes them in minutes!
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            vm.showHybridNotes.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "note.text")
+                                .font(.caption.bold())
+                                .foregroundColor(Color(hex: "#C9853E"))
+                            Text("Ghi chú tay nhanh (AI sẽ ưu tiên ý này khi viết biên bản)")
+                                .font(.caption.bold())
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: vm.showHybridNotes ? "chevron.up" : "chevron.down")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if vm.showHybridNotes {
+                        TextEditor(text: binding(\.userNotes))
+                            .font(.system(size: 12.5))
+                            .frame(height: 76)
+                            .padding(4)
+                            .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(GodaTheme.gold.opacity(0.45), lineWidth: 1))
+                            .onChange(of: vm.draft?.userNotes) { _, _ in
+                                vm.saveDraft()
+                            }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(GodaTheme.goldTint.opacity(0.55))
 
                 Divider()
 
@@ -1352,6 +1450,18 @@ struct MeetingsView: View {
             vm.draft?.audioFilePath = url.path
             vm.saveDraft()
             Task { await runTranscribe(url: url) }
+        }
+    }
+
+    private func toggleMeetingRecordingFromShortcut() {
+        if recorder.isRecording {
+            stopAndSaveActiveRecording()
+        } else {
+            if vm.draft == nil {
+                vm.createNew(defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
+            }
+            vm.activeTab = 0
+            startMeetingRecording()
         }
     }
 

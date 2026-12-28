@@ -472,6 +472,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var audioFilePath: String?
     var durationSeconds: Double = 0
     var transcript: String = ""
+    var userNotes: String = "" // Hybrid Notes (Granola-style rough bullets prioritized by AI)
     var minutesMarkdown: String = ""
     var actionItems: [MeetingActionItem] = []
     var updatedAt: Date = Date()
@@ -489,6 +490,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         audioFilePath: String? = nil,
         durationSeconds: Double = 0,
         transcript: String = "",
+        userNotes: String = "",
         minutesMarkdown: String = "",
         actionItems: [MeetingActionItem] = [],
         updatedAt: Date = Date()
@@ -505,6 +507,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.audioFilePath = audioFilePath
         self.durationSeconds = durationSeconds
         self.transcript = transcript
+        self.userNotes = userNotes
         self.minutesMarkdown = minutesMarkdown
         self.actionItems = actionItems
         self.updatedAt = updatedAt
@@ -524,6 +527,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         audioFilePath = try? c.decode(String?.self, forKey: .audioFilePath)
         durationSeconds = (try? c.decode(Double.self, forKey: .durationSeconds)) ?? 0
         transcript = (try? c.decode(String.self, forKey: .transcript)) ?? ""
+        userNotes = (try? c.decode(String.self, forKey: .userNotes)) ?? ""
         minutesMarkdown = (try? c.decode(String.self, forKey: .minutesMarkdown)) ?? ""
         actionItems = (try? c.decode([MeetingActionItem].self, forKey: .actionItems)) ?? []
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()

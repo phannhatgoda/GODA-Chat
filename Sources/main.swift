@@ -3,6 +3,7 @@ import SwiftUI
 
 extension Notification.Name {
     static let godaRefreshStatusBar = Notification.Name("com.goda.chat.refreshStatusBar")
+    static let godaToggleMeetingRecord = Notification.Name("com.goda.chat.toggleMeetingRecord")
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -134,16 +135,25 @@ struct GodaChatCommands: Commands {
             }
         }
         CommandMenu("GODA Chat") {
-            Button("Bảng lệnh nhanh") { app.showCommandPalette = true }
+            Button("Bảng lệnh & Tìm kiếm toàn văn") { app.showCommandPalette = true }
                 .keyboardShortcut("k", modifiers: .command)
             Button("Mở GODA AI") { app.activeScreen = .godaAI }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+            Button("Mở GODA AI (phím phụ)") { app.activeScreen = .godaAI }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
             Button("Mở GODA MiT (Biên bản AI)") { app.activeScreen = .meetings }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
+            Button("Bắt đầu / Dừng ghi âm GODA MiT") {
+                app.activeScreen = .meetings
+                app.pendingToggleMeetingRecord = true
+            }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
             Button("Tóm tắt GODA AI tài khoản hiện tại") { app.summarizeActiveAccountNow() }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
             Button("Hộp thông báo chung") { app.showNotificationsDrawer.toggle() }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+            Button("Phím tắt & Bảng lệnh") { app.showCommandPalette = true }
+                .keyboardShortcut("/", modifiers: .command)
             Button("Ẩn/hiện thanh điều hướng URL") {
                 app.config.showAddressBar.toggle()
                 app.saveConfig()

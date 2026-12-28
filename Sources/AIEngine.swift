@@ -779,9 +779,14 @@ enum AIEngine {
             ? ""
             : "\nTừ điển tên riêng / nhân sự / dự án cần giữ ĐÚNG chính tả: \(glossaryTerms.joined(separator: ", ")).\n"
 
+        let userNotesTrimmed = meeting.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hybridNotesBlock = userNotesTrimmed.isEmpty
+            ? ""
+            : "\nGhi chú tay nhanh của người dùng (ƯU TIÊN CAO NHẤT — dùng làm khung trọng tâm & mở rộng bằng số liệu/chi tiết từ transcript):\n\(String(userNotesTrimmed.prefix(4000)))\n"
+
         let systemPrompt = """
-        Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & GODA OPS).
-        Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối và soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
+        Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & Granola).
+        Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối\(userNotesTrimmed.isEmpty ? "" : " VÀ kết hợp chặt chẽ với ghi chú tay nhanh của người dùng") để soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
         Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "2 không 17" / "2.027" -> "2027").\(glossaryNote)
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
@@ -796,10 +801,10 @@ enum AIEngine {
           "risks": ["Rủi ro hoặc điểm cần lưu ý thực sự được nhắc tới"],
           "nextSteps": ["Bước tiếp theo cụ thể nếu có"]
         }
-        Chỉ dùng thông tin có trong transcript, KHÔNG bịa đặt. Viết tiếng Việt chuẩn, chuyên nghiệp.
+        Chỉ dùng thông tin có trong transcript\(userNotesTrimmed.isEmpty ? "" : " và ghi chú tay"), KHÔNG bịa đặt. Viết tiếng Việt chuẩn, chuyên nghiệp.
         """
 
-        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\n\nTranscript:\n\(String(cleanTranscript.prefix(20000)))"
+        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\n\nTranscript:\n\(String(cleanTranscript.prefix(20000)))"
 
         var rawText: String?
         var engineUsed = "Offline Rule-Based (100% Local)"

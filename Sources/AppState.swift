@@ -30,6 +30,8 @@ final class AppState: ObservableObject {
     @Published var showNotificationsDrawer: Bool = false
     @Published var showDownloadsPopover: Bool = false
     @Published var showQuickRepliesPopover: Bool = false
+    @Published var pendingOpenMeetingID: UUID? = nil
+    @Published var pendingToggleMeetingRecord: Bool = false
     @Published var toastMessage: String?
 
     let pool = WebViewPool()

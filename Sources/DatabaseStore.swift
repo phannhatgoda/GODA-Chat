@@ -362,6 +362,113 @@ final class DatabaseStore {
         }
     }
 
+    // MARK: - Unified Global Search (Command Palette ⌘K)
+
+    static func normalizeForSearch(_ text: String) -> String {
+        text.replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "D")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func searchMessages(query: String, limit: Int = 12) -> [CapturedMessage] {
+        let q = Self.normalizeForSearch(query)
+        guard q.count >= 2 else { return [] }
+        let rawTrim = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return queue.sync {
+            guard let db else { return [] }
+            // Fetch recent pool + exact SQL LIKE matches so Vietnamese diacritic-insensitive search works fast!
+            let sql = """
+                SELECT id, account_id, account_name, adapter, thread_id, thread_title, sender, is_me, content, links_json, captured_at, source
+                FROM captured_messages
+                WHERE content LIKE ? OR thread_title LIKE ? OR sender LIKE ?
+                ORDER BY captured_at DESC
+                LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            var matched: [CapturedMessage] = []
+            var seen: Set<String> = []
+            let pattern = "%\(rawTrim)%"
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_text(stmt, 1, pattern, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, pattern, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 3, pattern, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 4, Int32(limit))
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let msg = decodeMessageRow(stmt), !seen.contains(msg.id) {
+                        seen.insert(msg.id)
+                        matched.append(msg)
+                    }
+                }
+            }
+            if matched.count < limit {
+                // Diacritic-insensitive sweep over recent 400 rows (covers e.g. "bao cao" matching "báo cáo")
+                let recentSQL = """
+                    SELECT id, account_id, account_name, adapter, thread_id, thread_title, sender, is_me, content, links_json, captured_at, source
+                    FROM captured_messages
+                    ORDER BY captured_at DESC
+                    LIMIT 400;
+                """
+                var rStmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, recentSQL, -1, &rStmt, nil) == SQLITE_OK {
+                    defer { sqlite3_finalize(rStmt) }
+                    while sqlite3_step(rStmt) == SQLITE_ROW && matched.count < limit {
+                        guard let msg = decodeMessageRow(rStmt), !seen.contains(msg.id) else { continue }
+                        let hay = Self.normalizeForSearch("\(msg.threadTitle) \(msg.sender) \(msg.content)")
+                        if hay.contains(q) {
+                            seen.insert(msg.id)
+                            matched.append(msg)
+                        }
+                    }
+                }
+            }
+            return matched
+        }
+    }
+
+    func searchMeetings(query: String, limit: Int = 8) -> [MeetingRecord] {
+        let q = Self.normalizeForSearch(query)
+        guard q.count >= 2 else { return [] }
+        return fetchMeetings(limit: 120).filter { m in
+            let hay = Self.normalizeForSearch("\(m.title) \(m.attendees) \(m.userNotes) \(m.transcript) \(m.minutesMarkdown)")
+            return hay.contains(q)
+        }.prefix(limit).map { $0 }
+    }
+
+    private func decodeMessageRow(_ stmt: OpaquePointer?) -> CapturedMessage? {
+        guard
+            let id = colString(stmt, 0),
+            let accStr = colString(stmt, 1), let accID = UUID(uuidString: accStr),
+            let accName = colString(stmt, 2),
+            let adapter = colString(stmt, 3),
+            let threadID = colString(stmt, 4),
+            let threadTitle = colString(stmt, 5),
+            let sender = colString(stmt, 6),
+            let content = colString(stmt, 8),
+            let source = colString(stmt, 11)
+        else { return nil }
+        let isMe = sqlite3_column_int(stmt, 7) == 1
+        let linksStr = colString(stmt, 9) ?? "[]"
+        let links = (try? JSONDecoder().decode([String].self, from: Data(linksStr.utf8))) ?? []
+        let ts = sqlite3_column_double(stmt, 10)
+        return CapturedMessage(
+            id: id,
+            accountID: accID,
+            accountName: accName,
+            adapter: adapter,
+            threadID: threadID,
+            threadTitle: threadTitle,
+            sender: sender,
+            isMe: isMe,
+            content: content,
+            links: links,
+            capturedAt: Date(timeIntervalSince1970: ts),
+            source: source
+        )
+    }
+
     func logCloudAudit(_ entry: CloudAuditEntry) {
         queue.async { [weak self] in
             guard let self, let db = self.db else { return }
