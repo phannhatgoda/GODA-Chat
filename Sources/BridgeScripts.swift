@@ -111,6 +111,38 @@ enum BridgeScripts {
             void origShow;
           }
 
+          // 1b) Zalo Web keep-alive & auto-reactivate (prevents "Bạn đang mở Zalo trên một Tab khác..." grey screen!)
+          if (window.__GODA_ADAPTER__ === 'zalo') {
+            try {
+              Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+              Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+            } catch (_) {}
+
+            const reactivateZalo = () => {
+              const bodyText = (document.body?.innerText || '').toLowerCase();
+              const isInactiveOverlay = bodyText.includes('không sử dụng zalo quá lâu') ||
+                bodyText.includes('đang mở zalo trên một tab khác') ||
+                bodyText.includes('nhấn kích hoạt để sử dụng');
+              if (!isInactiveOverlay) return false;
+              const btns = Array.from(document.querySelectorAll('button, [role="button"], div, span, a'));
+              const btn = btns.find(el => {
+                const t = (el.textContent || '').trim().toLowerCase();
+                return (t === 'kích hoạt' || t === 'activate') && el.children.length <= 2;
+              });
+              if (btn) {
+                ['pointerdown', 'mousedown', 'mouseup', 'click'].forEach(evt => {
+                  try { btn.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window })); } catch (_) {}
+                });
+                return true;
+              }
+              return false;
+            };
+            window.__GODA_ZALO_REACTIVATE__ = reactivateZalo;
+            setInterval(reactivateZalo, 2000);
+            document.addEventListener('DOMContentLoaded', () => setTimeout(reactivateZalo, 600));
+            window.addEventListener('focus', reactivateZalo);
+          }
+
           // 2) Audio mute helper
           const applyMute = () => {
             document.querySelectorAll('audio, video').forEach(el => {

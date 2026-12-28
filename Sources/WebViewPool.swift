@@ -142,6 +142,9 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         lastActiveAt = Date()
         if isSleeping || webView.url == nil || webView.url?.absoluteString == "about:blank" {
             loadHome()
+        } else if account.adapter == .zalo {
+            // Immediately clear Zalo's inactivity overlay if present
+            webView.evaluateJavaScript("window.__GODA_ZALO_REACTIVATE__?.();")
         }
     }
 
