@@ -15,18 +15,18 @@ enum DocxExporter {
         <head>
         <meta charset="utf-8">
         <style>
-          body { font-family: -apple-system, "Segoe UI", Arial, sans-serif; color: #0f172a; font-size: 11.5pt; line-height: 1.5; margin: 28px; }
-          .banner { border-bottom: 3px solid #1d4ed8; padding-bottom: 10px; margin-bottom: 16px; }
-          h1 { color: #1d4ed8; font-size: 18pt; margin: 0 0 6px 0; }
-          h2 { color: #1e3a8a; font-size: 13pt; margin-top: 18px; margin-bottom: 6px; border-bottom: 1px solid #cbd5e1; padding-bottom: 3px; }
-          h3 { color: #0f172a; font-size: 11.5pt; margin-top: 12px; }
+          body { font-family: -apple-system, "Segoe UI", Arial, sans-serif; color: #132248; font-size: 11.5pt; line-height: 1.5; margin: 28px; }
+          .banner { border-bottom: 3px solid #F0B55C; padding-bottom: 10px; margin-bottom: 16px; }
+          h1 { color: #132248; font-size: 18pt; margin: 0 0 6px 0; }
+          h2 { color: #1E40AF; font-size: 13pt; margin-top: 18px; margin-bottom: 6px; border-bottom: 1px solid #F4C77E; padding-bottom: 3px; }
+          h3 { color: #132248; font-size: 11.5pt; margin-top: 12px; }
           .meta { font-size: 10pt; color: #475569; margin: 2px 0; }
           ul { margin-top: 4px; padding-left: 20px; }
           li { margin-bottom: 4px; }
           p { margin: 6px 0; }
           table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 10.5pt; }
           th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
-          th { background-color: #eff6ff; color: #1e3a8a; }
+          th { background-color: #FBF6EA; color: #132248; }
           .footer { margin-top: 24px; font-size: 9pt; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 8px; }
         </style>
         </head>

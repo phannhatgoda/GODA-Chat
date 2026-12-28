@@ -3,15 +3,51 @@ import Foundation
 enum BridgeScripts {
     /// Clean-room bridge injected at document start for every isolated WKWebView.
     /// Bridges web notifications, unread badges, and audio mute state to Swift.
-    static func coreBridgeScript(adapter: AdapterKind, isMuted: Bool) -> String {
+    static func coreBridgeScript(adapter: AdapterKind, isMuted: Bool, reduceMotion: Bool = false) -> String {
         let escapedAdapter = adapter.rawValue
         let mutedJS = isMuted ? "true" : "false"
+        let reduceJS = reduceMotion ? "true" : "false"
         return """
         (function() {
           if (window.__GODA_CHAT_BRIDGE__) return;
           window.__GODA_CHAT_BRIDGE__ = true;
           window.__GODA_ADAPTER__ = "\(escapedAdapter)";
           window.__GODA_MUTED__ = \(mutedJS);
+          window.__GODA_REDUCE_MOTION__ = \(reduceJS);
+
+          // 0) Reduce motion / RAM saver mode (disables animations, transitions, blurs & autoplay loops)
+          const applyReduceMotion = () => {
+            const id = '__goda_reduce_motion_css__';
+            let style = document.getElementById(id);
+            if (window.__GODA_REDUCE_MOTION__) {
+              if (!style) {
+                style = document.createElement('style');
+                style.id = id;
+                style.textContent = `
+                  *, *::before, *::after {
+                    animation-duration: 0.001ms !important;
+                    animation-iteration-count: 1 !important;
+                    transition-duration: 0.001ms !important;
+                    scroll-behavior: auto !important;
+                    backdrop-filter: none !important;
+                    -webkit-backdrop-filter: none !important;
+                  }
+                `;
+                (document.head || document.documentElement).appendChild(style);
+              }
+              document.querySelectorAll('video[autoplay], video[loop]').forEach(v => {
+                try { v.pause(); } catch (_) {}
+              });
+            } else if (style) {
+              style.remove();
+            }
+          };
+          window.__GODA_SET_REDUCE_MOTION__ = (flag) => {
+            window.__GODA_REDUCE_MOTION__ = Boolean(flag);
+            applyReduceMotion();
+          };
+          document.addEventListener('DOMContentLoaded', applyReduceMotion);
+          if (window.__GODA_REDUCE_MOTION__) applyReduceMotion();
 
           const post = (name, payload) => {
             try {
@@ -568,91 +604,154 @@ enum BridgeScripts {
         """
     }
 
-    /// Real multi-step "Mark all as read" sweep inside the web app:
-    /// 1) Clicks explicit "Mark all as read" button if available
-    /// 2) Switches to the "Chưa đọc" (Unread) filter tab on Zalo / FPT Chat if present
-    /// 3) Opens unread conversations sequentially so React marks them read server-side
-    static func markAllReadScript(adapter: AdapterKind) -> String {
+    /// Step 1 of real multi-round Mark All Read: click explicit "Mark all read" or switch to "Chưa đọc" filter tab.
+    static func markReadPrepareScript(adapter: AdapterKind) -> String {
         return """
         (function() {
           const ad = "\(adapter.rawValue)";
           const norm = (el) => ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase().trim();
+          const fireClick = (el) => {
+            if (!el) return;
+            ['pointerdown','mousedown','mouseup','click'].forEach(evt => {
+              try { el.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window })); } catch (_) {}
+            });
+          };
 
-          // 1) Explicit "Mark all as read" button
-          const allBtns = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], a'));
-          const markAllBtn = allBtns.find(el => {
+          // Try native "Mark all as read" button first
+          const btns = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], a'));
+          const markAll = btns.find(el => {
             const t = norm(el);
             return t.includes('đánh dấu tất cả') || t.includes('đọc tất cả') || t.includes('mark all as read') || t.includes('mark all read');
           });
-          if (markAllBtn) {
-            markAllBtn.click();
-            window.__GODA_RESET_BADGE__?.();
-            return 1;
+          if (markAll) {
+            fireClick(markAll);
+            return 'MARK_ALL_CLICKED';
           }
 
-          // 2) For FPT Chat / Zalo: click the "Chưa đọc" (Unread) filter pill first so unread items surface cleanly
+          // For FPT Chat & Zalo: click "Chưa đọc" / "Unread" filter pill so unread items jump to the top!
           if (ad === 'fptChat' || ad === 'zalo') {
-            const unreadTab = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], div, span')).find(el => {
+            const unreadTab = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], span, div')).find(el => {
               const t = (el.textContent || '').trim().toLowerCase();
-              return (t === 'chưa đọc' || t === 'unread') && el.children.length === 0;
+              const r = el.getBoundingClientRect();
+              return (t === 'chưa đọc' || t === 'unread') && r.width > 20 && r.height > 14 && el.children.length === 0;
             });
             if (unreadTab) {
-              unreadTab.click();
+              fireClick(unreadTab);
+              return 'UNREAD_FILTER_CLICKED';
             }
           }
+          if (ad === 'outlook') {
+            const unreadBtn = btns.find(el => norm(el).includes('chưa đọc') || norm(el).includes('unread'));
+            if (unreadBtn) { fireClick(unreadBtn); return 'UNREAD_FILTER_CLICKED'; }
+          }
+          return 'READY';
+        })();
+        """
+    }
 
-          const collectTargets = () => {
-            if (ad === 'zalo') {
-              return Array.from(document.querySelectorAll('.conv-item')).filter(el =>
-                el.querySelector('.badge, .z-noti-badge, .conv-item-unread, [data-id*="unread"]') ||
-                el.classList.contains('conv-item-unread')
-              );
-            } else if (ad === 'fptChat') {
-              const rows = Array.from(document.querySelectorAll('[class*="chat-list" i] > div, [role="listitem"], [class*="sidebar" i] a, [class*="conv" i]'));
-              return rows.filter(el => {
-                const badge = el.querySelector('[class*="badge" i], [class*="unread" i]');
-                return badge && /\\d+/.test((badge.textContent || '').trim());
-              });
-            } else if (ad === 'messenger') {
-              return Array.from(document.querySelectorAll('[role="navigation"] [role="row"] [aria-label*="Đánh dấu là đã đọc" i], [role="navigation"] [role="row"] [aria-label*="Mark as read" i]'));
-            } else if (ad === 'telegram') {
-              return Array.from(document.querySelectorAll('.chatlist-chat')).filter(el => el.querySelector('.badge:not(.is-muted)'));
-            } else if (ad === 'outlook') {
-              // Select all visible unread rows shortcut hint: try clicking unread filter or return 0 honestly
-              const unreadBtn = allBtns.find(el => norm(el).includes('chưa đọc') || norm(el).includes('unread'));
-              if (unreadBtn) unreadBtn.click();
-              return [];
-            }
-            return [];
+    /// Step 2 of real multi-round Mark All Read: finds the next unread conversation row in the left list pane,
+    /// dispatches full pointer/mouse click events so React marks it read on the server, and scrolls the chat pane.
+    static func markReadClickNextScript(adapter: AdapterKind, visitedKeys: [String]) -> String {
+        let visitedData = (try? JSONSerialization.data(withJSONObject: visitedKeys)) ?? Data("[]".utf8)
+        let visitedJSON = String(data: visitedData, encoding: .utf8) ?? "[]"
+        return """
+        (function() {
+          const ad = "\(adapter.rawValue)";
+          const visited = new Set(\(visitedJSON));
+          const fireClick = (el) => {
+            if (!el) return;
+            el.scrollIntoView({ block: 'center' });
+            ['pointerdown','mousedown','mouseup','click'].forEach(evt => {
+              try { el.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window })); } catch (_) {}
+            });
           };
 
-          // Wait briefly after clicking "Chưa đọc" filter so list re-renders, then step through items!
-          setTimeout(() => {
-            const targets = collectTargets().slice(0, 35);
-            targets.forEach((el, idx) => {
-              setTimeout(() => {
-                try {
-                  el.scrollIntoView({ block: 'nearest' });
-                  el.click();
-                } catch (_) {}
-              }, idx * 260);
-            });
-            // Wait until done, then re-evaluate real badge honestly (do NOT fake 0 forever!)
-            setTimeout(() => {
-              try {
-                if (ad === 'fptChat' || ad === 'zalo') {
-                  const allTab = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], span')).find(el => {
-                    const t = (el.textContent || '').trim().toLowerCase();
-                    return (t === 'tất cả' || t === 'all') && el.children.length === 0;
-                  });
-                  if (allTab) allTab.click();
-                }
-              } catch (_) {}
-            }, targets.length * 260 + 600);
-          }, 450);
+          const isInLeftListPane = (el) => {
+            const r = el.getBoundingClientRect();
+            return r.width >= 120 && r.height >= 36 && r.height <= 120 && r.left >= 0 && r.left < Math.min(480, window.innerWidth * 0.45) && r.top > 40;
+          };
 
+          let candidates = [];
+          if (ad === 'fptChat') {
+            // Find any visible left-pane row containing a numeric unread badge pill (e.g. "1", "42", "99+")
+            const badges = Array.from(document.querySelectorAll('span, div')).filter(el => {
+              if (el.children.length > 0) return false;
+              const txt = (el.textContent || '').trim();
+              if (!/^\\d{1,3}\\+?$/.test(txt)) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0 || r.left > 480 || r.top < 110) return false;
+              const bg = getComputedStyle(el).backgroundColor || '';
+              const looksLikeBadge = bg && !bg.includes('rgba(0, 0, 0, 0)') && bg !== 'transparent';
+              return looksLikeBadge || el.className.toString().toLowerCase().includes('badge') || el.className.toString().toLowerCase().includes('unread');
+            });
+            for (const b of badges) {
+              let row = b.parentElement;
+              for (let depth = 0; depth < 6 && row; depth++) {
+                if (isInLeftListPane(row)) { candidates.push(row); break; }
+                row = row.parentElement;
+              }
+            }
+          } else if (ad === 'zalo') {
+            candidates = Array.from(document.querySelectorAll('.conv-item')).filter(el =>
+              el.querySelector('.badge, .z-noti-badge, .conv-item-unread, [data-id*="unread"]') ||
+              el.classList.contains('conv-item-unread')
+            );
+          } else if (ad === 'messenger') {
+            candidates = Array.from(document.querySelectorAll('[role="navigation"] [role="row"] [aria-label*="Đánh dấu là đã đọc" i], [role="navigation"] [role="row"] [aria-label*="Mark as read" i]'));
+          } else if (ad === 'telegram') {
+            candidates = Array.from(document.querySelectorAll('.chatlist-chat')).filter(el => el.querySelector('.badge:not(.is-muted)'));
+          }
+
+          // Deduplicate & find first unvisited row
+          for (const row of candidates) {
+            const key = (row.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 50);
+            if (!key || visited.has(key)) continue;
+            fireClick(row);
+            // Also scroll message view to bottom so server marks latest message read
+            setTimeout(() => {
+              document.querySelectorAll('[role="main"], [class*="message-list" i], [class*="chat-body" i], .message-view__scroll').forEach(p => {
+                p.scrollTop = p.scrollHeight;
+              });
+            }, 120);
+            return JSON.stringify({ clicked: true, key, remaining: candidates.length - 1 });
+          }
+
+          // If none visible right now, scroll the left list container down slightly to reveal virtualized items
+          const scrollers = Array.from(document.querySelectorAll('div, ul')).filter(el => {
+            const r = el.getBoundingClientRect();
+            return r.left < 420 && r.width > 160 && r.height > 250 && el.scrollHeight > el.clientHeight + 40;
+          });
+          let scrolled = false;
+          if (scrollers.length > 0) {
+            const s = scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight)[0];
+            if (s.scrollTop + s.clientHeight < s.scrollHeight - 20) {
+              s.scrollTop += Math.max(220, s.clientHeight * 0.7);
+              scrolled = true;
+            }
+          }
+          return JSON.stringify({ clicked: false, scrolled, remaining: 0 });
+        })();
+        """
+    }
+
+    static func markReadFinishScript(adapter: AdapterKind) -> String {
+        return """
+        (function() {
+          const ad = "\(adapter.rawValue)";
+          if (ad === 'fptChat' || ad === 'zalo') {
+            const allTab = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], span, div')).find(el => {
+              const t = (el.textContent || '').trim().toLowerCase();
+              const r = el.getBoundingClientRect();
+              return (t === 'tất cả' || t === 'all') && r.width > 20 && r.height > 14 && el.children.length === 0;
+            });
+            if (allTab) {
+              ['pointerdown','mousedown','mouseup','click'].forEach(evt => {
+                try { allTab.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window })); } catch (_) {}
+              });
+            }
+          }
           window.__GODA_RESET_BADGE__?.();
-          return collectTargets().length;
+          return true;
         })();
         """
     }

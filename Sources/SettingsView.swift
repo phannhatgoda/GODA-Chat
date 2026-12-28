@@ -10,7 +10,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case focus = "Tập trung"
     case shortcuts = "Phím tắt"
     case lock = "Khóa app"
-    case backup = "Sao lưu & GODA OPS"
+    case backup = "Google Drive & Sao lưu"
     case about = "Giới thiệu"
 
     var id: String { rawValue }
@@ -61,7 +61,7 @@ struct SettingsView: View {
                             HStack(spacing: 9) {
                                 Image(systemName: sec.icon)
                                     .frame(width: 18)
-                                    .foregroundColor(vm.section == sec ? Color(hex: "#1D4ED8") : .secondary)
+                                    .foregroundColor(vm.section == sec ? Color(hex: "#1E40AF") : .secondary)
                                 Text(sec.rawValue)
                                     .font(.system(size: 12.5, weight: vm.section == sec ? .semibold : .regular))
                                     .foregroundColor(vm.section == sec ? .primary : .secondary)
@@ -73,7 +73,7 @@ struct SettingsView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(
-                                vm.section == sec ? Color(hex: "#1D4ED8").opacity(0.12) : Color.clear,
+                                vm.section == sec ? Color(hex: "#1E40AF").opacity(0.12) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 8)
                             )
                             .contentShape(RoundedRectangle(cornerRadius: 8))
@@ -190,7 +190,7 @@ struct SettingsView: View {
                             updater.installAvailableUpdate()
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(Color(hex: "#1D4ED8"))
+                        .tint(Color(hex: "#1E40AF"))
                         .disabled(updater.isDownloading)
                     }
                     .padding(10)
@@ -232,6 +232,14 @@ struct SettingsView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Button("Nhân bản") { app.duplicateAccount(acc) }.controlSize(.small)
+                            Toggle("Giảm hiệu ứng", isOn: Binding(
+                                get: { acc.reduceMotion },
+                                set: { val in
+                                    var copy = acc; copy.reduceMotion = val; app.updateAccount(copy)
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.caption2)
                             Button("Sửa") { app.editingAccount = acc }.controlSize(.small)
                             Button(role: .destructive) { app.deleteAccount(acc.id) } label: {
                                 Image(systemName: "trash")
@@ -271,7 +279,7 @@ struct SettingsView: View {
 
             Button("+ Thêm dịch vụ mới…") { app.showAddAccountSheet = true }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#1D4ED8"))
+                .tint(Color(hex: "#1E40AF"))
         }
     }
 
@@ -498,7 +506,7 @@ struct SettingsView: View {
                             .font(.caption.bold())
                             .foregroundColor(on ? .white : .secondary)
                             .frame(width: 30, height: 26)
-                            .background(on ? Color(hex: "#1D4ED8") : Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                            .background(on ? Color(hex: "#1E40AF") : Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
                         }
                     }
                     HStack(spacing: 24) {
@@ -580,7 +588,7 @@ struct SettingsView: View {
                     if !googleSync.detectedDriveFolders.isEmpty {
                         ForEach(googleSync.detectedDriveFolders, id: \.path) { folder in
                             HStack {
-                                Image(systemName: "externaldrive.fill.badge.icloud").foregroundColor(Color(hex: "#1D4ED8"))
+                                Image(systemName: "externaldrive.fill.badge.icloud").foregroundColor(Color(hex: "#1E40AF"))
                                 Text(folder.lastPathComponent).font(.caption.bold())
                                 Text("(\(folder.deletingLastPathComponent().lastPathComponent))").font(.caption2).foregroundColor(.secondary).lineLimit(1)
                                 Spacer()
@@ -627,7 +635,7 @@ struct SettingsView: View {
                             app.showToast(res.message)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(Color(hex: "#1D4ED8"))
+                        .tint(Color(hex: "#1E40AF"))
                         .controlSize(.small)
 
                         Button("Khôi phục từ Drive") {
@@ -673,7 +681,7 @@ struct SettingsView: View {
                                 googleSync.signInWithGoogle(clientID: vm.googleClientIDInput.isEmpty ? googleSync.savedClientID() : vm.googleClientIDInput)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(Color(hex: "#1D4ED8"))
+                            .tint(Color(hex: "#1E40AF"))
                             .controlSize(.small)
                         }
                     }
@@ -695,25 +703,27 @@ struct SettingsView: View {
                 .padding(8)
             }
 
-            GroupBox("Tích hợp GODA OPS (Tùy chọn)") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Dùng lại API `/api/zalo/ingest` có sẵn trong GODA OPS để đẩy tin nhóm/bản tin về hệ thống quản lý Job.")
-                        .font(.caption).foregroundColor(.secondary)
-                    TextField("URL GODA OPS (vd: https://goda-ops.vercel.app)", text: $app.config.aiSettings.godaOpsBaseURL)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: app.config.aiSettings.godaOpsBaseURL) { _, _ in app.saveConfig() }
-                    HStack {
-                        SecureField("Ingest Token (Keychain: \(KeychainStore.maskedPreview(.godaOpsToken)))", text: $vm.godaOpsTokenInput)
+            if OwnerAccess.isOwner {
+                GroupBox("Tích hợp GODA OPS (Riêng chủ sở hữu)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Chỉ hiển thị trên máy có cờ owner local — không xuất hiện ở bản gửi bạn bè.")
+                            .font(.caption).foregroundColor(.secondary)
+                        TextField("URL máy chủ nội bộ (https://...)", text: $app.config.aiSettings.godaOpsBaseURL)
                             .textFieldStyle(.roundedBorder)
-                        Button("Lưu Token") {
-                            _ = KeychainStore.save(vm.godaOpsTokenInput, for: .godaOpsToken)
-                            vm.godaOpsTokenInput = ""
-                            app.showToast("Đã lưu GODA OPS Token vào Keychain")
+                            .onChange(of: app.config.aiSettings.godaOpsBaseURL) { _, _ in app.saveConfig() }
+                        HStack {
+                            SecureField("Ingest Token (Keychain: \(KeychainStore.maskedPreview(.godaOpsToken)))", text: $vm.godaOpsTokenInput)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Lưu Token") {
+                                _ = KeychainStore.save(vm.godaOpsTokenInput, for: .godaOpsToken)
+                                vm.godaOpsTokenInput = ""
+                                app.showToast("Đã lưu GODA OPS Token vào Keychain")
+                            }
+                            .controlSize(.small)
                         }
-                        .controlSize(.small)
                     }
+                    .padding(8)
                 }
-                .padding(8)
             }
         }
         .onAppear {

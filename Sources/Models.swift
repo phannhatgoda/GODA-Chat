@@ -1,6 +1,50 @@
 import Foundation
 import SwiftUI
 
+/// Official GODA Design System v3.1 — Blue × Champagne Gold (v2)
+enum GodaTheme {
+    static let navy = Color(hex: "#132248")          // Midnight Royal Navy
+    static let navyDeep = Color(hex: "#0B1530")      // Shell Deep Navy
+    static let royalBlue = Color(hex: "#1E40AF")     // Executive Primary CTA
+    static let sapphire = Color(hex: "#2563EB")      // Fresh Electric Sapphire
+    static let goldHighlight = Color(hex: "#F4C77E") // Champagne Gold Highlight
+    static let gold = Color(hex: "#F0B55C")          // Signature Logo Gold v2
+    static let goldHover = Color(hex: "#D99943")     // Hover / Border Gold
+    static let goldBronze = Color(hex: "#C9853E")    // Bronze Midtone
+    static let goldText = Color(hex: "#8F5810")      // Accessible Gold text on light
+    static let goldTint = Color(hex: "#FBF6EA")      // Soft Champagne-Cream tint
+    static let pearl = Color(hex: "#F7F6F3")         // Warm Pearl canvas
+
+    static let navyGradient = LinearGradient(
+        colors: [navy, royalBlue],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+    static let goldGradient = LinearGradient(
+        colors: [goldHighlight, gold, goldBronze],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+}
+
+/// Gates internal GODA OPS integration strictly for the owner's Mac.
+/// Public builds / friends NEVER see GODA OPS settings or push buttons unless
+/// `~/.config/goda-chat/owner.enable` exists locally (or built with `-DGODA_INTERNAL_BUILD`).
+enum OwnerAccess {
+    static var flagURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/goda-chat/owner.enable")
+    }
+
+    static var isOwner: Bool {
+        #if GODA_INTERNAL_BUILD
+        return true
+        #else
+        return FileManager.default.fileExists(atPath: flagURL.path)
+        #endif
+    }
+}
+
 enum ServiceCategory: String, Codable, CaseIterable, Identifiable {
     case messaging = "Nhắn tin"
     case work = "Công việc & Mail"
@@ -61,6 +105,7 @@ struct ChatAccount: Identifiable, Codable, Hashable {
     var alwaysAwake: Bool = false
     var autoSleepMinutes: Int = 25
     var isMuted: Bool = false
+    var reduceMotion: Bool = false
     var hideNotificationPreview: Bool = false
     var includeInDigest: Bool = true
     var allowCloudAI: Bool = false // Local-only by default
@@ -71,6 +116,86 @@ struct ChatAccount: Identifiable, Codable, Hashable {
     var godaOpsGroupSync: Bool = false
     var createdAt: Date = Date()
     var sortOrder: Int = 0
+
+    init(
+        id: UUID = UUID(),
+        storeUUID: UUID = UUID(),
+        serviceID: String,
+        name: String,
+        urlString: String,
+        adapter: AdapterKind,
+        category: ServiceCategory,
+        workspaceID: UUID? = nil,
+        colorHex: String,
+        symbolName: String,
+        alwaysAwake: Bool = false,
+        autoSleepMinutes: Int = 25,
+        isMuted: Bool = false,
+        reduceMotion: Bool = false,
+        hideNotificationPreview: Bool = false,
+        includeInDigest: Bool = true,
+        allowCloudAI: Bool = false,
+        zoomLevel: Double = 1.0,
+        customCSS: String = "",
+        customUserAgent: String = "",
+        notificationsEnabled: Bool = true,
+        godaOpsGroupSync: Bool = false,
+        createdAt: Date = Date(),
+        sortOrder: Int = 0
+    ) {
+        self.id = id
+        self.storeUUID = storeUUID
+        self.serviceID = serviceID
+        self.name = name
+        self.urlString = urlString
+        self.adapter = adapter
+        self.category = category
+        self.workspaceID = workspaceID
+        self.colorHex = colorHex
+        self.symbolName = symbolName
+        self.alwaysAwake = alwaysAwake
+        self.autoSleepMinutes = autoSleepMinutes
+        self.isMuted = isMuted
+        self.reduceMotion = reduceMotion
+        self.hideNotificationPreview = hideNotificationPreview
+        self.includeInDigest = includeInDigest
+        self.allowCloudAI = allowCloudAI
+        self.zoomLevel = zoomLevel
+        self.customCSS = customCSS
+        self.customUserAgent = customUserAgent
+        self.notificationsEnabled = notificationsEnabled
+        self.godaOpsGroupSync = godaOpsGroupSync
+        self.createdAt = createdAt
+        self.sortOrder = sortOrder
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        storeUUID = (try? c.decode(UUID.self, forKey: .storeUUID)) ?? UUID()
+        serviceID = (try? c.decode(String.self, forKey: .serviceID)) ?? "custom"
+        name = (try? c.decode(String.self, forKey: .name)) ?? "Tài khoản"
+        urlString = (try? c.decode(String.self, forKey: .urlString)) ?? "https://"
+        adapter = (try? c.decode(AdapterKind.self, forKey: .adapter)) ?? .generic
+        category = (try? c.decode(ServiceCategory.self, forKey: .category)) ?? .custom
+        workspaceID = try? c.decode(UUID?.self, forKey: .workspaceID)
+        colorHex = (try? c.decode(String.self, forKey: .colorHex)) ?? "#1E40AF"
+        symbolName = (try? c.decode(String.self, forKey: .symbolName)) ?? "globe"
+        alwaysAwake = (try? c.decode(Bool.self, forKey: .alwaysAwake)) ?? false
+        autoSleepMinutes = (try? c.decode(Int.self, forKey: .autoSleepMinutes)) ?? 25
+        isMuted = (try? c.decode(Bool.self, forKey: .isMuted)) ?? false
+        reduceMotion = (try? c.decode(Bool.self, forKey: .reduceMotion)) ?? false
+        hideNotificationPreview = (try? c.decode(Bool.self, forKey: .hideNotificationPreview)) ?? false
+        includeInDigest = (try? c.decode(Bool.self, forKey: .includeInDigest)) ?? true
+        allowCloudAI = (try? c.decode(Bool.self, forKey: .allowCloudAI)) ?? false
+        zoomLevel = (try? c.decode(Double.self, forKey: .zoomLevel)) ?? 1.0
+        customCSS = (try? c.decode(String.self, forKey: .customCSS)) ?? ""
+        customUserAgent = (try? c.decode(String.self, forKey: .customUserAgent)) ?? ""
+        notificationsEnabled = (try? c.decode(Bool.self, forKey: .notificationsEnabled)) ?? true
+        godaOpsGroupSync = (try? c.decode(Bool.self, forKey: .godaOpsGroupSync)) ?? false
+        createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
+        sortOrder = (try? c.decode(Int.self, forKey: .sortOrder)) ?? 0
+    }
 }
 
 struct NotificationItem: Identifiable, Codable, Hashable {

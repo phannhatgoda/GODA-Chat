@@ -10,6 +10,7 @@ final class AccountEditorModel: ObservableObject {
     @Published var autoSleepMinutes: Int = 25
     @Published var includeInDigest: Bool = true
     @Published var allowCloudAI: Bool = false
+    @Published var reduceMotion: Bool = false
     @Published var hidePreview: Bool = false
     @Published var customCSS: String = ""
     @Published var customUserAgent: String = ""
@@ -63,6 +64,7 @@ struct AccountEditorSheet: View {
                 if !vm.alwaysAwake {
                     Stepper("Tự ngủ sau \(vm.autoSleepMinutes) phút không mở", value: $vm.autoSleepMinutes, in: 5...180, step: 5)
                 }
+                Toggle("Tắt hiệu ứng chuyển động & blur (tiết kiệm RAM/GPU)", isOn: $vm.reduceMotion)
                 Toggle("Gộp vào GODA AI & Watchlist", isOn: $vm.includeInDigest)
                 Toggle("Cho phép gửi sang Cloud AI (mặc định TẮT = Chỉ Local)", isOn: $vm.allowCloudAI)
                 Toggle("Ẩn nội dung xem trước trong thông báo macOS", isOn: $vm.hidePreview)
@@ -90,6 +92,7 @@ struct AccountEditorSheet: View {
                         copy.autoSleepMinutes = vm.autoSleepMinutes
                         copy.includeInDigest = vm.includeInDigest
                         copy.allowCloudAI = vm.allowCloudAI
+                        copy.reduceMotion = vm.reduceMotion
                         copy.hideNotificationPreview = vm.hidePreview
                         copy.customCSS = vm.customCSS
                         copy.customUserAgent = vm.customUserAgent
@@ -105,6 +108,7 @@ struct AccountEditorSheet: View {
                             symbolName: preset?.symbolName ?? "globe",
                             alwaysAwake: vm.alwaysAwake,
                             autoSleepMinutes: vm.autoSleepMinutes,
+                            reduceMotion: vm.reduceMotion,
                             hideNotificationPreview: vm.hidePreview,
                             includeInDigest: vm.includeInDigest,
                             allowCloudAI: vm.allowCloudAI,
@@ -116,7 +120,7 @@ struct AccountEditorSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#1D4ED8"))
+                .tint(Color(hex: "#1E40AF"))
             }
         }
         .padding(18)
@@ -131,6 +135,7 @@ struct AccountEditorSheet: View {
                 vm.autoSleepMinutes = e.autoSleepMinutes
                 vm.includeInDigest = e.includeInDigest
                 vm.allowCloudAI = e.allowCloudAI
+                vm.reduceMotion = e.reduceMotion
                 vm.hidePreview = e.hideNotificationPreview
                 vm.customCSS = e.customCSS
                 vm.customUserAgent = e.customUserAgent
@@ -169,13 +174,13 @@ struct CommandPaletteView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     let q = vm.text.folding(options: .diacriticInsensitive, locale: .current).lowercased()
 
-                    paletteRow(icon: "sparkles", title: "Mở GODA AI & Tóm tắt ngay", tint: Color(hex: "#F59E0B")) {
+                    paletteRow(icon: "sparkles", title: "Mở GODA AI & Tóm tắt ngay", tint: Color(hex: "#F0B55C")) {
                         app.activeScreen = .godaAI; dismiss()
                     }
-                    paletteRow(icon: "waveform.and.mic", title: "Mở GODA MiT (Ghi âm & Biên bản AI)", tint: Color(hex: "#0F766E")) {
+                    paletteRow(icon: "waveform.and.mic", title: "Mở GODA MiT (Ghi âm & Biên bản AI)", tint: Color(hex: "#C9853E")) {
                         app.activeScreen = .meetings; dismiss()
                     }
-                    paletteRow(icon: "plus.circle.fill", title: "Thêm tài khoản mới", tint: Color(hex: "#1D4ED8")) {
+                    paletteRow(icon: "plus.circle.fill", title: "Thêm tài khoản mới", tint: Color(hex: "#1E40AF")) {
                         dismiss(); app.showAddAccountSheet = true
                     }
                     paletteRow(icon: "rectangle.split.2x1", title: app.isSplitView ? "Tắt Split View" : "Bật Split View (2 tài khoản)", tint: .secondary) {
@@ -243,7 +248,7 @@ struct NotificationsDrawer: View {
                 Spacer()
                 Button("Đã đọc hết") { app.markEverythingAllRead() }
                     .font(.caption.bold())
-                    .foregroundColor(Color(hex: "#1D4ED8"))
+                    .foregroundColor(Color(hex: "#1E40AF"))
                     .buttonStyle(.borderless)
                     .help("Xóa toàn bộ thông báo & tự đánh dấu đã đọc hết các tài khoản")
                 Button {
@@ -280,7 +285,7 @@ struct NotificationsDrawer: View {
                                     HStack {
                                         Text(item.accountName)
                                             .font(.caption2.bold())
-                                            .foregroundColor(Color(hex: "#1D4ED8"))
+                                            .foregroundColor(Color(hex: "#1E40AF"))
                                         Spacer()
                                         Text(item.receivedAt, style: .time).font(.caption2).foregroundColor(.secondary)
                                     }
@@ -291,7 +296,7 @@ struct NotificationsDrawer: View {
                                 }
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(item.isRead ? Color.clear : Color(hex: "#1D4ED8").opacity(0.05))
+                                .background(item.isRead ? Color.clear : Color(hex: "#1E40AF").opacity(0.05))
                             }
                             .buttonStyle(.plain)
                             Divider()

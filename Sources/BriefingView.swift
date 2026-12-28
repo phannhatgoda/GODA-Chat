@@ -103,7 +103,7 @@ struct BriefingView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "sparkles")
-                    .foregroundColor(Color(hex: "#F59E0B"))
+                    .foregroundColor(Color(hex: "#F0B55C"))
                 Text("GODA AI — Tóm tắt")
                     .font(.headline)
             }
@@ -116,7 +116,7 @@ struct BriefingView: View {
                 Text("Phạm vi tài khoản:").font(.caption.bold())
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        scopeChip(label: "Tất cả", colorHex: "#1D4ED8", isSelected: vm.selectedScopeAccountID == nil) {
+                        scopeChip(label: "Tất cả", colorHex: "#1E40AF", isSelected: vm.selectedScopeAccountID == nil) {
                             vm.selectedScopeAccountID = nil
                         }
                         ForEach(app.config.accounts) { acc in
@@ -183,7 +183,7 @@ struct BriefingView: View {
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .tint(Color(hex: "#1D4ED8"))
+            .tint(Color(hex: "#1E40AF"))
             .disabled(app.digest.isRunning || targetAccounts.isEmpty)
 
             Text("Đã lưu cục bộ: \(DatabaseStore.shared.messageCount()) tin nhắn/email")
@@ -264,7 +264,7 @@ struct BriefingView: View {
                         } label: {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 10))
-                                .foregroundColor(Color(hex: "#1D4ED8"))
+                                .foregroundColor(Color(hex: "#1E40AF"))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -283,7 +283,7 @@ struct BriefingView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 8.5))
-                                    .foregroundColor(Color(hex: "#F59E0B"))
+                                    .foregroundColor(Color(hex: "#F0B55C"))
                                 Text(wt.threadTitle)
                                     .font(.caption2)
                                     .lineLimit(1)
@@ -311,7 +311,7 @@ struct BriefingView: View {
                                         Text(th.threadTitle).font(.caption2).lineLimit(1)
                                         Spacer()
                                         if th.unread > 0 {
-                                            Text("\(th.unread)").font(.system(size: 9, weight: .bold)).foregroundColor(Color(hex: "#1D4ED8"))
+                                            Text("\(th.unread)").font(.system(size: 9, weight: .bold)).foregroundColor(Color(hex: "#1E40AF"))
                                         }
                                     }
                                     .foregroundColor(.secondary)
@@ -420,7 +420,7 @@ struct BriefingView: View {
                         .help("Xóa bản tin này")
                     }
                     .padding(7)
-                    .background(app.digest.selectedReport?.id == r.id ? Color(hex: "#1D4ED8").opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                    .background(app.digest.selectedReport?.id == r.id ? Color(hex: "#1E40AF").opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                 }
             }
         }
@@ -445,7 +445,7 @@ struct BriefingView: View {
                     }
                     .controlSize(.small)
 
-                    if !app.config.aiSettings.godaOpsBaseURL.isEmpty {
+                    if OwnerAccess.isOwner && !app.config.aiSettings.godaOpsBaseURL.isEmpty {
                         Button {
                             Task {
                                 let msgs = DatabaseStore.shared.fetchMessages(since: report.generatedAt.addingTimeInterval(-86400), limit: 80)
@@ -482,7 +482,7 @@ struct BriefingView: View {
                 }
 
                 if let opsPushResult = vm.opsPushResult {
-                    Text(opsPushResult).font(.caption).foregroundColor(Color(hex: "#1D4ED8"))
+                    Text(opsPushResult).font(.caption).foregroundColor(Color(hex: "#1E40AF"))
                 }
             }
 
@@ -497,13 +497,13 @@ struct BriefingView: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                LinearGradient(colors: [Color(hex: "#1D4ED8").opacity(0.10), Color(hex: "#F59E0B").opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                LinearGradient(colors: [Color(hex: "#1E40AF").opacity(0.10), Color(hex: "#F0B55C").opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing),
                 in: RoundedRectangle(cornerRadius: 12)
             )
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1D4ED8").opacity(0.22)))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1E40AF").opacity(0.22)))
 
             if !report.actionItems.isEmpty {
-                sectionCard(title: "Việc cần xử lý (\(report.actionItems.count))", icon: "checklist", tint: Color(hex: "#1D4ED8")) {
+                sectionCard(title: "Việc cần xử lý (\(report.actionItems.count))", icon: "checklist", tint: Color(hex: "#1E40AF")) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(report.actionItems) { item in
                             HStack(alignment: .top, spacing: 8) {
@@ -548,7 +548,7 @@ struct BriefingView: View {
             }
 
             if !report.threadSummaries.isEmpty {
-                sectionCard(title: "Chi tiết theo nhóm / hộp thư (\(report.threadSummaries.count))", icon: "tray.full.fill", tint: Color(hex: "#0284C7")) {
+                sectionCard(title: "Chi tiết theo nhóm / hộp thư (\(report.threadSummaries.count))", icon: "tray.full.fill", tint: Color(hex: "#132248")) {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(report.threadSummaries) { t in
                             VStack(alignment: .leading, spacing: 4) {
@@ -610,7 +610,7 @@ struct BriefingView: View {
                             } label: {
                                 Text(link)
                                     .font(.caption)
-                                    .foregroundColor(Color(hex: "#1D4ED8"))
+                                    .foregroundColor(Color(hex: "#1E40AF"))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
@@ -639,7 +639,7 @@ struct BriefingView: View {
         VStack(spacing: 14) {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 46))
-                .foregroundColor(Color(hex: "#1D4ED8").opacity(0.7))
+                .foregroundColor(Color(hex: "#1E40AF").opacity(0.7))
             Text("Chưa có bản tin GODA AI nào")
                 .font(.title3.bold())
             Text("1. Đăng nhập Zalo, Telegram, Messenger, FPT Chat, Outlook ở thanh bên.\n2. Chọn **Tất cả** hoặc **từng tài khoản riêng**, bấm \"Dò nhóm\" để ghim các nhóm quan trọng.\n3. Bấm **Tóm tắt** hoặc đặt lịch tự động đầu ngày / đầu tuần.")
@@ -722,7 +722,7 @@ struct AddScheduleSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#1D4ED8"))
+                .tint(Color(hex: "#1E40AF"))
             }
         }
         .padding(20)

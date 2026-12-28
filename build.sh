@@ -62,14 +62,16 @@ func renderIcon(size: Int) -> Data? {
 
     let rect = NSRect(x: s * 0.08, y: s * 0.08, width: s * 0.84, height: s * 0.84)
     let bgPath = NSBezierPath(roundedRect: rect, xRadius: s * 0.22, yRadius: s * 0.22)
+    // Official GODA v3.1 Midnight Royal Navy -> Royal Blue
     let gradient = NSGradient(colors: [
-        NSColor(calibratedRed: 0.05, green: 0.22, blue: 0.56, alpha: 1.0),
-        NSColor(calibratedRed: 0.09, green: 0.44, blue: 0.88, alpha: 1.0),
+        NSColor(calibratedRed: 0.075, green: 0.133, blue: 0.282, alpha: 1.0), // #132248
+        NSColor(calibratedRed: 0.118, green: 0.251, blue: 0.686, alpha: 1.0), // #1E40AF
     ])!
     gradient.draw(in: bgPath, angle: -45)
 
-    NSColor(calibratedRed: 0.96, green: 0.78, blue: 0.30, alpha: 0.42).setStroke()
-    bgPath.lineWidth = max(1, s * 0.022)
+    // Official Champagne Gold v2 rim (#F0B55C)
+    NSColor(calibratedRed: 0.941, green: 0.710, blue: 0.361, alpha: 0.72).setStroke()
+    bgPath.lineWidth = max(1, s * 0.025)
     bgPath.stroke()
 
     let bubbleRect = NSRect(x: s * 0.24, y: s * 0.30, width: s * 0.52, height: s * 0.42)

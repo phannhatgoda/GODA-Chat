@@ -68,7 +68,7 @@ struct MeetingsView: View {
                 HStack {
                     Label("GODA MiT", systemImage: "waveform.and.mic")
                         .font(.headline)
-                        .foregroundColor(Color(hex: "#0F766E"))
+                        .foregroundColor(Color(hex: "#C9853E"))
                     Spacer()
                     Button {
                         vm.createNew()
@@ -76,7 +76,7 @@ struct MeetingsView: View {
                         Label("Mới", systemImage: "plus")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#0F766E"))
+                    .tint(Color(hex: "#C9853E"))
                     .controlSize(.small)
                 }
                 .padding(12)
@@ -132,7 +132,7 @@ struct MeetingsView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
                                 .background(
-                                    vm.selectedMeetingID == m.id ? Color(hex: "#0F766E").opacity(0.12) : Color.secondary.opacity(0.05),
+                                    vm.selectedMeetingID == m.id ? GodaTheme.goldTint : Color.secondary.opacity(0.05),
                                     in: RoundedRectangle(cornerRadius: 10)
                                 )
                             }
@@ -152,7 +152,7 @@ struct MeetingsView: View {
                 VStack(spacing: 14) {
                     Image(systemName: "waveform.and.doc")
                         .font(.system(size: 46))
-                        .foregroundColor(Color(hex: "#0F766E").opacity(0.78))
+                        .foregroundColor(Color(hex: "#C9853E").opacity(0.78))
                     Text("GODA MiT — AI Ghi biên bản cuộc họp")
                         .font(.title3.bold())
                     Text("Ghi âm cuộc họp với transcript nhảy realtime, sinh biên bản bằng AI Local (Ollama/macOS Speech) hoặc Cloud API, sửa như Docs, xuất file .docx chuẩn và gửi nhanh qua Zalo / FPT Chat / Outlook.")
@@ -163,7 +163,7 @@ struct MeetingsView: View {
                         vm.createNew()
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#0F766E"))
+                    .tint(Color(hex: "#C9853E"))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -216,7 +216,7 @@ struct MeetingsView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#1D4ED8"))
+                    .tint(Color(hex: "#1E40AF"))
                     .controlSize(.small)
                     .disabled(vm.isGenerating)
                 }
@@ -290,7 +290,7 @@ struct MeetingsView: View {
                     Button("Cài đặt AI") { app.activeScreen = .settings }
                         .font(.caption2)
                         .buttonStyle(.borderless)
-                        .foregroundColor(Color(hex: "#1D4ED8"))
+                        .foregroundColor(Color(hex: "#1E40AF"))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -336,7 +336,7 @@ struct MeetingsView: View {
                         Label("Gửi nhanh…", systemImage: "paperplane.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#0F766E"))
+                    .tint(Color(hex: "#C9853E"))
                     .controlSize(.small)
                     .popover(isPresented: $vm.showSendPicker) {
                         sendToAccountPopover
@@ -427,13 +427,13 @@ struct MeetingsView: View {
                                 LinearGradient(
                                     colors: recorder.isRecording
                                         ? [Color(hex: "#DC2626"), Color(hex: "#EF4444")]
-                                        : [Color(hex: "#1D4ED8"), Color(hex: "#0F766E")],
+                                        : [Color(hex: "#1E40AF"), Color(hex: "#C9853E")],
                                     startPoint: .leading,
                                     endPoint: .trailing
                                 ),
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                             )
-                            .shadow(color: (recorder.isRecording ? Color.red : Color(hex: "#1D4ED8")).opacity(0.28), radius: 8, y: 3)
+                            .shadow(color: (recorder.isRecording ? Color.red : Color(hex: "#1E40AF")).opacity(0.28), radius: 8, y: 3)
                             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
@@ -444,7 +444,7 @@ struct MeetingsView: View {
                                 let threshold = Float(i) / 22.0
                                 let active = recorder.isRecording && recorder.audioLevel >= threshold * 0.85
                                 RoundedRectangle(cornerRadius: 2)
-                                    .fill(active ? (i > 16 ? Color.red : Color(hex: "#0F766E")) : Color.secondary.opacity(0.18))
+                                    .fill(active ? (i > 16 ? Color.red : Color(hex: "#C9853E")) : Color.secondary.opacity(0.18))
                                     .frame(height: active ? CGFloat(8 + (i % 4) * 5) : 5)
                                     .animation(.easeOut(duration: 0.14), value: recorder.audioLevel)
                             }
@@ -508,9 +508,9 @@ struct MeetingsView: View {
                     GroupBox("Gợi ý lọc nhanh trong Transcript") {
                         HStack(spacing: 6) {
                             filterChip("Tất cả", value: "", tint: .secondary)
-                            filterChip("Việc cần làm", value: "cần", tint: Color(hex: "#1D4ED8"))
+                            filterChip("Việc cần làm", value: "cần", tint: Color(hex: "#1E40AF"))
                             filterChip("Câu hỏi", value: "?", tint: .orange)
-                            filterChip("Chốt / Quyết định", value: "chốt", tint: Color(hex: "#0F766E"))
+                            filterChip("Chốt / Quyết định", value: "chốt", tint: Color(hex: "#C9853E"))
                         }
                         .padding(6)
                     }
@@ -527,7 +527,7 @@ struct MeetingsView: View {
                 HStack {
                     Label("Transcript trực tiếp", systemImage: "text.bubble.fill")
                         .font(.subheadline.bold())
-                        .foregroundColor(Color(hex: "#0F766E"))
+                        .foregroundColor(Color(hex: "#C9853E"))
                     if recorder.isRecording {
                         Text("• LIVE")
                             .font(.caption.bold())
@@ -589,12 +589,12 @@ struct MeetingsView: View {
     private func transcriptBubbleCard(_ seg: TranscriptSegment) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Circle()
-                .fill(seg.isLive ? Color.red.opacity(0.16) : Color(hex: "#1D4ED8").opacity(0.14))
+                .fill(seg.isLive ? Color.red.opacity(0.16) : Color(hex: "#1E40AF").opacity(0.14))
                 .frame(width: 30, height: 30)
                 .overlay(
                     Image(systemName: "person.fill")
                         .font(.system(size: 13))
-                        .foregroundColor(seg.isLive ? .red : Color(hex: "#1D4ED8"))
+                        .foregroundColor(seg.isLive ? .red : Color(hex: "#1E40AF"))
                 )
 
             VStack(alignment: .leading, spacing: 4) {

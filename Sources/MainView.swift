@@ -49,7 +49,7 @@ struct VerticalDragDivider: View {
     var body: some View {
         ZStack {
             Rectangle()
-                .fill(vm.isHovering ? Color(hex: "#1D4ED8").opacity(0.65) : Color.secondary.opacity(0.18))
+                .fill(vm.isHovering ? Color(hex: "#1E40AF").opacity(0.65) : Color.secondary.opacity(0.18))
                 .frame(width: vm.isHovering ? 2.5 : 1)
             // Wider invisible hit zone so grabbing is effortless
             Rectangle()
@@ -182,8 +182,9 @@ struct MainView: View {
                 symbol: "sparkles.rectangle.stack.fill",
                 isActive: app.activeScreen == .godaAI,
                 expanded: sidebarExpanded,
-                tint: Color(hex: "#1D4ED8"),
-                iconColor: app.activeScreen == .godaAI ? Color(hex: "#FCD34D") : .primary
+                tint: GodaTheme.navy,
+                activeGradient: GodaTheme.navyGradient,
+                iconColor: app.activeScreen == .godaAI ? GodaTheme.goldHighlight : GodaTheme.navy
             ) {
                 app.activeScreen = .godaAI
             }
@@ -196,8 +197,9 @@ struct MainView: View {
                 symbol: "waveform.and.mic",
                 isActive: app.activeScreen == .meetings,
                 expanded: sidebarExpanded,
-                tint: Color(hex: "#0F766E"),
-                iconColor: app.activeScreen == .meetings ? .white : .primary
+                tint: GodaTheme.goldBronze,
+                activeGradient: GodaTheme.goldGradient,
+                iconColor: app.activeScreen == .meetings ? GodaTheme.navy : GodaTheme.goldText
             ) {
                 app.activeScreen = .meetings
             }
@@ -237,6 +239,10 @@ struct MainView: View {
                             }
                             Button(acc.isMuted ? "Bật âm thanh" : "Tắt âm thanh") {
                                 var copy = acc; copy.isMuted.toggle(); app.updateAccount(copy)
+                            }
+                            Button(acc.reduceMotion ? "Bật lại hiệu ứng chuyển động" : "Tắt hiệu ứng chuyển động (tiết kiệm RAM)") {
+                                var copy = acc; copy.reduceMotion.toggle(); app.updateAccount(copy)
+                                app.showToast(copy.reduceMotion ? "Đã tắt hiệu ứng chuyển động cho \(acc.name)" : "Đã bật lại hiệu ứng cho \(acc.name)")
                             }
                             Button(acc.allowCloudAI ? "Khóa Chỉ AI Local" : "Cho phép AI Cloud (lọc PII)") {
                                 var copy = acc; copy.allowCloudAI.toggle(); app.updateAccount(copy)
@@ -404,7 +410,7 @@ struct MainView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Color(hex: "#1D4ED8").opacity(0.08), in: Capsule())
+                .background(Color(hex: "#1E40AF").opacity(0.08), in: Capsule())
             }
 
             if let acc = app.activeAccount {
@@ -415,7 +421,7 @@ struct MainView: View {
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#1D4ED8"))
+                .tint(Color(hex: "#1E40AF"))
                 .controlSize(.small)
                 .help("Đọc và tóm tắt riêng tài khoản \(acc.name) (⌘⇧S)")
 
@@ -445,7 +451,7 @@ struct MainView: View {
                     app.toggleSplitView()
                 } label: {
                     Image(systemName: "rectangle.split.2x1")
-                        .foregroundColor(app.isSplitView ? Color(hex: "#1D4ED8") : .primary)
+                        .foregroundColor(app.isSplitView ? Color(hex: "#1E40AF") : .primary)
                 }
                 .buttonStyle(.borderless)
                 .help("Mở 2 tài khoản song song (⌘D)")
@@ -604,7 +610,7 @@ struct MainView: View {
         VStack(spacing: 16) {
             Image(systemName: "lock.shield.fill")
                 .font(.system(size: 48))
-                .foregroundColor(Color(hex: "#1D4ED8"))
+                .foregroundColor(Color(hex: "#1E40AF"))
             Text("GODA Chat đang khóa")
                 .font(.title2.bold())
             Text("Xác thực bằng Touch ID hoặc mật khẩu máy để tiếp tục.")
@@ -613,7 +619,7 @@ struct MainView: View {
                 app.unlockWithTouchID()
             }
             .buttonStyle(.borderedProminent)
-            .tint(Color(hex: "#1D4ED8"))
+            .tint(Color(hex: "#1E40AF"))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
@@ -629,7 +635,7 @@ struct SplitRatioDivider: View {
     var body: some View {
         ZStack {
             Rectangle()
-                .fill(vm.isHovering ? Color(hex: "#1D4ED8").opacity(0.65) : Color.secondary.opacity(0.2))
+                .fill(vm.isHovering ? Color(hex: "#1E40AF").opacity(0.65) : Color.secondary.opacity(0.2))
                 .frame(width: vm.isHovering ? 3 : 1)
             Rectangle()
                 .fill(Color.clear)
@@ -667,6 +673,7 @@ struct SidebarActionTile: View {
     let isActive: Bool
     let expanded: Bool
     let tint: Color
+    var activeGradient: LinearGradient = GodaTheme.navyGradient
     let iconColor: Color
     let action: () -> Void
     @StateObject private var hover = HoverStateVM()
@@ -679,8 +686,8 @@ struct SidebarActionTile: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(isActive
-                                      ? LinearGradient(colors: [tint, Color(hex: "#0284C7")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                                      : LinearGradient(colors: [Color.secondary.opacity(0.14), Color.secondary.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+                                      ? activeGradient
+                                      : LinearGradient(colors: [GodaTheme.goldTint, GodaTheme.navy.opacity(0.06)], startPoint: .top, endPoint: .bottom))
                                 .frame(width: 34, height: 34)
                             Image(systemName: symbol)
                                 .font(.system(size: 16, weight: .semibold))
@@ -688,7 +695,7 @@ struct SidebarActionTile: View {
                         }
                         Text(title)
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(isActive ? tint : .primary)
+                            .foregroundColor(isActive ? GodaTheme.navy : .primary)
                             .lineLimit(1)
                         Spacer()
                     }
@@ -699,8 +706,8 @@ struct SidebarActionTile: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(isActive
-                                      ? LinearGradient(colors: [tint, Color(hex: "#0284C7")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                                      : LinearGradient(colors: [Color.secondary.opacity(0.14), Color.secondary.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+                                      ? activeGradient
+                                      : LinearGradient(colors: [GodaTheme.goldTint, GodaTheme.navy.opacity(0.06)], startPoint: .top, endPoint: .bottom))
                                 .frame(width: 44, height: 44)
                             Image(systemName: symbol)
                                 .font(.system(size: 19, weight: .semibold))
@@ -708,7 +715,7 @@ struct SidebarActionTile: View {
                         }
                         Text(title)
                             .font(.system(size: 9.5, weight: .bold))
-                            .foregroundColor(isActive ? tint : .secondary)
+                            .foregroundColor(isActive ? GodaTheme.navy : .secondary)
                             .lineLimit(1)
                     }
                     .padding(.vertical, 4)
@@ -717,7 +724,7 @@ struct SidebarActionTile: View {
             }
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(hover.isHovering ? Color.primary.opacity(0.06) : Color.clear)
+                    .fill(hover.isHovering ? GodaTheme.gold.opacity(0.14) : Color.clear)
             )
             .frame(maxWidth: .infinity)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -786,7 +793,7 @@ struct SidebarAccountTile: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
-                        isSelected ? Color(hex: account.colorHex).opacity(0.85) : (isSecondary ? Color(hex: "#F59E0B") : Color.clear),
+                        isSelected ? Color(hex: account.colorHex).opacity(0.85) : (isSecondary ? Color(hex: "#F0B55C") : Color.clear),
                         lineWidth: 1.5
                     )
             )
@@ -845,7 +852,7 @@ struct SidebarAccountTile: View {
 
             if !account.allowCloudAI {
                 Circle()
-                    .fill(Color(hex: "#F59E0B"))
+                    .fill(Color(hex: "#F0B55C"))
                     .frame(width: 8, height: 8)
                     .overlay(Circle().stroke(Color(NSColor.windowBackgroundColor), lineWidth: 1.5))
                     .offset(x: -size * 0.32, y: size * 0.32)
@@ -871,7 +878,7 @@ struct SidebarUtilityButton: View {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: icon)
                         .font(.system(size: 15.5))
-                        .foregroundColor(tint ?? (isActive ? Color(hex: "#1D4ED8") : .secondary))
+                        .foregroundColor(tint ?? (isActive ? Color(hex: "#1E40AF") : .secondary))
                         .frame(width: 28, height: 26)
                     if !expanded && badge > 0 {
                         Text(badge > 99 ? "99+" : "\(badge)")
@@ -879,14 +886,14 @@ struct SidebarUtilityButton: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
-                            .background(Color(hex: "#1D4ED8"), in: Capsule())
+                            .background(Color(hex: "#1E40AF"), in: Capsule())
                             .offset(x: 6, y: -2)
                     }
                 }
                 if expanded {
                     Text(label)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(tint ?? (isActive ? Color(hex: "#1D4ED8") : .secondary))
+                        .foregroundColor(tint ?? (isActive ? Color(hex: "#1E40AF") : .secondary))
                         .lineLimit(1)
                     Spacer()
                     if badge > 0 {
@@ -895,7 +902,7 @@ struct SidebarUtilityButton: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color(hex: "#1D4ED8"), in: Capsule())
+                            .background(Color(hex: "#1E40AF"), in: Capsule())
                     }
                 }
             }

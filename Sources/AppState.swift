@@ -382,14 +382,30 @@ final class AppState: ObservableObject {
     func markAccountAllRead(_ acc: ChatAccount) {
         notifications.removeAll { $0.accountID == acc.id }
         DatabaseStore.shared.clearNotifications(accountID: acc.id)
+        let session = pool.session(for: acc)
+        if session.isSleeping {
+            showToast("Đang đánh thức \(acc.name) để quét đọc hết…")
+            session.wakeIfNeeded()
+        } else {
+            showToast("Đang thống kê & mở đọc các nhóm chưa đọc của \(acc.name)…")
+        }
         Task {
-            let count = await pool.session(for: acc).markAllReadInWeb()
+            if session.isLoading {
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+            }
+            let count = await session.markAllReadInWeb(maxChannels: 45) { done in
+                Task { @MainActor in
+                    if done == 1 || done % 3 == 0 {
+                        self.toastMessage = "Đang đọc hết \(acc.name): đã mở \(done) kênh…"
+                    }
+                }
+            }
             totalUnread = pool.totalUnread()
             NotificationManager.shared.updateDockBadge(total: config.showDockBadge ? totalUnread : 0)
             if count > 0 {
-                showToast("Đã xóa thông báo & đang mở đọc \(count) nhóm chưa đọc của \(acc.name)")
+                showToast("Đã vào đọc \(count) kênh chưa đọc trên \(acc.name)!")
             } else {
-                showToast("Đã xóa thông báo trên app. Trang \(acc.name) không có nút 'Đọc tất cả' — hãy kéo danh sách nếu còn nhóm cũ")
+                showToast("Không còn nhóm có badge chưa đọc hiển thị trên \(acc.name)")
             }
         }
     }
@@ -400,11 +416,14 @@ final class AppState: ObservableObject {
         Task {
             var totalClicked = 0
             for acc in config.accounts {
-                totalClicked += await pool.session(for: acc).markAllReadInWeb()
+                let s = pool.session(for: acc)
+                if !s.isSleeping {
+                    totalClicked += await s.markAllReadInWeb(maxChannels: 30) { _ in }
+                }
             }
             totalUnread = pool.totalUnread()
             NotificationManager.shared.updateDockBadge(total: config.showDockBadge ? totalUnread : 0)
-            showToast(totalClicked > 0 ? "Đã xóa thông báo & đang quét đọc \(totalClicked) hội thoại" : "Đã xóa toàn bộ thông báo cục bộ")
+            showToast(totalClicked > 0 ? "Đã xóa thông báo & mở đọc \(totalClicked) kênh chưa đọc" : "Đã xóa toàn bộ thông báo cục bộ")
         }
     }
 

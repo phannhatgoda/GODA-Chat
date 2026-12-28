@@ -60,7 +60,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         config.mediaTypesRequiringUserActionForPlayback = []
 
         let ucc = WKUserContentController()
-        let bridgeJS = BridgeScripts.coreBridgeScript(adapter: account.adapter, isMuted: account.isMuted)
+        let bridgeJS = BridgeScripts.coreBridgeScript(adapter: account.adapter, isMuted: account.isMuted, reduceMotion: account.reduceMotion)
         ucc.addUserScript(WKUserScript(source: bridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         if !account.customCSS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let escaped = account.customCSS
@@ -101,12 +101,16 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     func updateAccount(_ updated: ChatAccount) {
         let muteChanged = updated.isMuted != account.isMuted
         let zoomChanged = updated.zoomLevel != account.zoomLevel
+        let motionChanged = updated.reduceMotion != account.reduceMotion
         account = updated
         if zoomChanged {
             webView.pageZoom = updated.zoomLevel
         }
         if muteChanged {
             webView.evaluateJavaScript("window.__GODA_SET_MUTED__?.(\(updated.isMuted ? "true" : "false"));")
+        }
+        if motionChanged {
+            webView.evaluateJavaScript("window.__GODA_SET_REDUCE_MOTION__?.(\(updated.reduceMotion ? "true" : "false"));")
         }
     }
 
@@ -198,13 +202,59 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         return res
     }
 
-    func markAllReadInWeb() async -> Int {
-        unreadCount = 0
-        onBadgeChanged?(accountID, 0)
+    func markAllReadInWeb(maxChannels: Int = 45, onProgress: @escaping (Int) -> Void) async -> Int {
         guard !isSleeping else { return 0 }
-        let script = BridgeScripts.markAllReadScript(adapter: account.adapter)
-        let res = (try? await webView.evaluateJavaScript(script) as? Int) ?? 0
-        return res
+
+        let prep = (try? await webView.evaluateJavaScript(BridgeScripts.markReadPrepareScript(adapter: account.adapter)) as? String) ?? "READY"
+        if prep == "MARK_ALL_CLICKED" {
+            unreadCount = 0
+            onBadgeChanged?(accountID, 0)
+            return 1
+        }
+        if prep == "UNREAD_FILTER_CLICKED" {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+
+        struct StepResp: Decodable {
+            let clicked: Bool?
+            let key: String?
+            let scrolled: Bool?
+            let remaining: Int?
+        }
+
+        var visited: [String] = []
+        var openedCount = 0
+        var emptyScrolls = 0
+
+        for _ in 0..<(maxChannels + 12) {
+            if openedCount >= maxChannels { break }
+            let script = BridgeScripts.markReadClickNextScript(adapter: account.adapter, visitedKeys: visited)
+            guard let raw = try? await webView.evaluateJavaScript(script) as? String,
+                  let data = raw.data(using: .utf8),
+                  let step = try? JSONDecoder().decode(StepResp.self, from: data) else {
+                break
+            }
+
+            if step.clicked == true {
+                if let k = step.key, !k.isEmpty { visited.append(k) }
+                openedCount += 1
+                emptyScrolls = 0
+                onProgress(openedCount)
+                try? await Task.sleep(nanoseconds: 340_000_000)
+            } else if step.scrolled == true && emptyScrolls < 6 {
+                emptyScrolls += 1
+                try? await Task.sleep(nanoseconds: 450_000_000)
+            } else {
+                break
+            }
+        }
+
+        _ = try? await webView.evaluateJavaScript(BridgeScripts.markReadFinishScript(adapter: account.adapter))
+        if openedCount > 0 {
+            unreadCount = 0
+            onBadgeChanged?(accountID, 0)
+        }
+        return openedCount
     }
 
     // MARK: - WKScriptMessageHandler
