@@ -137,6 +137,10 @@ struct GodaChatCommands: Commands {
         CommandMenu("GODA Chat") {
             Button("Bảng lệnh & Tìm kiếm toàn văn") { app.showCommandPalette = true }
                 .keyboardShortcut("k", modifiers: .command)
+            Button("Ask GODA (Hỏi đáp toàn dữ liệu)") { app.showAskGodaSheet = true }
+                .keyboardShortcut("j", modifiers: .command)
+            Button("Hộp thư cần xử lý & Theo dõi rep") { app.showTriageSheet = true }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
             Button("Mở GODA AI") { app.activeScreen = .godaAI }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
             Button("Mở GODA AI (phím phụ)") { app.activeScreen = .godaAI }

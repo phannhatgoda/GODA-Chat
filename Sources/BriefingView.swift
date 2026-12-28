@@ -670,6 +670,32 @@ struct BriefingView: View {
                                                 app.showToast("Đã copy đầu việc")
                                             }
                                             .controlSize(.small)
+
+                                            Button("Nhắc 24h") {
+                                                let accID = app.config.accounts.first(where: { $0.name == item.accountName })?.id
+                                                app.addFollowUp(
+                                                    title: item.title,
+                                                    accountID: accID,
+                                                    accountName: item.accountName,
+                                                    threadTitle: item.sourceThread,
+                                                    note: item.detail ?? "",
+                                                    inHours: 24
+                                                )
+                                                app.showToast("Đã thêm vào 'Chờ họ rep' (nhắc sau 24h)")
+                                            }
+                                            .controlSize(.small)
+
+                                            Button("Reminders") {
+                                                Task {
+                                                    let res = await RemindersBridge.pushReminder(
+                                                        title: item.title,
+                                                        notes: "[\(item.accountName) • \(item.sourceThread)] \(item.detail ?? "")",
+                                                        dueDateString: item.dueDate
+                                                    )
+                                                    app.showToast(res.message)
+                                                }
+                                            }
+                                            .controlSize(.small)
                                         }
                                     }
                                     .padding(10)

@@ -213,6 +213,30 @@ struct NotificationItem: Identifiable, Codable, Hashable {
     var isRead: Bool
 }
 
+enum FollowUpStatus: String, Codable, CaseIterable, Identifiable {
+    case waiting = "Đang chờ"
+    case done = "Đã xong"
+
+    var id: String { rawValue }
+}
+
+struct FollowUpItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var accountID: UUID?
+    var accountName: String
+    var threadTitle: String
+    var note: String = ""
+    var dueAt: Date
+    var status: FollowUpStatus = .waiting
+    var createdAt: Date = Date()
+    var notified: Bool = false
+
+    var isOverdue: Bool {
+        status == .waiting && dueAt <= Date()
+    }
+}
+
 struct CapturedMessage: Identifiable, Codable, Hashable {
     var id: String
     var accountID: UUID

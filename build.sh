@@ -146,6 +146,7 @@ swiftc \
   -framework ScreenCaptureKit \
   -framework ApplicationServices \
   -framework AuthenticationServices \
+  -framework EventKit \
   -lsqlite3 \
   "${EXTRA_FRAMEWORKS[@]}" \
   "$ROOT_DIR"/Sources/*.swift \

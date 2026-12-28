@@ -489,6 +489,214 @@ enum AIEngine {
         return withMarkdown(buildOfflineReport(messages: cleaned, periodLabel: periodLabel, accountNames: accountNames, allLinks: allLinks, note: note))
     }
 
+    // MARK: - Package B: Ask GODA (Local RAG) & Smart Triage Classifier
+
+    enum RAGSourceKind: String, Equatable {
+        case message = "Tin nhắn / Email"
+        case meeting = "Biên bản họp"
+    }
+
+    struct RAGCitation: Identifiable, Equatable {
+        let id: String
+        let kind: RAGSourceKind
+        let title: String
+        let subtitle: String
+        let snippet: String
+        let score: Int
+        let accountID: UUID?
+        let threadTitle: String?
+        let meetingID: UUID?
+        let timestamp: Date
+    }
+
+    struct RAGAnswerResult: Equatable {
+        let answer: String
+        let citations: [RAGCitation]
+        let engineUsed: String
+    }
+
+    static func classifyNeedsReply(content: String, title: String = "", isMe: Bool = false) -> (needsReply: Bool, reason: String) {
+        if isMe { return (false, "Tin bạn đã gửi") }
+        let norm = DatabaseStore.normalizeForSearch("\(title) \(content)")
+        guard !norm.isEmpty else { return (false, "Trống") }
+
+        let fyiNoise = [
+            "auto-reply", "no-reply", "noreply", "ban tin", "inform (closed)", "ticket closed",
+            "da hoan thanh", "da dong", "reward notification", "newsletter", "thong bao tu dong",
+            "approved", "finished"
+        ]
+        if fyiNoise.contains(where: { norm.contains($0) }) && !norm.contains("?") {
+            return (false, "Thông báo / CC")
+        }
+
+        if content.contains("?") {
+            return (true, "Có câu hỏi")
+        }
+        let urgentMarkers: [(String, String)] = [
+            ("gap", "Gấp"),
+            ("khan", "Khẩn"),
+            ("deadline", "Deadline"),
+            ("bao gia", "Báo giá"),
+            ("duyet", "Cần duyệt"),
+            ("xac nhan", "Cần xác nhận"),
+            ("check giup", "Nhờ kiểm tra"),
+            ("kiem tra giup", "Nhờ kiểm tra"),
+            ("gui giup", "Nhờ gửi file"),
+            ("gui lai", "Nhờ gửi lại"),
+            ("cho phan hoi", "Chờ phản hồi"),
+            ("khi nao", "Hỏi tiến độ"),
+            ("xong chua", "Hỏi tiến độ"),
+        ]
+        for (needle, label) in urgentMarkers where norm.contains(needle) {
+            return (true, label)
+        }
+        return (false, "Chỉ để biết")
+    }
+
+    static func retrieveRelevantContext(
+        query: String,
+        messages: [CapturedMessage],
+        meetings: [MeetingRecord],
+        maxItems: Int = 8
+    ) -> [RAGCitation] {
+        let normQuery = DatabaseStore.normalizeForSearch(query)
+        let stopWords: Set<String> = [
+            "la", "gi", "co", "khong", "cho", "cua", "va", "voi", "cac", "nhung", "mot",
+            "trong", "den", "tu", "da", "se", "dang", "duoc", "bi", "tai", "ve", "nao",
+            "ai", "sao", "nhu", "the", "hay", "hoac", "nay", "kia", "do", "minh", "toi", "em", "anh", "chi",
+            "what", "when", "where", "who", "how", "is", "are", "the", "and", "for", "with"
+        ]
+        let tokens = normQuery
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 && !stopWords.contains($0) }
+        let searchTerms = tokens.isEmpty ? [normQuery].filter { $0.count >= 2 } : tokens
+
+        var ranked: [RAGCitation] = []
+        let now = Date()
+
+        for msg in messages {
+            let hay = DatabaseStore.normalizeForSearch("\(msg.accountName) \(msg.threadTitle) \(msg.sender) \(msg.content)")
+            var score = 0
+            if !normQuery.isEmpty && hay.contains(normQuery) { score += 8 }
+            for tok in searchTerms where hay.contains(tok) { score += 3 }
+            guard score > 0 else { continue }
+            let daysOld = max(0, now.timeIntervalSince(msg.capturedAt) / 86_400)
+            if daysOld <= 2 { score += 2 } else if daysOld <= 7 { score += 1 }
+            ranked.append(RAGCitation(
+                id: "msg:\(msg.id)",
+                kind: .message,
+                title: "\(msg.accountName) • \(msg.threadTitle.isEmpty ? msg.sender : msg.threadTitle)",
+                subtitle: msg.sender,
+                snippet: String(msg.content.replacingOccurrences(of: "\n", with: " ").prefix(260)),
+                score: score,
+                accountID: msg.accountID,
+                threadTitle: msg.threadTitle.isEmpty ? msg.sender : msg.threadTitle,
+                meetingID: nil,
+                timestamp: msg.capturedAt
+            ))
+        }
+
+        for m in meetings {
+            let body = [m.userNotes, m.minutesMarkdown, m.transcript].joined(separator: "\n")
+            let hay = DatabaseStore.normalizeForSearch("\(m.title) \(m.attendees) \(body)")
+            var score = 0
+            if !normQuery.isEmpty && hay.contains(normQuery) { score += 9 }
+            for tok in searchTerms where hay.contains(tok) { score += 3 }
+            guard score > 0 else { continue }
+            let daysOld = max(0, now.timeIntervalSince(m.updatedAt) / 86_400)
+            if daysOld <= 2 { score += 2 } else if daysOld <= 7 { score += 1 }
+            // Boost slightly when query matches the user's prioritized Hybrid Notes
+            if !m.userNotes.isEmpty {
+                let noteNorm = DatabaseStore.normalizeForSearch(m.userNotes)
+                if searchTerms.contains(where: { noteNorm.contains($0) }) { score += 1 }
+            }
+            let snippetSource = !m.minutesMarkdown.isEmpty ? m.minutesMarkdown : (!m.userNotes.isEmpty ? m.userNotes : m.transcript)
+            ranked.append(RAGCitation(
+                id: "mtg:\(m.id.uuidString)",
+                kind: .meeting,
+                title: m.title,
+                subtitle: m.attendees.isEmpty ? m.template.rawValue : m.attendees,
+                snippet: String(snippetSource.replacingOccurrences(of: "\n", with: " ").prefix(280)),
+                score: score,
+                accountID: nil,
+                threadTitle: nil,
+                meetingID: m.id,
+                timestamp: m.updatedAt
+            ))
+        }
+
+        return ranked.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.timestamp > $1.timestamp
+        }.prefix(maxItems).map { $0 }
+    }
+
+    static func answerQuestionWithRAG(
+        question: String,
+        settings: AISettings,
+        allowCloud: Bool
+    ) async -> RAGAnswerResult {
+        let messages = DatabaseStore.shared.fetchRecentMessages(limit: 500)
+        let meetings = DatabaseStore.shared.fetchMeetings(limit: 60)
+        let citations = retrieveRelevantContext(query: question, messages: messages, meetings: meetings, maxItems: 10)
+
+        guard !citations.isEmpty else {
+            return RAGAnswerResult(
+                answer: "Mình chưa tìm thấy tin nhắn, email hay biên bản họp nào trên máy khớp với câu hỏi này. Hãy thử từ khóa ngắn hơn hoặc cuộn/quét thêm tin nhắn trong tài khoản.",
+                citations: [],
+                engineUsed: "Local RAG"
+            )
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "dd/MM HH:mm"
+        let contextBlock = citations.enumerated().map { idx, c in
+            "[\(idx + 1)] (\(c.kind.rawValue) • \(df.string(from: c.timestamp))) \(c.title) — \(c.snippet)"
+        }.joined(separator: "\n")
+
+        let systemPrompt = """
+        Bạn là trợ lý điều hành cá nhân **Ask GODA**.
+        CHỈ trả lời dựa trên các trích dẫn nguồn dưới đây (không bịa đặt ngoài dữ liệu).
+        Trả lời bằng tiếng Việt ngắn gọn, rõ ràng, gạch đầu dòng nếu có nhiều việc/người, và ghi số nguồn `[1]`, `[2]` ở cuối ý liên quan.
+        """
+        let userPrompt = "Câu hỏi: \(question)\n\nDữ liệu trích xuất trên máy:\n\(contextBlock)"
+
+        // Local-first (Ollama)
+        let ollamaStatus = await checkOllama(endpoint: settings.ollamaEndpoint)
+        if ollamaStatus.online {
+            let model = settings.ollamaModel.isEmpty ? (ollamaStatus.models.first ?? "qwen2.5:7b") : settings.ollamaModel
+            let (txt, _) = await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: userPrompt, jsonMode: false)
+            if let txt, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return RAGAnswerResult(answer: txt, citations: citations, engineUsed: "Ollama Local (\(model))")
+            }
+        }
+
+        // Optional Cloud API (only when explicitly allowed!)
+        if allowCloud {
+            let safeUser = PrivacyRedactor.redact(userPrompt, settings: settings).text
+            let groqKey = KeychainStore.load(.groqAPIKey)
+            if !groqKey.isEmpty, let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: groqKey, model: settings.groqModel, system: systemPrompt, user: safeUser) {
+                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "Ask GODA (RAG)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                return RAGAnswerResult(answer: txt, citations: citations, engineUsed: "Groq (\(settings.groqModel))")
+            }
+            let gemKey = KeychainStore.load(.geminiAPIKey)
+            if !gemKey.isEmpty, let txt = await callGemini(apiKey: gemKey, model: settings.geminiModel, system: systemPrompt, user: safeUser) {
+                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "Ask GODA (RAG)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                return RAGAnswerResult(answer: txt, citations: citations, engineUsed: "Gemini (\(settings.geminiModel))")
+            }
+        }
+
+        // Clean Offline fallback listing top matched snippets
+        let summaryLines = citations.prefix(5).enumerated().map { idx, c in
+            "• **[\(idx + 1)] \(c.title):** \(c.snippet)"
+        }.joined(separator: "\n")
+        return RAGAnswerResult(
+            answer: "Mình đã lọc được **\(citations.count) nguồn liên quan** ngay trên máy (chưa bật Ollama/Cloud để tổng hợp thành đoạn văn):\n\n\(summaryLines)",
+            citations: citations,
+            engineUsed: "Offline Local Search"
+        )
+    }
+
     // MARK: - AI Auto-Identify Speakers from Meeting Context (Host Introductions / Self-Intros)
 
     struct SpeakerNameSuggestion: Equatable {

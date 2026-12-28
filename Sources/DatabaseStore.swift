@@ -84,6 +84,13 @@ final class DatabaseStore {
                     payload_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_meetings_updated ON meetings(updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS follow_ups (
+                    id TEXT PRIMARY KEY,
+                    due_at REAL NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_followups_due ON follow_ups(due_at ASC);
             """)
         }
     }
@@ -359,6 +366,68 @@ final class DatabaseStore {
     func deleteMeeting(id: UUID) {
         queue.sync {
             exec("DELETE FROM meetings WHERE id = '\(id.uuidString)';")
+        }
+    }
+
+    // MARK: - Follow-ups / Snooze Tracker (Package B)
+    func saveFollowUp(_ item: FollowUpItem) {
+        queue.sync {
+            guard let db else { return }
+            guard let data = try? JSONEncoder().encode(item),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            let sql = "INSERT OR REPLACE INTO follow_ups (id, due_at, payload_json) VALUES (?, ?, ?);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, item.id.uuidString, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, item.dueAt.timeIntervalSince1970)
+            sqlite3_bind_text(stmt, 3, json, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+    }
+
+    func fetchFollowUps(limit: Int = 150) -> [FollowUpItem] {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = "SELECT payload_json FROM follow_ups ORDER BY due_at ASC LIMIT \(limit);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var out: [FollowUpItem] = []
+            let decoder = JSONDecoder()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let json = colString(stmt, 0),
+                      let item = try? decoder.decode(FollowUpItem.self, from: Data(json.utf8)) else { continue }
+                out.append(item)
+            }
+            return out
+        }
+    }
+
+    func deleteFollowUp(id: UUID) {
+        queue.sync {
+            exec("DELETE FROM follow_ups WHERE id = '\(id.uuidString)';")
+        }
+    }
+
+    func fetchRecentMessages(limit: Int = 400) -> [CapturedMessage] {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = """
+                SELECT id, account_id, account_name, adapter, thread_id, thread_title, sender, is_me, content, links_json, captured_at, source
+                FROM captured_messages
+                ORDER BY captured_at DESC
+                LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(limit))
+            var out: [CapturedMessage] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let m = decodeMessageRow(stmt) { out.append(m) }
+            }
+            return out
         }
     }
 

@@ -12,21 +12,17 @@ Danh sách các tính năng chưa triển khai, được lưu lại theo thứ t
 
 ---
 
-## 📌 Gói B — Đột phá AI Agent (làm tiếp đợt sau)
-1. **Ask GODA (`⌘J` — Local RAG)**
-   - Ô chat hỏi đáp xuyên suốt toàn bộ dữ liệu local trên SQLite (`Zalo + FPT Chat + Messenger + Telegram + Outlook + Biên bản họp GODA MiT`).
-   - Trích dẫn nguồn có nút bấm mở đúng cuộc chat / biên bản gốc.
-2. **Follow-up / Snooze Tracker ("Chờ họ rep")**
-   - Đánh dấu tin nhắn/email/đầu việc *"Nhắc nếu 24h khách chưa trả lời"*.
-   - Tự đẩy thông báo macOS + hiện vào mục riêng trên `GODA AI`.
-3. **Action-to-Execution Loop (1 chạm có xác nhận)**
-   - Tạo nháp trả lời học theo **giọng văn riêng** của người dùng.
-   - Chèn trực tiếp tin nhắn follow-up vào đúng cuộc chat Zalo/FPT Chat.
-   - Đẩy Action Items từ `GODA MiT` & `GODA AI` sang **Apple Reminders / Apple Calendar** (hoặc Notion / Linear).
-4. **Hộp thư cần xử lý (`⌘⇧U` — Unified Triage Feed)**
-   - Gom tất cả tin **chưa đọc / được tag tên / có câu hỏi / email không phải CC** từ mọi tài khoản vào 1 màn hình duy nhất (*Cần rep ngay · Chờ họ rep · Chỉ xem*).
-5. **Quy tắc tự động "Nếu → Thì" bằng AI (Personal AI Automations)**
-   - Vd: cuối ngày quét tin chưa rep có từ *"gấp / báo giá / duyệt"*; họp xong tự soạn sẵn nháp email recap.
+## ✅ Đã hoàn thành — Gói B (`v1.14.0`)
+- **Ask GODA (`⌘J` — Local RAG):** chat hỏi đáp xuyên suốt Zalo, FPT Chat, Messenger, Outlook & GODA MiT trên SQLite (ưu tiên Ollama Local, tùy chọn Cloud OK + ẩn PII), kèm trích dẫn nguồn bấm mở đúng cuộc chat / biên bản gốc.
+- **Follow-up / Snooze Tracker ("Chờ họ rep"):** lưu SQLite `follow_ups`, bắn thông báo macOS tự động đúng hạn, có `+24h`, `Xong`, `Xóa` và form thêm nhắc nhanh.
+- **Hộp thư cần xử lý (`⌘⇧U` — Unified Triage Feed):** bộ phân loại thông minh ưu tiên câu hỏi, `gấp`, `deadline`, `báo giá`, `duyệt`, `xác nhận` và lọc nhiễu email `CC / auto-reply / Inform (Closed)`.
+- **Đẩy sang Apple Reminders (1 chạm):** tích hợp native `EventKit` (`RemindersBridge.swift`), tự parse hạn `YYYY-MM-DD` ngay từ `Việc cần xử lý` của `GODA AI` và `Unified Triage`.
+
+---
+
+## 📌 Còn lại trong Gói B (làm kèm Gói C khi cần)
+1. **Tạo nháp trả lời học theo giọng văn riêng** & chèn thẳng tin nhắc việc vào đúng cuộc chat Zalo/FPT Chat.
+2. **Quy tắc tự động "Nếu → Thì" bằng AI (Personal AI Automations)** (vd: cuối ngày tự quét tin `"gấp/báo giá"` chưa rep; họp xong tự tạo nháp email recap).
 
 ---
 

@@ -32,6 +32,9 @@ final class AppState: ObservableObject {
     @Published var showQuickRepliesPopover: Bool = false
     @Published var pendingOpenMeetingID: UUID? = nil
     @Published var pendingToggleMeetingRecord: Bool = false
+    @Published var showAskGodaSheet: Bool = false
+    @Published var showTriageSheet: Bool = false
+    @Published var followUps: [FollowUpItem] = []
     @Published var toastMessage: String?
 
     let pool = WebViewPool()
@@ -77,6 +80,7 @@ final class AppState: ObservableObject {
         }
 
         notifications = DatabaseStore.shared.fetchNotifications()
+        followUps = DatabaseStore.shared.fetchFollowUps()
         isLocked = config.enableTouchIDLock
 
         updateManager.autoCheckEnabled = { [weak self] in self?.config.autoCheckUpdates ?? true }
@@ -109,6 +113,59 @@ final class AppState: ObservableObject {
 
     var unreadNotificationsCount: Int {
         notifications.filter { !$0.isRead }.count
+    }
+
+    var waitingFollowUpsCount: Int {
+        followUps.filter { $0.status == .waiting }.count
+    }
+
+    func addFollowUp(title: String, accountID: UUID?, accountName: String, threadTitle: String, note: String, inHours: Int) {
+        let item = FollowUpItem(
+            title: title,
+            accountID: accountID,
+            accountName: accountName,
+            threadTitle: threadTitle,
+            note: note,
+            dueAt: Date().addingTimeInterval(Double(max(1, inHours)) * 3600)
+        )
+        followUps.insert(item, at: 0)
+        followUps.sort { $0.dueAt < $1.dueAt }
+        DatabaseStore.shared.saveFollowUp(item)
+    }
+
+    func markFollowUpDone(_ id: UUID) {
+        guard let idx = followUps.firstIndex(where: { $0.id == id }) else { return }
+        followUps[idx].status = .done
+        DatabaseStore.shared.saveFollowUp(followUps[idx])
+    }
+
+    func snoozeFollowUp(_ id: UUID, hours: Int = 24) {
+        guard let idx = followUps.firstIndex(where: { $0.id == id }) else { return }
+        followUps[idx].dueAt = Date().addingTimeInterval(Double(max(1, hours)) * 3600)
+        followUps[idx].status = .waiting
+        followUps[idx].notified = false
+        DatabaseStore.shared.saveFollowUp(followUps[idx])
+        followUps.sort { $0.dueAt < $1.dueAt }
+    }
+
+    func deleteFollowUp(_ id: UUID) {
+        followUps.removeAll(where: { $0.id == id })
+        DatabaseStore.shared.deleteFollowUp(id: id)
+    }
+
+    func checkDueFollowUps() {
+        let now = Date()
+        for idx in followUps.indices {
+            if followUps[idx].status == .waiting && !followUps[idx].notified && followUps[idx].dueAt <= now {
+                followUps[idx].notified = true
+                let item = followUps[idx]
+                DatabaseStore.shared.saveFollowUp(item)
+                NotificationManager.shared.postBriefingNotification(
+                    title: "Đến hạn nhắc việc: \(item.title)",
+                    body: "\(item.accountName)\(item.threadTitle.isEmpty ? "" : " • \(item.threadTitle)") — bấm ⌘⇧U để xử lý."
+                )
+            }
+        }
     }
 
     var activeAccount: ChatAccount? {
@@ -284,6 +341,7 @@ final class AppState: ObservableObject {
                     self.config.schedules = copy
                     self.saveConfig()
                 }
+                self.checkDueFollowUps()
             }
         }
 

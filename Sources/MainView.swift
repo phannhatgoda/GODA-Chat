@@ -229,6 +229,14 @@ struct MainView: View {
             CommandPaletteView()
                 .environmentObject(app)
         }
+        .sheet(isPresented: $app.showAskGodaSheet) {
+            AskGodaView()
+                .environmentObject(app)
+        }
+        .sheet(isPresented: $app.showTriageSheet) {
+            UnifiedTriageView()
+                .environmentObject(app)
+        }
     }
 
     // MARK: - Sidebar Rail

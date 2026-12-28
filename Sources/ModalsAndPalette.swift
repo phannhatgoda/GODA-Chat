@@ -298,6 +298,12 @@ struct CommandPaletteView: View {
                     }
 
                     if q.isEmpty || "goda ai tom tat".contains(q) {
+                        paletteRow(icon: "sparkles.rectangle.stack.fill", title: "Ask GODA — Hỏi đáp toàn bộ dữ liệu local", subtitle: "⌘J", tint: Color(hex: "#F0B55C")) {
+                            dismiss(); app.showAskGodaSheet = true
+                        }
+                        paletteRow(icon: "tray.full.fill", title: "Hộp thư cần xử lý & Theo dõi rep", subtitle: "⌘⇧U", tint: Color(hex: "#1E40AF")) {
+                            dismiss(); app.showTriageSheet = true
+                        }
                         paletteRow(icon: "sparkles", title: "Mở GODA AI & Tóm tắt ngay", subtitle: "⌘⇧A", tint: Color(hex: "#F0B55C")) {
                             app.activeScreen = .godaAI; dismiss()
                         }
