@@ -96,31 +96,73 @@ private final class SingleSpeechFeeder: @unchecked Sendable {
     }
 }
 
-// MARK: - System Audio Capture via ScreenCaptureKit
+// MARK: - System Audio Capture via ScreenCaptureKit (Bluetooth HFP-safe + Live Sample-Rate Watcher!)
 
-private final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private var stream: SCStream?
     private let mixer: MeetingWavMixer
     private let queue = DispatchQueue(label: "com.goda.chat.sysaudio")
+    private var activeSampleRate: Int = 48_000
+    private var isStopped: Bool = false
+    private var isRestarting: Bool = false
+    private var watchedOutputDevice: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var defaultOutListener: AudioObjectPropertyListenerBlock?
+    private var sampleRateListener: AudioObjectPropertyListenerBlock?
+    private var pendingRestartWork: DispatchWorkItem?
     var onError: ((String) -> Void)?
+    var onStatusChange: ((String) -> Void)?
 
     init(mixer: MeetingWavMixer) {
         self.mixer = mixer
         super.init()
     }
 
-    private static func bestStreamSampleRate() -> Int {
+    /// Pure unit-testable sample-rate selector that prevents macOS Bluetooth HFP 48kHz<->16kHz "dinosaur roar"!
+    static func chooseOptimalStreamSampleRate(
+        nominalOutputRate: Double,
+        outputIsBluetooth: Bool,
+        inputIsBluetooth: Bool,
+        callActive: Bool
+    ) -> Int {
+        // When Bluetooth headset is used for a live call (HFP/SCO), macOS negotiates 16 kHz (mSBC) or 24 kHz
+        // even if A2DP reported 44.1/48 kHz a moment earlier — locking to 16 kHz prevents 3x pitch rumble!
+        if outputIsBluetooth && (inputIsBluetooth || callActive || nominalOutputRate <= 24_000) {
+            return 16_000
+        }
+        if nominalOutputRate > 0 && nominalOutputRate <= 16_000 { return 16_000 }
+        if nominalOutputRate > 0 && nominalOutputRate <= 24_000 { return 24_000 }
+        return 48_000
+    }
+
+    private static func defaultDeviceID(input: Bool) -> AudioDeviceID {
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         var dev = AudioDeviceID(kAudioObjectUnknown)
         var sz = UInt32(MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &dev) == noErr,
-              dev != AudioDeviceID(kAudioObjectUnknown) else {
-            return 48_000
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &dev) == noErr else {
+            return AudioDeviceID(kAudioObjectUnknown)
         }
+        return dev
+    }
+
+    private static func isDeviceIDBluetooth(_ dev: AudioDeviceID) -> Bool {
+        guard dev != AudioDeviceID(kAudioObjectUnknown) else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var tt: UInt32 = 0
+        var sz = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &sz, &tt) == noErr else { return false }
+        return tt == kAudioDeviceTransportTypeBluetooth || tt == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    private static func nominalOutputRate(for dev: AudioDeviceID) -> Double {
+        guard dev != AudioDeviceID(kAudioObjectUnknown) else { return 48_000 }
         var srAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeOutput,
@@ -131,12 +173,56 @@ private final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelega
         guard AudioObjectGetPropertyData(dev, &srAddr, 0, nil, &srSz, &sr) == noErr, sr > 0 else {
             return 48_000
         }
-        if sr <= 16_000 { return 16_000 }
-        if sr <= 24_000 { return 24_000 }
-        return 48_000
+        return sr
+    }
+
+    private static func isAnyCallInputRunning() -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var sz: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz) == noErr, sz > 0 else { return false }
+        var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(sz) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &ids) == noErr else { return false }
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        for obj in ids where obj != kAudioObjectUnknown {
+            var pid: pid_t = 0; var ps = UInt32(MemoryLayout<pid_t>.size)
+            var pAddr = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(obj, &pAddr, 0, nil, &ps, &pid) == noErr, pid > 0, pid != myPid else { continue }
+            var inVal: UInt32 = 0; var us = UInt32(MemoryLayout<UInt32>.size)
+            var iAddr = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyIsRunningInput, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            _ = AudioObjectGetPropertyData(obj, &iAddr, 0, nil, &us, &inVal)
+            if inVal != 0 { return true }
+        }
+        return false
+    }
+
+    private static func bestStreamSampleRate() -> (rate: Int, btSafe: Bool) {
+        let outDev = defaultDeviceID(input: false)
+        let inDev = defaultDeviceID(input: true)
+        let outBT = isDeviceIDBluetooth(outDev)
+        let inBT = isDeviceIDBluetooth(inDev)
+        let nom = nominalOutputRate(for: outDev)
+        let callActive = isAnyCallInputRunning()
+        let rate = chooseOptimalStreamSampleRate(
+            nominalOutputRate: nom,
+            outputIsBluetooth: outBT,
+            inputIsBluetooth: inBT,
+            callActive: callActive
+        )
+        return (rate, outBT && rate == 16_000)
     }
 
     func start() async throws {
+        isStopped = false
+        let choice = Self.bestStreamSampleRate()
+        try await startStream(sampleRate: choice.rate, btSafe: choice.btSafe)
+        installRouteListeners()
+    }
+
+    private func startStream(sampleRate: Int, btSafe: Bool) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = content.displays.first else {
             throw NSError(domain: "GODAMiT", code: 1, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy màn hình để thu âm thanh hệ thống."])
@@ -145,8 +231,8 @@ private final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelega
         let cfg = SCStreamConfiguration()
         cfg.capturesAudio = true
         cfg.excludesCurrentProcessAudio = true
-        cfg.sampleRate = Self.bestStreamSampleRate()
-        cfg.channelCount = 1
+        cfg.sampleRate = sampleRate
+        cfg.channelCount = 2 // Stereo native mixdown avoids replayd HFP mono bug on Bluetooth headsets!
         cfg.width = 64
         cfg.height = 64
         cfg.showsCursor = false
@@ -158,9 +244,106 @@ private final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelega
         try? s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
         self.stream = s
+        self.activeSampleRate = sampleRate
+        let tag = btSafe ? "ScreenCaptureKit • \(sampleRate/1000)kHz BT-safe" : "ScreenCaptureKit • \(sampleRate/1000)kHz"
+        onStatusChange?(tag)
+    }
+
+    private func installRouteListeners() {
+        removeRouteListeners()
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let outBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRateCheck()
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &outAddr, queue, outBlock) == noErr {
+            defaultOutListener = outBlock
+        }
+        attachSampleRateListener(to: Self.defaultDeviceID(input: false))
+    }
+
+    private func attachSampleRateListener(to dev: AudioDeviceID) {
+        if let old = sampleRateListener, watchedOutputDevice != AudioDeviceID(kAudioObjectUnknown) {
+            var oldAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(watchedOutputDevice, &oldAddr, queue, old)
+            sampleRateListener = nil
+        }
+        watchedOutputDevice = dev
+        guard dev != AudioDeviceID(kAudioObjectUnknown) else { return }
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let srBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRateCheck()
+        }
+        if AudioObjectAddPropertyListenerBlock(dev, &srAddr, queue, srBlock) == noErr {
+            sampleRateListener = srBlock
+        }
+    }
+
+    private func removeRouteListeners() {
+        pendingRestartWork?.cancel()
+        pendingRestartWork = nil
+        if let block = defaultOutListener {
+            var outAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &outAddr, queue, block)
+            defaultOutListener = nil
+        }
+        if let block = sampleRateListener, watchedOutputDevice != AudioDeviceID(kAudioObjectUnknown) {
+            var srAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(watchedOutputDevice, &srAddr, queue, block)
+            sampleRateListener = nil
+        }
+        watchedOutputDevice = AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private func scheduleRateCheck() {
+        guard !isStopped else { return }
+        pendingRestartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isStopped, !self.isRestarting else { return }
+            let curOut = Self.defaultDeviceID(input: false)
+            if curOut != self.watchedOutputDevice {
+                self.attachSampleRateListener(to: curOut)
+            }
+            let choice = Self.bestStreamSampleRate()
+            guard choice.rate != self.activeSampleRate else { return }
+            self.isRestarting = true
+            Task { [weak self] in
+                guard let self, !self.isStopped else { return }
+                defer { self.isRestarting = false }
+                if let old = self.stream {
+                    try? await old.stopCapture()
+                    self.stream = nil
+                }
+                guard !self.isStopped else { return }
+                try? await self.startStream(sampleRate: choice.rate, btSafe: choice.btSafe)
+            }
+        }
+        pendingRestartWork = work
+        queue.asyncAfter(deadline: .now() + 0.65, execute: work)
     }
 
     func stop() async {
+        isStopped = true
+        removeRouteListeners()
         if let s = stream {
             try? await s.stopCapture()
         }
@@ -658,6 +841,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
             if !sysStarted {
                 let grabber = SystemAudioGrabber(mixer: wavMixer)
+                grabber.onStatusChange = { [weak self] label in
+                    Task { @MainActor in
+                        self?.activeSystemAudioEngine = label
+                    }
+                }
                 grabber.onError = { [weak self] errMsg in
                     Task { @MainActor in
                         guard let self else { return }
@@ -670,7 +858,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     try await grabber.start()
                     self.systemGrabber = grabber
                     sysStarted = true
-                    activeSystemAudioEngine = "ScreenCaptureKit"
+                    if activeSystemAudioEngine.isEmpty {
+                        activeSystemAudioEngine = "ScreenCaptureKit"
+                    }
                 } catch {
                     wavMixer.disableSystemAudioMixing()
                     sysNote = " • chưa thu loa hệ thống (cấp quyền Âm thanh hệ thống / Ghi màn hình)"

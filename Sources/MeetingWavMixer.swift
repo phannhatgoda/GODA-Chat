@@ -265,7 +265,8 @@ final class MeetingWavMixer: @unchecked Sendable {
         guard let fh, !samples.isEmpty else { return }
         var int16Samples = [Int16](repeating: 0, count: samples.count)
         for i in 0..<samples.count {
-            let clamped = max(-1.0, min(1.0, samples[i]))
+            let v = samples[i].isFinite ? samples[i] : 0
+            let clamped = max(-1.0, min(1.0, v))
             int16Samples[i] = Int16(clamped * 32767.0)
         }
         int16Samples.withUnsafeBytes { raw in
@@ -285,7 +286,8 @@ final class MeetingWavMixer: @unchecked Sendable {
         guard let fh = fileHandle, !samples.isEmpty else { return }
         var int16Samples = [Int16](repeating: 0, count: samples.count)
         for i in 0..<samples.count {
-            let clamped = max(-1.0, min(1.0, samples[i]))
+            let v = samples[i].isFinite ? samples[i] : 0
+            let clamped = max(-1.0, min(1.0, v))
             int16Samples[i] = Int16(clamped * 32767.0)
         }
         int16Samples.withUnsafeBytes { raw in
