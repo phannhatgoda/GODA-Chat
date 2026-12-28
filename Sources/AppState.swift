@@ -199,6 +199,7 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.pool.lastBadges[accID] = count
             let total = self.pool.totalUnread()
+            NotificationCenter.default.post(name: .godaRefreshStatusBar, object: nil)
             self.totalUnread = total
             self.objectWillChange.send()
             NotificationManager.shared.updateDockBadge(total: self.config.showDockBadge ? total : 0)
@@ -298,6 +299,7 @@ final class AppState: ObservableObject {
         pool.openFilesAfterDownload = config.openFilesAfterDownload
         pool.syncAccounts(config.accounts)
         NotificationManager.shared.updateDockBadge(total: config.showDockBadge ? totalUnread : 0)
+        NotificationCenter.default.post(name: .godaRefreshStatusBar, object: nil)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(config) {

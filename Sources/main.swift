@@ -1,13 +1,108 @@
 import AppKit
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+extension Notification.Name {
+    static let godaRefreshStatusBar = Notification.Name("com.goda.chat.refreshStatusBar")
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     weak var appState: AppState?
+    private var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NotificationManager.shared.requestPermission()
         NSApp.activate(ignoringOtherApps: true)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleRefreshStatusBar),
+            name: .godaRefreshStatusBar,
+            object: nil
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.syncStatusBarItem()
+        }
+    }
+
+    @objc private func handleRefreshStatusBar() {
+        syncStatusBarItem()
+    }
+
+    @MainActor
+    func syncStatusBarItem() {
+        guard let app = appState else { return }
+        if !app.config.showMenuBarIcon {
+            if let existing = statusItem {
+                NSStatusBar.system.removeStatusItem(existing)
+                statusItem = nil
+            }
+            return
+        }
+        let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        if let btn = item.button {
+            let unread = app.totalUnread
+            let symName = unread > 0 ? "bubble.left.and.exclamationmark.bubble.right.fill" : "sparkles.rectangle.stack"
+            btn.image = NSImage(systemSymbolName: symName, accessibilityDescription: "GODA Chat")
+            btn.imagePosition = .imageLeading
+            btn.title = (app.config.showMenuBarUnread && unread > 0) ? " \(unread > 99 ? "99+" : "\(unread)")" : ""
+        }
+        if item.menu == nil {
+            let menu = NSMenu()
+            menu.delegate = self
+            item.menu = menu
+        }
+    }
+
+    @MainActor
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        guard let app = appState else { return }
+        let titleItem = NSMenuItem(title: "GODA Chat (\(app.totalUnread) chưa đọc)", action: nil, keyEquivalent: "")
+        titleItem.isEnabled = false
+        menu.addItem(titleItem)
+        menu.addItem(.separator())
+
+        let openAI = NSMenuItem(title: "Mở GODA AI", action: #selector(openGodaAI), keyEquivalent: "")
+        openAI.target = self
+        menu.addItem(openAI)
+
+        let sleepBg = NSMenuItem(title: "Cho ngủ tab nền (giải phóng RAM)", action: #selector(sleepBgTabs), keyEquivalent: "")
+        sleepBg.target = self
+        menu.addItem(sleepBg)
+
+        let hideIcon = NSMenuItem(title: "Ẩn biểu tượng thanh menu trên cùng", action: #selector(hideMenuBarIcon), keyEquivalent: "")
+        hideIcon.target = self
+        menu.addItem(hideIcon)
+
+        let checkUpd = NSMenuItem(title: "Kiểm tra cập nhật…", action: #selector(checkUpdates), keyEquivalent: "")
+        checkUpd.target = self
+        menu.addItem(checkUpd)
+
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "Thoát GODA Chat", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    @MainActor @objc private func openGodaAI() {
+        NSApp.activate(ignoringOtherApps: true)
+        appState?.activeScreen = .godaAI
+    }
+    @MainActor @objc private func sleepBgTabs() {
+        appState?.sleepAllBackgroundAccounts()
+    }
+    @MainActor @objc private func hideMenuBarIcon() {
+        guard let app = appState else { return }
+        app.config.showMenuBarIcon = false
+        app.saveConfig()
+        app.showToast("Đã ẩn biểu tượng thanh menu (bật lại trong Cài đặt › Chung)")
+    }
+    @MainActor @objc private func checkUpdates() {
+        appState?.updateManager.checkForUpdates(userInitiated: true)
+    }
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -79,67 +174,15 @@ struct GodaChatApp: App {
             MainView()
                 .environmentObject(app)
                 .frame(minWidth: 960, minHeight: 620)
-                .onAppear { appDelegate.appState = app }
+                .onAppear {
+                    appDelegate.appState = app
+                    appDelegate.syncStatusBarItem()
+                }
         }
         .windowStyle(.titleBar)
         .defaultSize(width: 1320, height: 840)
         .commands {
             GodaChatCommands(app: app)
-        }
-
-        MenuBarExtra {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("GODA Chat (\(app.totalUnread) chưa đọc)")
-                    .font(.headline)
-                Button("Mở GODA AI") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    app.activeScreen = .godaAI
-                }
-                Button("Tóm tắt tất cả ngay") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    app.activeScreen = .godaAI
-                    Task {
-                        _ = await app.digest.runDigest(
-                            accounts: app.config.accounts,
-                            watchedThreads: app.config.watchedThreads,
-                            pool: app.pool,
-                            aiSettings: app.config.aiSettings,
-                            periodLabel: "Tất cả (từ Menu Bar)",
-                            lookbackHours: 24,
-                            includeOnlyPinned: false,
-                            sweepLiveWebViews: true
-                        )
-                    }
-                }
-                Divider()
-                ForEach(app.config.accounts.prefix(8)) { acc in
-                    let count = app.pool.existingSession(for: acc.id)?.unreadCount ?? 0
-                    Button(count > 0 ? "\(acc.name) (\(count))" : acc.name) {
-                        NSApp.activate(ignoringOtherApps: true)
-                        app.selectAccount(acc.id)
-                    }
-                }
-                Button("Cho ngủ tất cả tab nền (giải phóng RAM)") {
-                    app.sleepAllBackgroundAccounts()
-                }
-                Divider()
-                Button(app.config.manualDoNotDisturb ? "Tắt Không làm phiền" : "Bật Không làm phiền") {
-                    app.config.manualDoNotDisturb.toggle()
-                    app.saveConfig()
-                }
-                Button("Kiểm tra cập nhật…") {
-                    app.updateManager.checkForUpdates(userInitiated: true)
-                }
-                Divider()
-                Button("Thoát GODA Chat") { NSApp.terminate(nil) }
-            }
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: app.totalUnread > 0 ? "bubble.left.and.exclamationmark.bubble.right.fill" : "sparkles.rectangle.stack")
-                if app.config.showMenuBarUnread && app.totalUnread > 0 {
-                    Text(app.totalUnread > 99 ? "99+" : "\(app.totalUnread)")
-                }
-            }
         }
     }
 }

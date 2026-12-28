@@ -278,17 +278,44 @@ enum BridgeScripts {
               });
               if (total > count) count = total;
             } else if (ad === 'fptChat') {
-              // Prefer chat badge number (capped sane range); keep working reliably like v1.0
-              const badges = document.querySelectorAll('[class*="badge" i], [class*="unread" i], [class*="count" i]');
-              let best = count;
-              badges.forEach(b => {
-                const txt = (b.textContent || '').trim();
-                if (/^\\d{1,3}\\+?$/.test(txt)) {
+              // FPT Chat has a separate red Bell/Notifications feed badge ("99+") on the left rail!
+              // Strictly ignore the Bell/Notifications/Place/Todo/Calendar tabs so only REAL unread chats count!
+              const bodyLower = (document.body?.innerText || '').toLowerCase();
+              const isEmptyUnreadFilter = bodyLower.includes('không có cuộc hội thoại nào');
+              if (isEmptyUnreadFilter) {
+                count = 0;
+              } else {
+                const badges = document.querySelectorAll('[class*="badge" i], [class*="unread" i], [class*="count" i]');
+                let best = count;
+                badges.forEach(b => {
+                  const txt = (b.textContent || '').trim();
+                  if (!/^\\d{1,3}\\+?$/.test(txt)) return;
                   const n = parseInt(txt, 10);
-                  if (n > 0 && n <= 999) best = Math.max(best, n);
-                }
-              });
-              count = Math.max(count, best);
+                  if (!(n > 0 && n <= 999)) return;
+
+                  // Inspect enclosing button/tab to skip Bell / Notifications / Place / Todo / Meeting / Calendar rail items
+                  const holder = b.closest('button, a, [role="button"], [role="tab"], [aria-label], [title]') || b.parentElement;
+                  const meta = (
+                    (holder?.getAttribute?.('aria-label') || '') + ' ' +
+                    (holder?.getAttribute?.('title') || '') + ' ' +
+                    (holder?.getAttribute?.('data-testid') || '') + ' ' +
+                    (b.getAttribute?.('aria-label') || '') + ' ' +
+                    (b.getAttribute?.('title') || '')
+                  ).toLowerCase();
+                  if (/notif|thông báo|bell|place|todo|calendar|lịch|meeting|call/.test(meta)) return;
+
+                  // Skip the left-rail Bell icon (positioned left < 85px and below the top Chat bubble button)
+                  const r = b.getBoundingClientRect();
+                  if (r.width === 0 || r.height === 0) return;
+                  if (r.left < 85 && r.top > 180) return;
+
+                  // Also skip muted/red bell feed pills displaying "99+" on the vertical app rail
+                  if (r.left < 85 && txt === '99+') return;
+
+                  best = Math.max(best, n);
+                });
+                count = Math.max(count, best);
+              }
             } else if (ad === 'telegram') {
               const badgeEls = document.querySelectorAll('.chatlist-chat .badge:not(.is-muted), .sidebar-folder-badge');
               let total = 0;
