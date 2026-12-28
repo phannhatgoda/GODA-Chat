@@ -1274,6 +1274,152 @@ enum AIEngine {
         return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: md.joined(separator: "\n"), actionItems: actions)
     }
 
+    // MARK: - Offline Shared-Mic AI Speaker Diarization & Vietnamese Context Polish
+
+    /// Parses JSON returned by `diarizeAndPolishOfflineTranscript`.
+    /// Accepts `{"turns":[...]}` or a bare `[...]` array, sanitizes timestamps & speaker labels, and never drops everything on malformed output.
+    static func parseOfflineDiarizedJSON(
+        _ raw: String,
+        fallback: [MeetingRecorder.AcousticTurnCue]
+    ) -> [MeetingRecorder.DiarizedUtterance]? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: .newlines)
+            if lines.count >= 3 {
+                cleaned = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        struct TurnDTO: Decodable {
+            let start: Double?
+            let end: Double?
+            let speaker: String?
+            let text: String?
+        }
+        struct WrapperDTO: Decodable {
+            let turns: [TurnDTO]?
+        }
+
+        var decodedTurns: [TurnDTO]?
+        if let s = cleaned.firstIndex(of: "{"), let e = cleaned.lastIndex(of: "}"), s < e,
+           let d = String(cleaned[s...e]).data(using: .utf8),
+           let w = try? JSONDecoder().decode(WrapperDTO.self, from: d),
+           let arr = w.turns, !arr.isEmpty {
+            decodedTurns = arr
+        } else if let s = cleaned.firstIndex(of: "["), let e = cleaned.lastIndex(of: "]"), s < e,
+                  let d = String(cleaned[s...e]).data(using: .utf8),
+                  let arr = try? JSONDecoder().decode([TurnDTO].self, from: d), !arr.isEmpty {
+            decodedTurns = arr
+        }
+
+        guard let list = decodedTurns else { return nil }
+        let fallbackStart = fallback.first?.start ?? 0
+        let fallbackEnd = fallback.last?.end ?? 10
+        var out: [MeetingRecorder.DiarizedUtterance] = []
+        for (idx, item) in list.enumerated() {
+            let txt = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard txt.count >= 2 else { continue }
+            var spk = (item.speaker ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if spk.isEmpty || spk.lowercased() == "unknown" || spk.lowercased() == "không rõ" {
+                spk = "Speaker 1"
+            }
+            let st = item.start ?? (idx < fallback.count ? fallback[idx].start : fallbackStart)
+            let en = max(st, item.end ?? (idx < fallback.count ? fallback[idx].end : min(fallbackEnd, st + 3.0)))
+            out.append(MeetingRecorder.DiarizedUtterance(start: max(0, st), end: max(st, en), speaker: spk, text: txt))
+        }
+        guard !out.isEmpty else { return nil }
+        return MeetingRecorder.mergeDiarizedUtterances(out, maxGapSeconds: 1.0, maxMergedChars: 240)
+    }
+
+    /// Uses acoustic turn cues (near/far mic RMS, pitch/ZCR, silence gaps) + Vietnamese dialogue reasoning
+    /// to separate multiple offline speakers sharing 1 microphone and fix obvious Vietnamese ASR homophone typos.
+    static func diarizeAndPolishOfflineTranscript(
+        turns: [MeetingRecorder.AcousticTurnCue],
+        settings: AISettings,
+        allowCloud: Bool
+    ) async -> (utterances: [MeetingRecorder.DiarizedUtterance], engineUsed: String)? {
+        guard !turns.isEmpty else { return nil }
+
+        let avgRMS = turns.map(\.rms).reduce(0, +) / Double(turns.count)
+        let avgZCR = turns.map(\.zcr).reduce(0, +) / Double(turns.count)
+        let lines = turns.enumerated().map { idx, t -> String in
+            let volTag = t.rms >= avgRMS * 1.15 ? "Gần mic/To" : (t.rms <= avgRMS * 0.78 ? "Xa mic/Nhỏ" : "Vừa")
+            let pitchTag = t.zcr >= avgZCR * 1.12 ? "Giọng sáng/cao" : (t.zcr <= avgZCR * 0.88 ? "Giọng trầm" : "Trung tính")
+            let pauseTag = t.gapBefore >= 0.8 ? String(format: ", nghỉ %.1fs", t.gapBefore) : ""
+            return String(format: "#%d [%.1fs-%.1fs] (%@, %@%@): %@", idx, t.start, t.end, volTag, pitchTag, pauseTag, t.text)
+        }.joined(separator: "\n")
+
+        let glossaryTerms = MeetingRecorder.parseGlossaryTerms(settings.godaMitGlossary)
+        let glossaryNote = glossaryTerms.isEmpty ? "" : "\nTỪ ĐIỂN TÊN RIÊNG / THUẬT NGỮ: \(glossaryTerms.joined(separator: ", "))."
+
+        let system = """
+        Bạn là chuyên gia xử lý hội thoại cuộc họp tiếng Việt (GODA MiT).
+        Đầu vào là bản ghi âm cuộc họp TRỰC TIẾP (OFFLINE) nhiều người nói chung 1 micro, kèm gợi ý âm học (Gần/Xa mic, Giọng trầm/sáng, khoảng nghỉ giữa các câu).\(glossaryNote)
+
+        NHIỆM VỤ BẮT BUỘC:
+        1. **TÁCH ĐÚNG NGƯỜI NÓI (Speaker Diarization):**
+           - Dựa vào ngữ cảnh hội thoại (hỏi – đáp, mời báo cáo, đổi vai) KẾT HỢP tín hiệu âm học (Gần mic vs Xa mic, Giọng trầm vs Giọng sáng, khoảng nghỉ dài > 1s).
+           - Nếu trong cùng 1 câu có 2 người đối đáp ngắn liền nhau (ví dụ: người 1 nói "Ok." rồi người 2 hỏi "Nói gì vậy?"), HÃY TÁCH thành 2 mục riêng!
+           - Dùng nhãn nhất quán: `"Speaker 1"`, `"Speaker 2"`, `"Speaker 3"`...
+           - Nếu cuộc thoại gọi rõ tên người trả lời (ví dụ Speaker 1 gọi "Chị Diễm báo cáo về..." và người kế tiếp bắt đầu báo cáo), hãy gán luôn tên đó (ví dụ `"Chị Diễm"`) cho người trả lời; người mở đầu/điều phối có thể ghi `"Speaker 1"`.
+        2. **CHUẨN HÓA LỖI NGHE NHẦM TIẾNG VIỆT (ASR Polish):**
+           - CHỈ sửa các lỗi nhận dạng âm thanh tiếng Việt rõ ràng dựa theo ngữ cảnh (vd: "báo cá" -> "báo cáo", "áo đông phục" -> "áo đồng phục", "hận ứng cho bộ thanh tón" -> "tạm ứng cho bộ phận thanh toán", "tìm sang sau" -> "tìm sân sau", "vì Diễm" -> "Chị Diễm").
+           - TUYỆT ĐỐI KHÔNG bịa thêm ý mới, KHÔNG xóa thông tin có thật, KHÔNG thay đổi nội dung người nói.
+        3. Giữ đúng mốc thời gian `start`, `end` (tính bằng giây, số thực).
+
+        Trả về DUY NHẤT JSON hợp lệ theo đúng mẫu:
+        {"turns": [{"start": 0.0, "end": 4.2, "speaker": "Speaker 1", "text": "Lời thoại đã chuẩn hóa"}]}
+        """
+
+        let promptBody: String
+        if allowCloud && settings.redactPIIBeforeCloud {
+            promptBody = PrivacyRedactor.redact(lines, settings: settings).text
+        } else {
+            promptBody = lines
+        }
+        let user = "Hãy tách người nói và chuẩn hóa lỗi nghe nhầm tiếng Việt cho các câu sau:\n\n\(promptBody)"
+
+        var rawJSON: String?
+        var engineUsed = ""
+
+        if allowCloud {
+            for provider in [AIProviderMode.groq, .gemini, .openAICompat, .anthropic] {
+                if let res = await callCloudProviderPublic(
+                    provider: provider,
+                    settings: settings,
+                    system: system,
+                    user: user,
+                    auditScope: "GODA MiT Offline Diarize"
+                ) {
+                    rawJSON = res.text
+                    engineUsed = res.engineUsed
+                    break
+                }
+            }
+        }
+
+        if rawJSON == nil {
+            let (ollamaTxt, _) = await callOllamaPublic(
+                endpoint: settings.ollamaEndpoint,
+                model: settings.ollamaModel,
+                system: system,
+                user: user,
+                jsonMode: true
+            )
+            if let ollamaTxt {
+                rawJSON = ollamaTxt
+                engineUsed = "Ollama Local (\(settings.ollamaModel))"
+            }
+        }
+
+        guard let rawJSON,
+              let parsed = parseOfflineDiarizedJSON(rawJSON, fallback: turns),
+              !parsed.isEmpty else {
+            return nil
+        }
+        return (parsed, engineUsed)
+    }
+
     // MARK: - Helpers
     private static func buildTranscript(_ messages: [CapturedMessage]) -> String {
         let grouped = Dictionary(grouping: messages, by: { "\($0.accountName) :: \($0.threadTitle)" })

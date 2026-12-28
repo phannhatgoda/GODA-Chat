@@ -855,12 +855,13 @@ struct MeetingsView: View {
 
                                 if let path = vm.draft?.audioFilePath, FileManager.default.fileExists(atPath: path) {
                                     let audioURL = URL(fileURLWithPath: path)
-                                    if MeetingRecorder.dualTrackURLs(for: audioURL) != nil {
-                                        Button("Chép 2 kênh (Groq)") {
+                                    if let pair = MeetingRecorder.dualTrackURLs(for: audioURL) {
+                                        let isOffline = MeetingRecorder.isSilentAudioTrack(url: pair.sys)
+                                        Button(isOffline ? "Tách người nói (Offline)" : "Chép 2 kênh (Groq)") {
                                             Task { await runDualTrackRefine(url: audioURL) }
                                         }
                                         .buttonStyle(.borderedProminent)
-                                        .tint(GodaTheme.royalBlue)
+                                        .tint(isOffline ? Color(hex: "#C9853E") : GodaTheme.royalBlue)
                                         .controlSize(.small)
                                         .disabled(recorder.isTranscribing)
                                     }
@@ -1492,6 +1493,15 @@ struct MeetingsView: View {
     }
 
     private func startMeetingRecording(fromCall: Bool = false) {
+        if !fromCall && (vm.draft == nil || vm.draft?.shouldCreateFreshMeetingBeforeRecording == true) {
+            let hadPrevious = vm.draft != nil
+            vm.createNew(titlePrefix: "Họp trực tiếp", defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
+            vm.draft?.location = "Trực tiếp"
+            vm.saveDraft()
+            if hadPrevious {
+                app.showToast("Đã tự tạo cuộc họp mới để không ghi đè bản ghi cũ")
+            }
+        }
         vm.recordingMeetingID = vm.draft?.id
         vm.lastSegmentsMeetingID = vm.draft?.id
         app.activeRecordingMeetingID = vm.draft?.id
@@ -1534,7 +1544,8 @@ struct MeetingsView: View {
         } ?? (vm.draft?.allowCloudAI ?? false)
         if let text = await recorder.transcribeDualTrackGroq(
             mergedURL: url,
-            allowCloud: allowCloud
+            allowCloud: allowCloud,
+            settings: app.config.aiSettings
         ) {
             if let targetID {
                 vm.lastSegmentsMeetingID = targetID
@@ -1542,7 +1553,7 @@ struct MeetingsView: View {
                     rec.transcript = text
                 }
             }
-            app.showToast("Đã tinh chỉnh transcript chuẩn 2 kênh (Bạn & Người bên kia)!")
+            app.showToast(recorder.statusText.isEmpty ? "Đã tinh chỉnh transcript thành công!" : recorder.statusText)
         } else {
             app.showToast(recorder.statusText)
         }

@@ -1472,12 +1472,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
             guard let self else { return }
             defer { self.liveGroqInFlight = false }
 
-            async let micRes: (segments: [WhisperSeg], errorMessage: String?) = runMic
+            async let micRes: (segments: [WhisperSeg], words: [WhisperWord], errorMessage: String?) = runMic
                 ? self.fetchGroqVerboseSegments(audioData: chunk.micWav, filename: "live-mic.wav", apiKey: apiKey)
-                : (segments: [], errorMessage: nil)
-            async let sysRes: (segments: [WhisperSeg], errorMessage: String?) = runSys
+                : (segments: [], words: [], errorMessage: nil)
+            async let sysRes: (segments: [WhisperSeg], words: [WhisperWord], errorMessage: String?) = runSys
                 ? self.fetchGroqVerboseSegments(audioData: chunk.sysWav, filename: "live-sys.wav", apiKey: apiKey)
-                : (segments: [], errorMessage: nil)
+                : (segments: [], words: [], errorMessage: nil)
             let (mOut, sOut) = await (micRes, sysRes)
 
             guard self.isRecording, self.speechToken == token else { return }
@@ -1614,11 +1614,182 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
     }
 
+    struct WhisperWord: Decodable, Equatable {
+        let word: String
+        let start: Double
+        let end: Double
+    }
+
+    struct AcousticTurnCue: Equatable {
+        let start: Double
+        let end: Double
+        let text: String
+        let rms: Double
+        let zcr: Double
+        let gapBefore: Double
+    }
+
     struct DiarizedUtterance: Equatable {
         let start: Double
         let end: Double
         let speaker: String
         var text: String
+    }
+
+    /// Computes RMS energy (0.0...1.0) of a 16-bit PCM WAV track safely without loading huge arrays.
+    nonisolated static func wavTrackRMS(url: URL) -> Double {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count > 44 else { return 0 }
+        let sampleCount = (data.count - 44) / 2
+        guard sampleCount > 0 else { return 0 }
+        let strideStep = max(1, sampleCount / 40_000)
+        var sumSq: Double = 0
+        var count: Int = 0
+        data.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress!.advanced(by: 44).assumingMemoryBound(to: Int16.self)
+            var idx = 0
+            while idx < sampleCount {
+                let v = Double(Int16(littleEndian: ptr[idx])) / 32768.0
+                sumSq += v * v
+                count += 1
+                idx += strideStep
+            }
+        }
+        return count > 0 ? sqrt(sumSq / Double(count)) : 0
+    }
+
+    /// Returns true when `-sys.wav` is missing or completely silent (indicates an offline shared-mic meeting!).
+    nonisolated static func isSilentAudioTrack(url: URL, threshold: Double = 0.0025) -> Bool {
+        wavTrackRMS(url: url) < threshold
+    }
+
+    /// Splits word-level Whisper timestamps into fine-grained utterances at natural speaker pauses
+    /// so offline shared-mic conversations NEVER collapse into 30-second single-speaker walls of text!
+    nonisolated static func splitWordsIntoTurns(
+        words: [WhisperWord],
+        segments: [WhisperSeg],
+        pauseThreshold: Double = 0.65,
+        sentencePauseThreshold: Double = 0.32
+    ) -> [DiarizedUtterance] {
+        let cleanedWords = words.filter { !$0.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !cleanedWords.isEmpty {
+            var turns: [DiarizedUtterance] = []
+            var bufWords: [String] = []
+            var curStart = cleanedWords[0].start
+            var curEnd = cleanedWords[0].end
+
+            func flush() {
+                let text = bufWords.joined(separator: " ")
+                    .replacingOccurrences(of: " ,", with: ",")
+                    .replacingOccurrences(of: " .", with: ".")
+                    .replacingOccurrences(of: " ?", with: "?")
+                    .replacingOccurrences(of: " !", with: "!")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.count >= 2 {
+                    turns.append(DiarizedUtterance(start: curStart, end: max(curStart, curEnd), speaker: "Speaker 1", text: text))
+                }
+                bufWords.removeAll(keepingCapacity: true)
+            }
+
+            for (idx, w) in cleanedWords.enumerated() {
+                let token = w.word.trimmingCharacters(in: .whitespacesAndNewlines)
+                if idx > 0 {
+                    let gap = w.start - curEnd
+                    let prevEndedSentence = bufWords.last?.last.map { ".?!…".contains($0) } ?? false
+                    let shouldBreak = gap >= pauseThreshold
+                        || (prevEndedSentence && gap >= sentencePauseThreshold)
+                        || (prevEndedSentence && bufWords.count >= 18)
+                    if shouldBreak {
+                        flush()
+                        curStart = w.start
+                    }
+                } else {
+                    curStart = w.start
+                }
+                bufWords.append(token)
+                curEnd = max(curEnd, w.end)
+            }
+            flush()
+            if !turns.isEmpty { return turns }
+        }
+
+        // Fallback: split Whisper segments by sentence punctuation so turns remain atomic
+        var fallback: [DiarizedUtterance] = []
+        for s in segments {
+            guard let cleaned = cleanWhisperSegment(s) else { continue }
+            let sentences = splitIntoAtomicSentences(cleaned)
+            let dur = max(0.5, s.end - s.start)
+            let totalChars = max(1, sentences.reduce(0) { $0 + $1.count })
+            var cursor = s.start
+            for sent in sentences {
+                let frac = Double(sent.count) / Double(totalChars)
+                let sliceDur = max(0.4, dur * frac)
+                fallback.append(DiarizedUtterance(
+                    start: cursor,
+                    end: min(s.end, cursor + sliceDur),
+                    speaker: "Speaker 1",
+                    text: sent
+                ))
+                cursor += sliceDur
+            }
+        }
+        return fallback
+    }
+
+    private nonisolated static func splitIntoAtomicSentences(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        for ch in text {
+            current.append(ch)
+            if ".?!".contains(ch) {
+                let t = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.count >= 2 { result.append(t) }
+                current = ""
+            }
+        }
+        let rem = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rem.count >= 2 { result.append(rem) }
+        return result.isEmpty ? [text] : result
+    }
+
+    /// Measures RMS loudness (near-mic vs far-mic) and Zero-Crossing Rate (vocal brightness/pitch proxy)
+    /// for each utterance directly from the 16kHz PCM16 WAV file.
+    nonisolated static func enrichTurnsWithAcousticCues(_ turns: [DiarizedUtterance], wavURL: URL) -> [AcousticTurnCue] {
+        guard !turns.isEmpty else { return [] }
+        let wavData = try? Data(contentsOf: wavURL, options: .mappedIfSafe)
+        let sampleRate = 16_000.0
+        let totalSamples = max(0, ((wavData?.count ?? 0) - 44) / 2)
+
+        return turns.enumerated().map { idx, u in
+            let gapBefore = idx == 0 ? 0.0 : max(0.0, u.start - turns[idx - 1].end)
+            var rms: Double = 0
+            var zcr: Double = 0
+            if let data = wavData, totalSamples > 0 {
+                let s0 = max(0, min(totalSamples - 1, Int(u.start * sampleRate)))
+                let s1 = max(s0 + 1, min(totalSamples, Int(max(u.end, u.start + 0.35) * sampleRate)))
+                let n = s1 - s0
+                if n > 4 {
+                    data.withUnsafeBytes { raw in
+                        let ptr = raw.baseAddress!.advanced(by: 44).assumingMemoryBound(to: Int16.self)
+                        var sumSq: Double = 0
+                        var crossings: Int = 0
+                        var prevSign = ptr[s0] >= 0
+                        for i in s0..<s1 {
+                            let sample = Int16(littleEndian: ptr[i])
+                            let v = Double(sample) / 32768.0
+                            sumSq += v * v
+                            let sign = sample >= 0
+                            if sign != prevSign {
+                                crossings += 1
+                                prevSign = sign
+                            }
+                        }
+                        rms = sqrt(sumSq / Double(n))
+                        zcr = Double(crossings) / Double(n)
+                    }
+                }
+            }
+            return AcousticTurnCue(start: u.start, end: u.end, text: u.text, rms: rms, zcr: zcr, gapBefore: gapBefore)
+        }
     }
 
     nonisolated static func mergeDiarizedUtterances(_ raw: [DiarizedUtterance], maxGapSeconds: Double = 1.3, maxMergedChars: Int = 260) -> [DiarizedUtterance] {
@@ -1642,9 +1813,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return merged
     }
 
-    func transcribeDualTrackGroq(mergedURL: URL, allowCloud: Bool) async -> String? {
+    func transcribeDualTrackGroq(mergedURL: URL, allowCloud: Bool, settings: AISettings = AISettings()) async -> String? {
         guard allowCloud else {
-            statusText = "Bị chặn: Hãy bật 'Cloud OK' cho cuộc họp này để tinh chỉnh 2 kênh qua Groq Whisper."
+            statusText = "Bị chặn: Hãy bật 'Cloud OK' cho cuộc họp này để tinh chỉnh qua Groq Whisper."
             return nil
         }
         let key = KeychainStore.load(.groqAPIKey)
@@ -1653,16 +1824,20 @@ final class MeetingRecorder: NSObject, ObservableObject {
             return nil
         }
         guard let pair = Self.dualTrackURLs(for: mergedURL) else {
-            // Legacy single-track recording fallback
-            return await transcribeFile(url: mergedURL, mode: .groqWhisper, whisperModelPath: "", allowCloud: allowCloud)
+            return await transcribeOfflineSharedMic(audioURL: mergedURL, allowCloud: allowCloud, settings: settings)
+        }
+
+        // Automatically detect OFFLINE shared-mic recording when `-sys.wav` is silent!
+        if Self.isSilentAudioTrack(url: pair.sys) {
+            return await transcribeOfflineSharedMic(audioURL: pair.mic, allowCloud: allowCloud, settings: settings)
         }
 
         isTranscribing = true
-        statusText = "Đang chép lời & tách 2 kênh chuẩn (Bạn / Người bên kia)…"
+        statusText = "Đang chép lời & tách 2 kênh chuẩn (whisper-large-v3 • Bạn / Người bên kia)…"
         defer { isTranscribing = false }
 
-        async let micRes = fetchGroqVerboseSegments(audioURL: pair.mic, apiKey: key)
-        async let sysRes = fetchGroqVerboseSegments(audioURL: pair.sys, apiKey: key)
+        async let micRes = fetchGroqVerboseSegments(audioURL: pair.mic, apiKey: key, model: "whisper-large-v3", includeWords: false, glossary: settings.godaMitGlossary)
+        async let sysRes = fetchGroqVerboseSegments(audioURL: pair.sys, apiKey: key, model: "whisper-large-v3", includeWords: false, glossary: settings.godaMitGlossary)
         let (mOut, sOut) = await (micRes, sysRes)
 
         if mOut.segments.isEmpty && sOut.segments.isEmpty, let errMsg = mOut.errorMessage ?? sOut.errorMessage {
@@ -1712,7 +1887,108 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return formatted
     }
 
-    static func cleanWhisperSegment(_ seg: WhisperSeg) -> String? {
+    /// Multi-speaker offline shared-mic pipeline:
+    /// 1) Deepgram Nova-3 Diarize (if key available & Deepgram selected)
+    /// 2) Gemini Audio Multimodal Diarize (if Gemini key available & Gemini selected or no Groq key)
+    /// 3) Groq `whisper-large-v3` (word-level pause segmentation + RMS/ZCR acoustic voice cues) + AI LLM Diarization & Vietnamese Context Polish!
+    func transcribeOfflineSharedMic(audioURL: URL, allowCloud: Bool, settings: AISettings) async -> String? {
+        guard allowCloud else {
+            statusText = "Họp trực tiếp (Local) — bật 'Cloud OK' để AI tự tách nhiều người nói chuẩn hơn."
+            return nil
+        }
+        let dgKey = KeychainStore.load(.deepgramAPIKey)
+        let gemKey = KeychainStore.load(.geminiAPIKey)
+        let groqKey = KeychainStore.load(.groqAPIKey)
+
+        // Priority 1: Deepgram Nova-3 native voice diarization (best for 2-10+ offline speakers!)
+        if !dgKey.isEmpty && (settings.godaMitDefaultSTTMode == .deepgramDiarize || groqKey.isEmpty) {
+            isTranscribing = true
+            defer { isTranscribing = false }
+            statusText = "Phát hiện họp trực tiếp chung mic — đang tách đa người nói bằng Deepgram \(settings.deepgramModel)…"
+            if let res = await transcribeWithDeepgramDiarize(
+                audioURL: audioURL,
+                apiKey: dgKey,
+                model: settings.deepgramModel,
+                glossary: settings.godaMitGlossary
+            ) {
+                return res
+            }
+        }
+
+        // Priority 2: Gemini Audio multimodal diarization (listens directly to raw WAV voices!)
+        if !gemKey.isEmpty && (settings.godaMitDefaultSTTMode == .geminiAudio || groqKey.isEmpty) {
+            isTranscribing = true
+            defer { isTranscribing = false }
+            statusText = "Phát hiện họp trực tiếp chung mic — đang tách đa người nói bằng Gemini Audio…"
+            if let res = await transcribeWithGeminiAudio(
+                audioURL: audioURL,
+                apiKey: gemKey,
+                model: settings.geminiModel,
+                glossary: settings.godaMitGlossary
+            ) {
+                return res
+            }
+        }
+
+        // Priority 3: Groq whisper-large-v3 (full model + word timestamps) + Acoustic Cues + AI Diarization & Vietnamese Polish
+        guard !groqKey.isEmpty else {
+            statusText = "Chưa nhập API key (Groq / Deepgram / Gemini) trong Cài đặt › GODA AI & Bảo mật."
+            return nil
+        }
+
+        isTranscribing = true
+        statusText = "Phát hiện họp trực tiếp chung mic — đang chép chuẩn tiếng Việt (whisper-large-v3)…"
+        defer { isTranscribing = false }
+
+        var wOut = await fetchGroqVerboseSegments(
+            audioURL: audioURL,
+            apiKey: groqKey,
+            model: "whisper-large-v3",
+            includeWords: true,
+            glossary: settings.godaMitGlossary
+        )
+        // Fallback once to turbo if whisper-large-v3 hits rate limit/error
+        if wOut.segments.isEmpty && wOut.words.isEmpty {
+            wOut = await fetchGroqVerboseSegments(
+                audioURL: audioURL,
+                apiKey: groqKey,
+                model: "whisper-large-v3-turbo",
+                includeWords: true,
+                glossary: settings.godaMitGlossary
+            )
+        }
+        guard !wOut.segments.isEmpty || !wOut.words.isEmpty else {
+            statusText = wOut.errorMessage ?? "Không nhận dạng được lời thoại trong file ghi âm."
+            return nil
+        }
+
+        let atomicTurns = Self.splitWordsIntoTurns(words: wOut.words, segments: wOut.segments)
+        guard !atomicTurns.isEmpty else {
+            statusText = "Không nhận dạng được lời thoại rõ ràng trong file ghi âm."
+            return nil
+        }
+
+        let acousticCues = Self.enrichTurnsWithAcousticCues(atomicTurns, wavURL: audioURL)
+        statusText = "Đang tách lượt người nói & chuẩn hóa tiếng Việt theo ngữ cảnh (\(acousticCues.count) câu)…"
+
+        if let aiResult = await AIEngine.diarizeAndPolishOfflineTranscript(
+            turns: acousticCues,
+            settings: settings,
+            allowCloud: allowCloud
+        ), !aiResult.utterances.isEmpty {
+            let uniqueSpeakers = Set(aiResult.utterances.map(\.speaker)).count
+            applyDiarizedSegments(aiResult.utterances)
+            statusText = "Đã tách \(uniqueSpeakers) người nói họp trực tiếp (\(aiResult.utterances.count) lượt • \(aiResult.engineUsed))!"
+            return liveTranscript
+        }
+
+        // Clean fallback: preserve pause-segmented atomic turns (NEVER collapse back into 2 giant walls!)
+        applyDiarizedSegments(atomicTurns)
+        statusText = "Đã chép \(atomicTurns.count) câu họp trực tiếp (whisper-large-v3) — bấm 'Gán tên' để chỉnh người nói."
+        return liveTranscript
+    }
+
+    nonisolated static func cleanWhisperSegment(_ seg: WhisperSeg) -> String? {
         if let nsp = seg.no_speech_prob, nsp > 0.72 { return nil }
         if let lp = seg.avg_logprob, lp < -1.05 { return nil }
         if let cr = seg.compression_ratio, cr > 2.6 { return nil }
@@ -1733,17 +2009,37 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return t
     }
 
-    private func fetchGroqVerboseSegments(audioURL: URL, apiKey: String) async -> (segments: [WhisperSeg], errorMessage: String?) {
+    private func fetchGroqVerboseSegments(
+        audioURL: URL,
+        apiKey: String,
+        model: String = "whisper-large-v3-turbo",
+        includeWords: Bool = false,
+        glossary: String = ""
+    ) async -> (segments: [WhisperSeg], words: [WhisperWord], errorMessage: String?) {
         guard let audioData = try? Data(contentsOf: audioURL), audioData.count > 2048 else {
-            return ([], nil)
+            return ([], [], nil)
         }
-        return await fetchGroqVerboseSegments(audioData: audioData, filename: audioURL.lastPathComponent, apiKey: apiKey)
+        return await fetchGroqVerboseSegments(
+            audioData: audioData,
+            filename: audioURL.lastPathComponent,
+            apiKey: apiKey,
+            model: model,
+            includeWords: includeWords,
+            glossary: glossary
+        )
     }
 
-    private func fetchGroqVerboseSegments(audioData: Data, filename: String, apiKey: String) async -> (segments: [WhisperSeg], errorMessage: String?) {
+    private func fetchGroqVerboseSegments(
+        audioData: Data,
+        filename: String,
+        apiKey: String,
+        model: String = "whisper-large-v3-turbo",
+        includeWords: Bool = false,
+        glossary: String = ""
+    ) async -> (segments: [WhisperSeg], words: [WhisperWord], errorMessage: String?) {
         guard audioData.count > 2048,
               let url = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions") else {
-            return ([], nil)
+            return ([], [], nil)
         }
         let boundary = "Boundary-\(UUID().uuidString)"
         var req = URLRequest(url: url)
@@ -1758,11 +2054,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
             body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
             body.append("\(value)\r\n".data(using: .utf8)!)
         }
-        appendField("model", "whisper-large-v3-turbo")
+        appendField("model", model)
         appendField("language", "vi")
-        appendField("prompt", "Cuộc họp công việc tiếng Việt: ticket, IT, Zalo, deadline, phân quyền, bản quyền, báo giá, khách hàng, KPI, tiến độ, nâng cấp, GODA.")
+        let terms = Self.parseGlossaryTerms(glossary)
+        let extraTerms = terms.isEmpty ? "" : " Tên riêng: \(terms.prefix(20).joined(separator: ", "))."
+        appendField("prompt", "Cuộc họp công việc tiếng Việt: báo cáo, tạm ứng, thanh toán, đồng phục, tìm sân, ticket, IT, Zalo, deadline, phân quyền, báo giá, khách hàng, KPI, tiến độ, GODA.\(extraTerms)")
         appendField("response_format", "verbose_json")
         appendField("timestamp_granularities[]", "segment")
+        if includeWords {
+            appendField("timestamp_granularities[]", "word")
+        }
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
@@ -1772,22 +2073,22 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
         struct VerboseResp: Decodable {
             let segments: [WhisperSeg]?
+            let words: [WhisperWord]?
         }
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse else {
-                return ([], "Phản hồi không hợp lệ từ Groq Whisper.")
+                return ([], [], "Phản hồi không hợp lệ từ Groq Whisper.")
             }
             guard (200...299).contains(http.statusCode) else {
-                return ([], "Lỗi Groq Whisper (HTTP \(http.statusCode)). Kiểm tra API key hoặc giới hạn lượt gọi.")
+                return ([], [], "Lỗi Groq Whisper (HTTP \(http.statusCode)). Kiểm tra API key hoặc giới hạn lượt gọi.")
             }
-            guard let decoded = try? JSONDecoder().decode(VerboseResp.self, from: data),
-                  let segs = decoded.segments else {
-                return ([], "Không giải mã được JSON từ Groq Whisper.")
+            guard let decoded = try? JSONDecoder().decode(VerboseResp.self, from: data) else {
+                return ([], [], "Không giải mã được JSON từ Groq Whisper.")
             }
-            return (segs, nil)
+            return (decoded.segments ?? [], decoded.words ?? [], nil)
         } catch {
-            return ([], "Lỗi kết nối Groq Whisper: \(error.localizedDescription)")
+            return ([], [], "Lỗi kết nối Groq Whisper: \(error.localizedDescription)")
         }
     }
 
@@ -2356,6 +2657,19 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 whisperModelPath: "",
                 allowCloud: allowCloud,
                 deepgramModel: model,
+                glossary: glossary
+            )
+        }
+
+        // Offline shared-mic recording (`-sys.wav` silent): diarize ALL voices on `-mic.wav` as Speaker 1, Speaker 2...
+        if Self.isSilentAudioTrack(url: pair.sys) {
+            isTranscribing = true
+            statusText = "Phát hiện họp trực tiếp chung mic — đang tách đa người nói trên kênh Mic (Deepgram \(model))…"
+            defer { isTranscribing = false }
+            return await transcribeWithDeepgramDiarize(
+                audioURL: pair.mic,
+                apiKey: key,
+                model: model,
                 glossary: glossary
             )
         }

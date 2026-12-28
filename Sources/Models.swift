@@ -537,6 +537,14 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.updatedAt = updatedAt
     }
 
+    /// Prevents accidentally recording over a completed meeting (which would keep the old title/minutes mixed with new audio).
+    var shouldCreateFreshMeetingBeforeRecording: Bool {
+        let hasAudio = !(audioFilePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasTranscript = !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMinutes = !minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasAudio || hasTranscript || hasMinutes
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()

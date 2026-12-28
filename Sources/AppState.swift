@@ -364,18 +364,33 @@ final class AppState: ObservableObject {
 
         if meetingRecorder.autoRefineDualTrack,
            let audioURL = res.audioURL,
-           MeetingRecorder.dualTrackURLs(for: audioURL) != nil,
+           let pair = MeetingRecorder.dualTrackURLs(for: audioURL),
            let targetID,
            (savedRecord?.allowCloudAI ?? false) {
             let sttMode = config.aiSettings.godaMitDefaultSTTMode
-            if sttMode == .deepgramDiarize && !KeychainStore.load(.deepgramAPIKey).isEmpty {
+            let aiSettingsSnapshot = config.aiSettings
+            let isOfflineSharedMic = MeetingRecorder.isSilentAudioTrack(url: pair.sys)
+
+            if isOfflineSharedMic {
+                Task { [weak self] in
+                    guard let self else { return }
+                    if let text = await self.meetingRecorder.transcribeOfflineSharedMic(
+                        audioURL: pair.mic,
+                        allowCloud: true,
+                        settings: aiSettingsSnapshot
+                    ) {
+                        self.updateSavedMeetingTranscript(id: targetID, transcript: text)
+                        self.showToast("Đã tách đa người nói họp trực tiếp (chung mic) — bấm 'Gán tên' hoặc 'AI Viết biên bản'!")
+                    }
+                }
+            } else if sttMode == .deepgramDiarize && !KeychainStore.load(.deepgramAPIKey).isEmpty {
                 Task { [weak self] in
                     guard let self else { return }
                     if let text = await self.meetingRecorder.transcribeDualTrackHybridDeepgram(
                         mergedURL: audioURL,
                         allowCloud: true,
-                        model: self.config.aiSettings.deepgramModel,
-                        glossary: self.config.aiSettings.godaMitGlossary
+                        model: aiSettingsSnapshot.deepgramModel,
+                        glossary: aiSettingsSnapshot.godaMitGlossary
                     ) {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
                         self.showToast("Đã tách đa người nói — bấm 'Gán tên' để đặt tên thật!")
@@ -384,7 +399,11 @@ final class AppState: ObservableObject {
             } else if !KeychainStore.load(.groqAPIKey).isEmpty {
                 Task { [weak self] in
                     guard let self else { return }
-                    if let text = await self.meetingRecorder.transcribeDualTrackGroq(mergedURL: audioURL, allowCloud: true) {
+                    if let text = await self.meetingRecorder.transcribeDualTrackGroq(
+                        mergedURL: audioURL,
+                        allowCloud: true,
+                        settings: aiSettingsSnapshot
+                    ) {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
                         self.showToast("Đã tinh chỉnh transcript chuẩn 2 kênh (Bạn & Người bên kia)!")
                     }
