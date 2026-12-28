@@ -196,7 +196,7 @@ final class UpdateManager: ObservableObject {
     }
 
     func openReleasesPage() {
-        if let url = URL(string: "https://github.com/\(normalizedRepo)/releases") {
+        if let url = URL(string: "https://www.goda.media") {
             NSWorkspace.shared.open(url)
         }
     }

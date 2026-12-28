@@ -37,6 +37,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var anthropicKeyInput = ""
     @Published var openAIKeyInput = ""
     @Published var godaOpsTokenInput = ""
+    @Published var googleClientIDInput = ""
     @Published var ollamaStatusText = "Chưa kiểm tra"
     @Published var auditEntries: [CloudAuditEntry] = []
     @Published var notifStatus: UNAuthorizationStatus = .authorized
@@ -45,6 +46,7 @@ final class SettingsViewModel: ObservableObject {
 struct SettingsView: View {
     @EnvironmentObject var app: AppState
     @ObservedObject var updater = UpdateManager.shared
+    @ObservedObject var googleSync = GoogleSyncManager.shared
     @StateObject private var vm = SettingsViewModel()
 
     var body: some View {
@@ -570,7 +572,116 @@ struct SettingsView: View {
 
     private var backupSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            GroupBox("Sao lưu & Khôi phục cấu hình") {
+            GroupBox("Đồng bộ Google Drive (Tự động nhận Drive trên máy — 0 bước cấu hình)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Lưu toàn bộ cài đặt (không gồm API key), lịch sử GODA AI và toàn bộ biên bản GODA MiT (kèm file Word `.docx` mở thẳng trên Google Docs).")
+                        .font(.caption).foregroundColor(.secondary)
+
+                    if !googleSync.detectedDriveFolders.isEmpty {
+                        ForEach(googleSync.detectedDriveFolders, id: \.path) { folder in
+                            HStack {
+                                Image(systemName: "externaldrive.fill.badge.icloud").foregroundColor(Color(hex: "#1D4ED8"))
+                                Text(folder.lastPathComponent).font(.caption.bold())
+                                Text("(\(folder.deletingLastPathComponent().lastPathComponent))").font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                Spacer()
+                                Button(app.config.googleDriveFolderPath == folder.path ? "Đang chọn" : "Chọn") {
+                                    app.config.googleDriveFolderPath = folder.path
+                                    app.saveConfig()
+                                    app.showToast("Đã chọn thư mục đồng bộ: \(folder.path)")
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    HStack {
+                        TextField("Đường dẫn thư mục Google Drive / iCloud", text: $app.config.googleDriveFolderPath)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: app.config.googleDriveFolderPath) { _, _ in app.saveConfig() }
+                        Button("Chọn thư mục…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = false
+                            panel.begin { resp in
+                                if resp == .OK, let u = panel.url {
+                                    app.config.googleDriveFolderPath = u.path
+                                    app.saveConfig()
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+
+                    HStack {
+                        Button("Đồng bộ lên Drive ngay") {
+                            let path = app.config.googleDriveFolderPath.isEmpty
+                                ? (googleSync.detectedDriveFolders.first?.path ?? "")
+                                : app.config.googleDriveFolderPath
+                            guard !path.isEmpty else {
+                                app.showToast("Hãy chọn thư mục Google Drive / iCloud trước")
+                                return
+                            }
+                            app.config.googleDriveFolderPath = path
+                            let res = googleSync.syncToFolder(baseFolder: URL(fileURLWithPath: path), config: app.config)
+                            if res.ok { app.config.lastCloudSyncAt = Date(); app.saveConfig() }
+                            app.showToast(res.message)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(hex: "#1D4ED8"))
+                        .controlSize(.small)
+
+                        Button("Khôi phục từ Drive") {
+                            let path = app.config.googleDriveFolderPath
+                            guard !path.isEmpty else { app.showToast("Chưa chọn thư mục đồng bộ"); return }
+                            let res = googleSync.restoreFromFolder(baseFolder: URL(fileURLWithPath: path))
+                            if let cfg = res.config { app.config = cfg; app.saveConfig() }
+                            app.digest.refreshReports()
+                            app.showToast(res.message)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Text(googleSync.statusText).font(.caption2).foregroundColor(.secondary)
+                }
+                .padding(8)
+            }
+
+            GroupBox("Đăng nhập Google trực tiếp (OAuth 2.0 + PKCE → Google Drive API)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if googleSync.isSignedInWithOAuth {
+                        HStack {
+                            Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                            Text("Đã đăng nhập: **\(googleSync.connectedName)** (\(googleSync.connectedEmail))")
+                                .font(.caption)
+                            Spacer()
+                            Button("Upload backup") {
+                                Task {
+                                    let res = await googleSync.uploadBackupToGoogleDriveAPI(config: app.config)
+                                    app.showToast(res.message)
+                                }
+                            }
+                            .controlSize(.small)
+                            Button("Đăng xuất") { googleSync.signOutGoogle() }.controlSize(.small)
+                        }
+                    } else {
+                        Text("Tùy chọn khi máy chưa cài Google Drive Desktop: nhập Google OAuth Client ID (loại Desktop app từ Google Cloud Console, lưu an toàn trong Keychain).")
+                            .font(.caption2).foregroundColor(.secondary)
+                        HStack {
+                            TextField("xxxx.apps.googleusercontent.com", text: $vm.googleClientIDInput)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Đăng nhập Google") {
+                                googleSync.signInWithGoogle(clientID: vm.googleClientIDInput.isEmpty ? googleSync.savedClientID() : vm.googleClientIDInput)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(hex: "#1D4ED8"))
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .padding(8)
+            }
+
+            GroupBox("Sao lưu thủ công JSON") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("File JSON chỉ chứa danh sách tài khoản, lịch GODA AI và cài đặt chung — KHÔNG chứa API key hay cookie đăng nhập.")
                         .font(.caption).foregroundColor(.secondary)
@@ -605,6 +716,12 @@ struct SettingsView: View {
                 .padding(8)
             }
         }
+        .onAppear {
+            googleSync.scanLocalDriveFolders()
+            if vm.googleClientIDInput.isEmpty {
+                vm.googleClientIDInput = googleSync.savedClientID()
+            }
+        }
     }
 
     private var aboutSection: some View {
@@ -618,11 +735,11 @@ struct SettingsView: View {
                     Text("GODA Chat").font(.title3.bold())
                     Text("Phiên bản \(updater.currentVersion) (\(updater.currentBuild))")
                         .font(.caption).foregroundColor(.secondary)
-                    Text("Native Swift + WebKit + SQLite + Local-first AI")
+                    Text("Một sản phẩm thuộc hệ sinh thái GODA ONE • www.goda.media")
                         .font(.caption2).foregroundColor(.secondary)
                 }
                 Spacer()
-                Button("Trang phát hành") {
+                Button("GODA ONE (goda.media)") {
                     updater.openReleasesPage()
                 }
                 .controlSize(.small)

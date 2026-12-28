@@ -403,6 +403,11 @@ struct AppConfig: Codable {
     var focusEndHour: Int = 7
     var focusDays: [Int] = [1, 2, 3, 4, 5, 6, 7] // 1=Sun, 2=Mon...7=Sat
 
+    // Google Drive Cloud Sync
+    var googleDriveFolderPath: String = ""
+    var autoSyncToGoogleDrive: Bool = false
+    var lastCloudSyncAt: Date?
+
     // Resilient decoding so v1.0 config.json upgrades seamlessly to v1.1+
     init(
         workspaces: [Workspace] = [],
@@ -459,6 +464,9 @@ struct AppConfig: Codable {
         focusStartHour = (try? c.decode(Int.self, forKey: .focusStartHour)) ?? 22
         focusEndHour = (try? c.decode(Int.self, forKey: .focusEndHour)) ?? 7
         focusDays = (try? c.decode([Int].self, forKey: .focusDays)) ?? [1, 2, 3, 4, 5, 6, 7]
+        googleDriveFolderPath = (try? c.decode(String.self, forKey: .googleDriveFolderPath)) ?? ""
+        autoSyncToGoogleDrive = (try? c.decode(Bool.self, forKey: .autoSyncToGoogleDrive)) ?? false
+        lastCloudSyncAt = try? c.decode(Date?.self, forKey: .lastCloudSyncAt)
     }
 }
 

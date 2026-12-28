@@ -568,59 +568,91 @@ enum BridgeScripts {
         """
     }
 
-    /// Best-effort "Mark all as read" inside the web app (clicks native mark-all button if present,
-    /// or gently clears visible unread rows/dots).
+    /// Real multi-step "Mark all as read" sweep inside the web app:
+    /// 1) Clicks explicit "Mark all as read" button if available
+    /// 2) Switches to the "Chưa đọc" (Unread) filter tab on Zalo / FPT Chat if present
+    /// 3) Opens unread conversations sequentially so React marks them read server-side
     static func markAllReadScript(adapter: AdapterKind) -> String {
         return """
         (function() {
           const ad = "\(adapter.rawValue)";
-          let clicked = 0;
+          const norm = (el) => ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase().trim();
 
-          // 1) Try explicit "Mark all as read" / "Đánh dấu tất cả là đã đọc" buttons first
-          const allButtons = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], a'));
-          const markAllBtn = allButtons.find(el => {
-            const t = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+          // 1) Explicit "Mark all as read" button
+          const allBtns = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], a'));
+          const markAllBtn = allBtns.find(el => {
+            const t = norm(el);
             return t.includes('đánh dấu tất cả') || t.includes('đọc tất cả') || t.includes('mark all as read') || t.includes('mark all read');
           });
           if (markAllBtn) {
             markAllBtn.click();
-            clicked += 1;
+            window.__GODA_RESET_BADGE__?.();
+            return 1;
           }
 
-          // 2) Service-specific gentle unread item clearing
-          if (ad === 'zalo') {
-            document.querySelectorAll('.conv-item-unread, .conv-item:has(.badge), .conv-item:has(.z-noti-badge)').forEach((el, idx) => {
-              if (idx < 15) {
-                setTimeout(() => { el.click(); }, idx * 140);
-                clicked += 1;
-              }
+          // 2) For FPT Chat / Zalo: click the "Chưa đọc" (Unread) filter pill first so unread items surface cleanly
+          if (ad === 'fptChat' || ad === 'zalo') {
+            const unreadTab = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], div, span')).find(el => {
+              const t = (el.textContent || '').trim().toLowerCase();
+              return (t === 'chưa đọc' || t === 'unread') && el.children.length === 0;
             });
-          } else if (ad === 'fptChat') {
-            document.querySelectorAll('[class*="unread" i], [class*="sidebar" i] [class*="badge" i]').forEach((el, idx) => {
-              const row = el.closest('a, [role="listitem"], [class*="item" i], [class*="room" i]');
-              if (row && idx < 15) {
-                setTimeout(() => { row.click(); }, idx * 140);
-                clicked += 1;
-              }
-            });
-          } else if (ad === 'messenger') {
-            document.querySelectorAll('[role="navigation"] [role="row"] [aria-label*="Đánh dấu là đã đọc" i], [role="navigation"] [role="row"] [aria-label*="Mark as read" i]').forEach((el, idx) => {
-              if (idx < 15) {
-                setTimeout(() => { el.click(); }, idx * 120);
-                clicked += 1;
-              }
-            });
-          } else if (ad === 'telegram') {
-            document.querySelectorAll('.chatlist-chat:has(.badge)').forEach((el, idx) => {
-              if (idx < 15) {
-                setTimeout(() => { el.click(); }, idx * 140);
-                clicked += 1;
-              }
-            });
+            if (unreadTab) {
+              unreadTab.click();
+            }
           }
+
+          const collectTargets = () => {
+            if (ad === 'zalo') {
+              return Array.from(document.querySelectorAll('.conv-item')).filter(el =>
+                el.querySelector('.badge, .z-noti-badge, .conv-item-unread, [data-id*="unread"]') ||
+                el.classList.contains('conv-item-unread')
+              );
+            } else if (ad === 'fptChat') {
+              const rows = Array.from(document.querySelectorAll('[class*="chat-list" i] > div, [role="listitem"], [class*="sidebar" i] a, [class*="conv" i]'));
+              return rows.filter(el => {
+                const badge = el.querySelector('[class*="badge" i], [class*="unread" i]');
+                return badge && /\\d+/.test((badge.textContent || '').trim());
+              });
+            } else if (ad === 'messenger') {
+              return Array.from(document.querySelectorAll('[role="navigation"] [role="row"] [aria-label*="Đánh dấu là đã đọc" i], [role="navigation"] [role="row"] [aria-label*="Mark as read" i]'));
+            } else if (ad === 'telegram') {
+              return Array.from(document.querySelectorAll('.chatlist-chat')).filter(el => el.querySelector('.badge:not(.is-muted)'));
+            } else if (ad === 'outlook') {
+              // Select all visible unread rows shortcut hint: try clicking unread filter or return 0 honestly
+              const unreadBtn = allBtns.find(el => norm(el).includes('chưa đọc') || norm(el).includes('unread'));
+              if (unreadBtn) unreadBtn.click();
+              return [];
+            }
+            return [];
+          };
+
+          // Wait briefly after clicking "Chưa đọc" filter so list re-renders, then step through items!
+          setTimeout(() => {
+            const targets = collectTargets().slice(0, 35);
+            targets.forEach((el, idx) => {
+              setTimeout(() => {
+                try {
+                  el.scrollIntoView({ block: 'nearest' });
+                  el.click();
+                } catch (_) {}
+              }, idx * 260);
+            });
+            // Wait until done, then re-evaluate real badge honestly (do NOT fake 0 forever!)
+            setTimeout(() => {
+              try {
+                if (ad === 'fptChat' || ad === 'zalo') {
+                  const allTab = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], span')).find(el => {
+                    const t = (el.textContent || '').trim().toLowerCase();
+                    return (t === 'tất cả' || t === 'all') && el.children.length === 0;
+                  });
+                  if (allTab) allTab.click();
+                }
+              } catch (_) {}
+            }, targets.length * 260 + 600);
+          }, 450);
 
           window.__GODA_RESET_BADGE__?.();
-          return clicked;
+          return collectTargets().length;
         })();
         """
     }

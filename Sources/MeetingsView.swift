@@ -786,9 +786,14 @@ struct MeetingsView: View {
     }
 
     private func binding<T>(_ keyPath: WritableKeyPath<MeetingRecord, T>) -> Binding<T> {
-        Binding(
-            get: { vm.draft![keyPath: keyPath] },
-            set: { vm.draft?[keyPath: keyPath] = $0 }
+        let fallback = MeetingRecord(title: "")
+        return Binding(
+            get: { (vm.draft ?? fallback)[keyPath: keyPath] },
+            set: { newValue in
+                guard var current = vm.draft else { return }
+                current[keyPath: keyPath] = newValue
+                vm.draft = current
+            }
         )
     }
 
