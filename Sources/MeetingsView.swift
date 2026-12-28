@@ -190,6 +190,11 @@ struct MeetingsView: View {
                 recorder.startRecording(enableLiveSpeech: true)
             }
         }
+        .onChange(of: recorder.isRecording) { _, recording in
+            if recording {
+                app.meetingDetector.dismissBanner()
+            }
+        }
         .alert("Xóa biên bản cuộc họp?", isPresented: Binding(
             get: { vm.deleteCandidate != nil },
             set: { if !$0 { vm.deleteCandidate = nil } }

@@ -636,6 +636,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var micActiveSegmentID: UUID?
     private var sysCommittedLength: Int = 0
     private var sysActiveSegmentID: UUID?
+    private var micChannelToken: UUID = UUID()
+    private var sysChannelToken: UUID = UUID()
+    private var micLastUpdateAt: Date = .distantPast
+    private var sysLastUpdateAt: Date = .distantPast
+    private var micRetryCount: Int = 0
+    private var sysRetryCount: Int = 0
 
     private var micSpeechStateText: String = ""
     private var sysSpeechStateText: String = ""
@@ -774,6 +780,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.micActiveSegmentID = nil
         self.sysCommittedLength = 0
         self.sysActiveSegmentID = nil
+        self.micChannelToken = UUID()
+        self.sysChannelToken = UUID()
+        self.micLastUpdateAt = .distantPast
+        self.sysLastUpdateAt = .distantPast
+        self.micRetryCount = 0
+        self.sysRetryCount = 0
         self.micGotResult = false
         self.sysGotResult = false
         self.micSpeechStateText = ""
@@ -868,10 +880,33 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 guard let self, self.isRecording else { return }
                 self.elapsedSeconds += 0.25
                 self.audioLevel = self.wavMixer.consumePeakLevel()
+                // Auto-settle active live bubble after 4.5s pause for cleaner dialogue timeline
+                let now = Date()
+                if let mid = self.micActiveSegmentID, now.timeIntervalSince(self.micLastUpdateAt) > 4.5 {
+                    self.settleLiveSegment(id: mid)
+                    self.micActiveSegmentID = nil
+                }
+                if let sid = self.sysActiveSegmentID, now.timeIntervalSince(self.sysLastUpdateAt) > 4.5 {
+                    self.settleLiveSegment(id: sid)
+                    self.sysActiveSegmentID = nil
+                }
                 if enableLiveSpeech {
                     self.refreshSpeechStatusLine()
                 }
             }
+        }
+    }
+
+    private func settleLiveSegment(id: UUID) {
+        if let idx = segments.firstIndex(where: { $0.id == id }) {
+            let old = segments[idx]
+            segments[idx] = TranscriptSegment(
+                id: old.id,
+                speaker: old.speaker,
+                timestampText: old.timestampText,
+                text: old.text,
+                isLive: false
+            )
         }
     }
 
@@ -889,6 +924,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     private func startSpeechChannel(isRemote: Bool, recognizer: SFSpeechRecognizer, requireOnDevice: Bool) {
+        let token = UUID()
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.taskHint = .dictation
@@ -898,51 +934,95 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let label = isRemote ? "Người bên kia" : "Bạn"
         let short = isRemote ? "Người kia" : "Bạn"
 
+        // Reset per-request string offset cleanly when reopening a fresh recognitionTask
         if isRemote {
+            sysRecognitionTask?.cancel()
+            sysChannelToken = token
+            sysCommittedLength = 0
+            if let oldID = sysActiveSegmentID { settleLiveSegment(id: oldID) }
+            sysActiveSegmentID = nil
             sysRecognitionRequest = req
             sysSpeechBox.setRequest(req)
-            sysSpeechStateText = "\(short): \(useOnDevice ? "Offline" : "Online")"
+            if !sysGotResult {
+                sysSpeechStateText = "\(short): \(useOnDevice ? "Offline" : "Online")"
+            }
         } else {
+            micRecognitionTask?.cancel()
+            micChannelToken = token
+            micCommittedLength = 0
+            if let oldID = micActiveSegmentID { settleLiveSegment(id: oldID) }
+            micActiveSegmentID = nil
             micRecognitionRequest = req
             micSpeechBox.setRequest(req)
-            micSpeechStateText = "\(short): \(useOnDevice ? "Offline" : "Online")"
+            if !micGotResult {
+                micSpeechStateText = "\(short): \(useOnDevice ? "Offline" : "Online")"
+            }
         }
         refreshSpeechStatusLine()
 
         let task = recognizer.recognitionTask(with: req) { [weak self] result, err in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isRecording else { return }
+                let activeToken = isRemote ? self.sysChannelToken : self.micChannelToken
+                guard activeToken == token else { return }
+
                 if let result {
                     let full = result.bestTranscription.formattedString
                     if !full.isEmpty {
                         if isRemote {
                             self.sysGotResult = true
+                            self.sysRetryCount = 0
                             self.sysSpeechStateText = "\(short): ✓"
+                            self.sysLastUpdateAt = Date()
                         } else {
                             self.micGotResult = true
+                            self.micRetryCount = 0
                             self.micSpeechStateText = "\(short): ✓"
+                            self.micLastUpdateAt = Date()
                         }
                         self.updateRealtimeSegments(speaker: label, from: full, isFinal: result.isFinal)
                         self.syncLiveTranscriptSummary()
                         self.refreshSpeechStatusLine()
                     }
+                    // Apple Speech caps a single recognitionTask around ~60s — seamlessly roll into a new task!
+                    if result.isFinal && self.isRecording {
+                        self.scheduleChannelRestart(isRemote: isRemote, recognizer: recognizer, requireOnDevice: false, delay: 0.25)
+                        return
+                    }
                 }
                 if let err, self.isRecording {
                     let nsErr = err as NSError
-                    if isRemote {
-                        if useOnDevice {
-                            self.startSpeechChannel(isRemote: true, recognizer: recognizer, requireOnDevice: false)
+                    let code = nsErr.code
+                    if useOnDevice {
+                        self.scheduleChannelRestart(isRemote: isRemote, recognizer: recognizer, requireOnDevice: false, delay: 0.2)
+                    } else if code == 1110 || code == 203 || code == 216 || code == 301 || code == 1101 {
+                        // 1110 = "No speech detected" timeout, 203 = Retry, 216 = Request interrupted/ended
+                        // Keep listening continuously during the call!
+                        let retryCount = isRemote ? self.sysRetryCount : self.micRetryCount
+                        if retryCount < 40 {
+                            if isRemote {
+                                self.sysRetryCount += 1
+                                if !self.sysGotResult { self.sysSpeechStateText = "\(short): đang lắng nghe…" }
+                            } else {
+                                self.micRetryCount += 1
+                                if !self.micGotResult { self.micSpeechStateText = "\(short): đang lắng nghe…" }
+                            }
+                            self.refreshSpeechStatusLine()
+                            let delay = (code == 1110) ? 0.5 : 1.0
+                            self.scheduleChannelRestart(isRemote: isRemote, recognizer: recognizer, requireOnDevice: false, delay: delay)
                         } else {
-                            self.sysSpeechStateText = "Lỗi \(short) (\(nsErr.code))"
+                            if isRemote { self.sysSpeechStateText = "Lỗi \(short) (\(code))" }
+                            else { self.micSpeechStateText = "Lỗi \(short) (\(code))" }
+                            self.refreshSpeechStatusLine()
                         }
                     } else {
-                        if useOnDevice {
-                            self.startSpeechChannel(isRemote: false, recognizer: recognizer, requireOnDevice: false)
+                        if isRemote {
+                            self.sysSpeechStateText = "Lỗi \(short) (\(code))"
                         } else {
-                            self.micSpeechStateText = "Lỗi \(short) (\(nsErr.code))"
+                            self.micSpeechStateText = "Lỗi \(short) (\(code))"
                         }
+                        self.refreshSpeechStatusLine()
                     }
-                    self.refreshSpeechStatusLine()
                 }
             }
         }
@@ -951,6 +1031,19 @@ final class MeetingRecorder: NSObject, ObservableObject {
             sysRecognitionTask = task
         } else {
             micRecognitionTask = task
+        }
+    }
+
+    private func scheduleChannelRestart(isRemote: Bool, recognizer: SFSpeechRecognizer, requireOnDevice: Bool, delay: TimeInterval) {
+        let tokenAtSchedule = isRemote ? sysChannelToken : micChannelToken
+        let nsDelay = UInt64(delay * 1_000_000_000)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nsDelay)
+            guard let self, self.isRecording else { return }
+            let currentToken = isRemote ? self.sysChannelToken : self.micChannelToken
+            guard currentToken == tokenAtSchedule else { return }
+            if isRemote && !self.isSystemAudioActive { return }
+            self.startSpeechChannel(isRemote: isRemote, recognizer: recognizer, requireOnDevice: requireOnDevice)
         }
     }
 
