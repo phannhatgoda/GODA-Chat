@@ -627,6 +627,12 @@ struct MeetingsView: View {
                                 .controlSize(.mini)
                                 .disabled(recorder.isRecording)
 
+                            Toggle("Bảo vệ tai nghe BT HFP (chặn tiếng méo 6×)", isOn: $recorder.protectBluetoothHFP)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .help("Khi Zalo/Teams đang mở Micro tai nghe Bluetooth (HFP), tự tạm ngừng thu loa để không làm méo giọng cuộc gọi và tự bật lại ngay khi bạn chuyển Micro trong Zalo sang Micrô MacBook Air.")
+
                             Toggle("Ưu tiên CoreAudio Process Tap (cách ly app gọi)", isOn: $recorder.preferCoreAudioTap)
                                 .font(.caption)
                                 .toggleStyle(.switch)
@@ -721,6 +727,21 @@ struct MeetingsView: View {
                                     app.showToast("Đã cập nhật tên người nói")
                                 }
                                 .controlSize(.mini)
+                            }
+
+                            if let hfpMsg = recorder.bluetoothHFPBlockedNotice {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "headphones.circle.fill")
+                                        .foregroundColor(.orange)
+                                        .font(.callout)
+                                    Text(hfpMsg)
+                                        .font(.caption2)
+                                        .foregroundColor(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(8)
+                                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.45), lineWidth: 1))
                             }
 
                             if recorder.didAutoBypassBluetooth, let btName = recorder.systemDefaultBluetoothName {

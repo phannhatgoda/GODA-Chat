@@ -153,13 +153,29 @@ swiftc \
   "$ROOT_DIR"/Sources/*.swift \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-echo "3/4 Packaging Info.plist & ad-hoc signing..."
+echo "3/4 Packaging Info.plist & code signing..."
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :GODAGitHubRepo $GITHUB_REPO" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :GODAGitHubRepo string $GITHUB_REPO" "$APP_BUNDLE/Contents/Info.plist"
-codesign --force --deep --sign - "$APP_BUNDLE"
+
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  if security find-identity -p codesigning 2>/dev/null | grep -q '"GODA ONE Code Signing"'; then
+    SIGN_IDENTITY="GODA ONE Code Signing"
+  fi
+fi
+if [ -n "$SIGN_IDENTITY" ]; then
+  echo "   Signing with persistent identity: $SIGN_IDENTITY"
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  echo "   Signing ad-hoc (no persistent code-signing identity found)"
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 
 if [ "$DO_DIST" -eq 1 ]; then
   echo "Packaging distributables (.zip + .dmg)..."

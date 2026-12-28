@@ -264,6 +264,8 @@ final class MeetingWavMixer: @unchecked Sendable {
                 micFIFO.removeAll(keepingCapacity: true)
                 writeChunkLocked(chunk)
                 writeTrackLocked(chunk, to: micTrackHandle, bytes: &micTrackBytes)
+                // Keep sys.wav sample-aligned if BT HFP guard pauses and later auto-resumes system capture!
+                writeSilenceLocked(count: chunk.count, to: sysTrackHandle, bytes: &sysTrackBytes)
                 out.append((chunk, "Bạn"))
             }
             return out

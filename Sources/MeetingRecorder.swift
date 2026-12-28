@@ -134,6 +134,98 @@ final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         return 48_000
     }
 
+    /// Pure unit-testable Bluetooth HFP collision guard.
+    /// On macOS, when ANY call app (e.g. ZaloCall) opens a Bluetooth headset's INPUT mic (HFP SCO mode),
+    /// attaching ScreenCaptureKit or CoreAudio Process Tap to the Bluetooth output causes 6x slowed-down
+    /// "dinosaur roar" in the user's ears. Pausing system capture while BT HFP input is active guarantees
+    /// crystal-clear call audio, and auto-resuming once the call app switches mic to MacBook Air (A2DP)
+    /// captures both sides cleanly!
+    static func shouldPauseSystemCaptureForBluetoothHFP(
+        outputIsBluetooth: Bool,
+        bluetoothInputRunning: Bool,
+        outputNominalRate: Double,
+        guardEnabled: Bool
+    ) -> Bool {
+        guard guardEnabled && outputIsBluetooth else { return false }
+        if bluetoothInputRunning { return true }
+        if outputNominalRate > 0 && outputNominalRate <= 16_000 { return true }
+        return false
+    }
+
+    static func detectActiveBluetoothHFP() -> (isHFPActive: Bool, deviceName: String?) {
+        let outDev = defaultDeviceID(input: false)
+        guard isDeviceIDBluetooth(outDev) else { return (false, nil) }
+        let outName = deviceName(for: outDev)
+        let nomOut = nominalOutputRate(for: outDev)
+        let btInName = activeBluetoothInputDeviceName()
+        let pause = shouldPauseSystemCaptureForBluetoothHFP(
+            outputIsBluetooth: true,
+            bluetoothInputRunning: btInName != nil,
+            outputNominalRate: nomOut,
+            guardEnabled: true
+        )
+        return (pause, btInName ?? outName)
+    }
+
+    private static func deviceName(for dev: AudioDeviceID) -> String? {
+        guard dev != AudioDeviceID(kAudioObjectUnknown) else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfStr: Unmanaged<CFString>?
+        var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &sz, &cfStr) == noErr,
+              let name = cfStr?.takeRetainedValue() as String?,
+              !name.isEmpty else { return nil }
+        return name
+    }
+
+    private static func deviceHasInputChannels(_ dev: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var sz: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(dev, &addr, 0, nil, &sz) == noErr, sz > 0 else { return false }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(sz), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        let abl = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &sz, abl) == noErr else { return false }
+        let list = UnsafeMutableAudioBufferListPointer(abl)
+        return list.contains { $0.mNumberChannels > 0 }
+    }
+
+    private static func activeBluetoothInputDeviceName() -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var sz: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz) == noErr,
+              sz > 0 else { return nil }
+        var devs = [AudioDeviceID](repeating: AudioDeviceID(kAudioObjectUnknown), count: Int(sz) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &devs) == noErr else { return nil }
+
+        for dev in devs where dev != AudioDeviceID(kAudioObjectUnknown) {
+            guard isDeviceIDBluetooth(dev), deviceHasInputChannels(dev) else { continue }
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var running: UInt32 = 0
+            var rsz = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(dev, &runAddr, 0, nil, &rsz, &running) == noErr, running != 0 {
+                return deviceName(for: dev) ?? "Bluetooth"
+            }
+        }
+        return nil
+    }
+
     static func isDefaultOutputBluetooth() -> Bool {
         isDeviceIDBluetooth(defaultDeviceID(input: false))
     }
@@ -604,6 +696,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
     @Published var preferCoreAudioTap: Bool = false // Safe default: ScreenCaptureKit 16kHz mono (proven 0 roar on Buds3 FE!); CoreAudio Tap is auto-skipped on Bluetooth!
+    @Published var protectBluetoothHFP: Bool = true
+    @Published var bluetoothHFPBlockedNotice: String? = nil
     @Published var autoStopWhenCallEnds: Bool = true
     @Published var autoRefineDualTrack: Bool = true
     @Published var showFloatingMiniBar: Bool = true
@@ -628,6 +722,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     private var timer: Timer?
+    private var hfpPollTick: Int = 0
+    private var hfpClearStreak: Int = 0
+    private var isSwitchingSystemCapture: Bool = false
     private let wavMixer = MeetingWavMixer()
     private let speechFeeder = SingleSpeechFeeder()
     private var captureSession: AVCaptureSession?
@@ -825,55 +922,18 @@ final class MeetingRecorder: NSObject, ObservableObject {
             return
         }
 
-        // 2) Optionally capture System Audio (prefer native CoreAudio Process Tap — zero replayd/Screen Recording needed! — with SCStream fallback)
+        // 2) Optionally capture System Audio (guarded against macOS Bluetooth HFP 6x dinosaur distortion!)
+        self.bluetoothHFPBlockedNotice = nil
+        self.hfpPollTick = 0
+        self.hfpClearStreak = 0
+        self.isSwitchingSystemCapture = false
         var sysStarted = false
         var sysNote = ""
         activeSystemAudioEngine = ""
         if captureSystemAudio {
-            let outputIsBT = SystemAudioGrabber.isDefaultOutputBluetooth()
-            // NEVER use CoreAudio Process Tap (48kHz stereo CATapDescription) when output is Bluetooth HFP (16kHz mono)!
-            if preferCoreAudioTap && !outputIsBT, #available(macOS 14.2, *) {
-                let mixerRef = self.wavMixer
-                let tap = CoreAudioProcessTapCapture { samples, count, sr in
-                    mixerRef.appendSystem(samples, count: count, inputSampleRate: sr)
-                }
-                do {
-                    try await tap.startWithTimeout(seconds: 2.0)
-                    self.processTapCapture = tap
-                    sysStarted = true
-                    activeSystemAudioEngine = "CoreAudio Tap • \(tap.targetDescription)"
-                } catch {
-                    self.processTapCapture = nil
-                }
-            }
-
-            if !sysStarted {
-                let grabber = SystemAudioGrabber(mixer: wavMixer)
-                grabber.onStatusChange = { [weak self] label in
-                    Task { @MainActor in
-                        self?.activeSystemAudioEngine = label
-                    }
-                }
-                grabber.onError = { [weak self] errMsg in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        self.isSystemAudioActive = false
-                        self.wavMixer.disableSystemAudioMixing()
-                        self.statusText = "Đang ghi âm Micro (Loa dừng: \(errMsg))"
-                    }
-                }
-                do {
-                    try await grabber.start()
-                    self.systemGrabber = grabber
-                    sysStarted = true
-                    if activeSystemAudioEngine.isEmpty {
-                        activeSystemAudioEngine = "ScreenCaptureKit"
-                    }
-                } catch {
-                    wavMixer.disableSystemAudioMixing()
-                    sysNote = " • chưa thu loa hệ thống (cấp quyền Âm thanh hệ thống / Ghi màn hình)"
-                }
-            }
+            let res = await startSystemAudioCaptureIfSafe()
+            sysStarted = res.started
+            sysNote = res.note
         }
         self.isSystemAudioActive = sysStarted
 
@@ -904,6 +964,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 guard let self, self.isRecording else { return }
                 self.elapsedSeconds += 0.25
                 self.audioLevel = self.wavMixer.consumePeakLevel()
+                self.hfpPollTick += 1
+                if self.hfpPollTick % 4 == 0 {
+                    self.checkBluetoothHFPGuardTick()
+                }
                 if let aid = self.activeSegmentID, Date().timeIntervalSince(self.lastSpeechUpdateAt) > 3.5 {
                     self.settleLiveSegment(id: aid, finalizedSpeaker: self.displaySpeakerName(for: self.wavMixer.consumeUtteranceSpeaker()))
                     // CRITICAL: advance committedPrefixLength so Apple Speech's next partial result NEVER duplicates settled text!
@@ -920,6 +984,117 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     self.lastSpeechUpdateAt = Date()
                     self.speechStatusLine = "Đang khôi phục nhận dạng trực tiếp…"
                     self.startSingleSpeechTask(recognizer: rec)
+                }
+            }
+        }
+    }
+
+    private func startSystemAudioCaptureIfSafe() async -> (started: Bool, note: String) {
+        if protectBluetoothHFP {
+            let hfp = SystemAudioGrabber.detectActiveBluetoothHFP()
+            if hfp.isHFPActive {
+                let btLabel = hfp.deviceName ?? "Bluetooth"
+                wavMixer.disableSystemAudioMixing()
+                isSystemAudioActive = false
+                activeSystemAudioEngine = "Tạm dừng thu loa (bảo vệ BT HFP)"
+                bluetoothHFPBlockedNotice = "Zalo/App gọi đang dùng Micro tai nghe \(btLabel) (chế độ HFP). Đã tạm tắt thu loa để KHÔNG làm méo tiếng cuộc gọi. Để thu rõ cả 2 phía mà vẫn nghe qua tai nghe: đổi Micro trong Zalo → Micrô MacBook Air (giữ nguyên Loa = \(btLabel)), GODA MiT sẽ tự bật thu tiếng bên kia ngay!"
+                return (false, " • bảo vệ BT HFP (đổi Micro trong Zalo sang MacBook để thu 2 phía)")
+            }
+        }
+
+        bluetoothHFPBlockedNotice = nil
+        var sysStarted = false
+        var sysNote = ""
+        let outputIsBT = SystemAudioGrabber.isDefaultOutputBluetooth()
+        if preferCoreAudioTap && !outputIsBT, #available(macOS 14.2, *) {
+            let mixerRef = self.wavMixer
+            let tap = CoreAudioProcessTapCapture { samples, count, sr in
+                mixerRef.appendSystem(samples, count: count, inputSampleRate: sr)
+            }
+            do {
+                try await tap.startWithTimeout(seconds: 2.0)
+                self.processTapCapture = tap
+                sysStarted = true
+                activeSystemAudioEngine = "CoreAudio Tap • \(tap.targetDescription)"
+            } catch {
+                self.processTapCapture = nil
+            }
+        }
+
+        if !sysStarted {
+            let grabber = SystemAudioGrabber(mixer: wavMixer)
+            grabber.onStatusChange = { [weak self] label in
+                Task { @MainActor in
+                    self?.activeSystemAudioEngine = label
+                }
+            }
+            grabber.onError = { [weak self] errMsg in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isSystemAudioActive = false
+                    self.wavMixer.disableSystemAudioMixing()
+                    self.statusText = "Đang ghi âm Micro (Loa dừng: \(errMsg))"
+                }
+            }
+            do {
+                try await grabber.start()
+                self.systemGrabber = grabber
+                sysStarted = true
+                if activeSystemAudioEngine.isEmpty {
+                    activeSystemAudioEngine = "ScreenCaptureKit"
+                }
+            } catch {
+                wavMixer.disableSystemAudioMixing()
+                sysNote = " • chưa thu loa hệ thống (cấp quyền Âm thanh hệ thống / Ghi màn hình)"
+            }
+        }
+        isSystemAudioActive = sysStarted
+        return (sysStarted, sysNote)
+    }
+
+    /// Runs every 1.0s while recording:
+    /// - Mid-call rescue: if ZaloCall/Teams activates BT HFP mic while SCStream is running, immediately pauses
+    ///   system capture so the user NEVER hears 6x dinosaur distortion!
+    /// - Auto-resume: as soon as the user switches Zalo's mic to MacBook Air (keeping BT earbuds as speaker),
+    ///   automatically resumes ScreenCaptureKit system audio capture in ~2s!
+    private func checkBluetoothHFPGuardTick() {
+        guard isRecording, captureSystemAudio, protectBluetoothHFP, !isSwitchingSystemCapture else { return }
+        let hfp = SystemAudioGrabber.detectActiveBluetoothHFP()
+        if hfp.isHFPActive {
+            hfpClearStreak = 0
+            if isSystemAudioActive {
+                isSwitchingSystemCapture = true
+                let btLabel = hfp.deviceName ?? "Bluetooth"
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.isSwitchingSystemCapture = false }
+                    if #available(macOS 14.2, *), let tap = self.processTapCapture as? CoreAudioProcessTapCapture {
+                        tap.stop()
+                    }
+                    self.processTapCapture = nil
+                    if let grabber = self.systemGrabber {
+                        await grabber.stop()
+                    }
+                    self.systemGrabber = nil
+                    self.wavMixer.disableSystemAudioMixing()
+                    self.isSystemAudioActive = false
+                    self.activeSystemAudioEngine = "Tạm dừng thu loa (bảo vệ BT HFP)"
+                    self.bluetoothHFPBlockedNotice = "Phát hiện Micro tai nghe \(btLabel) (HFP) vừa bật — đã tự tạm dừng thu loa để bảo vệ tiếng cuộc gọi. Đổi Micro trong Zalo → Micrô MacBook Air để thu lại cả 2 phía!"
+                    self.statusText = "Đang ghi (\(self.activeMicLabel)) • đã bảo vệ tai nghe BT (không méo tiếng)"
+                }
+            }
+        } else if !isSystemAudioActive && bluetoothHFPBlockedNotice != nil {
+            hfpClearStreak += 1
+            if hfpClearStreak >= 2 {
+                hfpClearStreak = 0
+                isSwitchingSystemCapture = true
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRecording else { return }
+                    defer { self.isSwitchingSystemCapture = false }
+                    let res = await self.startSystemAudioCaptureIfSafe()
+                    if res.started {
+                        self.statusText = "Đang ghi (\(self.activeMicLabel) + Loa) — đã tự bật lại thu tiếng 2 phía!"
+                    }
                 }
             }
         }
@@ -1039,6 +1214,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         systemGrabber = nil
         isSystemAudioActive = false
+        bluetoothHFPBlockedNotice = nil
+        hfpPollTick = 0
+        hfpClearStreak = 0
+        isSwitchingSystemCapture = false
         activeSystemAudioEngine = ""
         didAutoBypassBluetooth = false
     }
