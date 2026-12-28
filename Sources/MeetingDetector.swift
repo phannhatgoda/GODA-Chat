@@ -28,6 +28,7 @@ final class MeetingDetector: ObservableObject {
 
     private var timer: Timer?
     private var processListenerBlock: AudioObjectPropertyListenerBlock?
+    private var perProcessListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
     private var pendingEventWork: DispatchWorkItem?
     private var lastSuggestedAt: Date = .distantPast
     private var missedPollStreak: Int = 0
@@ -177,6 +178,62 @@ final class MeetingDetector: ObservableObject {
         if status == noErr {
             processListenerBlock = block
         }
+        syncPerProcessInputListeners()
+    }
+
+    /// Fireflies AudioMonitorMacOS parity: attaches `kAudioProcessPropertyIsRunningInput` & `Output` listeners
+    /// directly onto each audio process (critical because `ZaloCall` stays running with `in=0 out=0` when idle!).
+    private func syncPerProcessInputListeners() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else { return }
+        var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(dataSize) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &ids) == noErr else { return }
+
+        let currentSet = Set(ids.filter { $0 != kAudioObjectUnknown })
+
+        // Remove listeners for exited processes
+        for (objID, block) in perProcessListeners where !currentSet.contains(objID) {
+            var inAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, DispatchQueue.global(qos: .utility), block)
+            perProcessListeners.removeValue(forKey: objID)
+        }
+
+        // Attach listener to new audio processes
+        for objID in currentSet where perProcessListeners[objID] == nil {
+            var inAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.scheduleDebouncedCheck()
+            }
+            if AudioObjectAddPropertyListenerBlock(objID, &inAddr, DispatchQueue.global(qos: .utility), block) == noErr {
+                perProcessListeners[objID] = block
+            }
+        }
+    }
+
+    private func scheduleDebouncedCheck() {
+        pendingEventWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.syncPerProcessInputListeners()
+                self?.checkNow()
+            }
+        }
+        pendingEventWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     func dismissBanner() {

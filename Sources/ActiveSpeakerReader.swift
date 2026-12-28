@@ -153,9 +153,14 @@ final class ActiveSpeakerReader: ObservableObject {
         return (nil, nil, nil)
     }
 
-    /// Walks up to ~180 AX nodes in the active meeting window looking for explicit active-speaker cues.
+    /// Walks up to ~220 AX nodes in the active meeting window looking for explicit active-speaker cues.
+    /// Sets `AXEnhancedUserInterface = true` first so Electron/Chromium apps (Zoom, Teams, Chrome Meet, ZaloCall)
+    /// expose their full live accessibility tree (learned from Fireflies AccessibilityReaderMacOS!).
     private static func readActiveSpeakerFromAX(pid: pid_t) -> String? {
         let appEl = AXUIElementCreateApplication(pid)
+        // Enable enhanced AX tree on Electron/Chromium apps (ignored harmlessly by native apps)
+        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success ||
               AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &winRef) == .success,
@@ -165,13 +170,18 @@ final class ActiveSpeakerReader: ObservableObject {
 
         var queue: [(AXUIElement, Int)] = [(windowEl as! AXUIElement, 0)]
         var visited = 0
-        let maxNodes = 180
+        let maxNodes = 220
         let speakerMarkers = ["is speaking", "đang nói", "talking", "active speaker", "đang phát biểu"]
+        let uiBlacklist = [
+            "mute audio", "unmute audio", "computer audio muted", "computer audio unmuted",
+            "closed caption", "subtitles", "microphone", "camera", "share screen",
+            "leave meeting", "end call", "participants", "reactions", "you"
+        ]
 
         while !queue.isEmpty && visited < maxNodes {
             let (node, depth) = queue.removeFirst()
             visited += 1
-            if depth > 7 { continue }
+            if depth > 8 { continue }
 
             var titleRef: CFTypeRef?
             var descRef: CFTypeRef?
@@ -181,6 +191,7 @@ final class ActiveSpeakerReader: ObservableObject {
 
             for text in candidates where !text.isEmpty && text.count <= 90 {
                 let lower = text.lowercased()
+                if uiBlacklist.contains(where: { lower == $0 || lower.contains("computer audio") }) { continue }
                 if let marker = speakerMarkers.first(where: { lower.contains($0) }) {
                     let stripped = lower
                         .replacingOccurrences(of: marker, with: "")
@@ -189,11 +200,10 @@ final class ActiveSpeakerReader: ObservableObject {
                         .replacingOccurrences(of: ",", with: "")
                         .replacingOccurrences(of: ".", with: "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if stripped.count >= 2 && stripped.count <= 48 {
-                        // Preserve original casing prefix when possible
+                    if stripped.count >= 2 && stripped.count <= 48 && !uiBlacklist.contains(stripped) {
                         if let range = text.range(of: marker, options: .caseInsensitive) {
                             let orig = String(text[..<range.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.-()"))
-                            if orig.count >= 2 { return orig }
+                            if orig.count >= 2 && !uiBlacklist.contains(orig.lowercased()) { return orig }
                         }
                         return stripped.capitalized
                     }
@@ -203,7 +213,7 @@ final class ActiveSpeakerReader: ObservableObject {
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement] {
-                for child in children.prefix(16) {
+                for child in children.prefix(18) {
                     queue.append((child, depth + 1))
                 }
             }

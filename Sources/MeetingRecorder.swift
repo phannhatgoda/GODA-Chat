@@ -315,15 +315,21 @@ private final class MeetingWavMixer: @unchecked Sendable {
         defer { lock.unlock() }
         if !micFIFO.isEmpty || !sysFIFO.isEmpty {
             let total = max(micFIFO.count, sysFIFO.count)
+            var mTail = [Float](repeating: 0, count: total)
+            var sTail = [Float](repeating: 0, count: total)
             var tail = [Float](repeating: 0, count: total)
             for i in 0..<total {
                 let m = i < micFIFO.count ? micFIFO[i] : 0
                 let s = i < sysFIFO.count ? sysFIFO[i] : 0
+                mTail[i] = m
+                sTail[i] = s
                 tail[i] = max(-1.0, min(1.0, m * 0.90 + s * 0.90))
             }
             micFIFO.removeAll()
             sysFIFO.removeAll()
             writeChunkLocked(tail)
+            writeTrackLocked(mTail, to: micTrackHandle, bytes: &micTrackBytes)
+            writeTrackLocked(sTail, to: sysTrackHandle, bytes: &sysTrackBytes)
         }
         closeLocked()
     }
@@ -802,7 +808,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var activeMicLabel: String = ""
     @Published var didAutoBypassBluetooth: Bool = false
     @Published var captureSystemAudio: Bool = true
-    @Published var preferCoreAudioTap: Bool = true
+    @Published var preferCoreAudioTap: Bool = false // Safe default: ScreenCaptureKit (verified zero-freeze on macOS 27!); opt-in Tap has 2s watchdog!
     @Published var autoRefineDualTrack: Bool = true
     @Published var showFloatingMiniBar: Bool = true
     @Published var isSystemAudioActive: Bool = false
@@ -1031,12 +1037,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     mixerRef.appendSystem(samples, count: count, inputSampleRate: sr)
                 }
                 do {
-                    try tap.start()
+                    try await tap.startWithTimeout(seconds: 2.0)
                     self.processTapCapture = tap
                     sysStarted = true
                     activeSystemAudioEngine = "CoreAudio Tap • \(tap.targetDescription)"
                 } catch {
-                    // Graceful fallback to ScreenCaptureKit if CoreAudio Tap permission isn't ready
+                    // Graceful fallback to ScreenCaptureKit if CoreAudio Tap hangs or permission isn't ready
                     self.processTapCapture = nil
                 }
             }

@@ -63,6 +63,20 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         }
         self.tapID = newTapID
 
+        // Always read the actual kAudioTapPropertyUID assigned by coreaudiod
+        var realTapUID = tapUUID.uuidString
+        var uidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: Unmanaged<CFString>?
+        var uidSz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        if AudioObjectGetPropertyData(newTapID, &uidAddr, 0, nil, &uidSz, &cfUID) == noErr,
+           let s = cfUID?.takeRetainedValue() as String?, !s.isEmpty {
+            realTapUID = s
+        }
+
         // Build a private Aggregate Device wrapping the tap (never visible in System Settings!)
         let aggUID = "com.goda.chat.tapagg.\(UUID().uuidString)"
         let aggDesc: [String: Any] = [
@@ -73,7 +87,7 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
             kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceTapListKey: [
                 [
-                    kAudioSubTapUIDKey: tapUUID.uuidString,
+                    kAudioSubTapUIDKey: realTapUID,
                     kAudioSubTapDriftCompensationKey: true,
                 ]
             ],
@@ -169,6 +183,50 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
             ])
         }
         isRunning = true
+    }
+
+    /// Runs `start()` on a background thread with a hard watchdog timeout so a macOS CoreAudio
+    /// permission hang or IOProc stall can NEVER freeze the app's UI thread!
+    func startWithTimeout(seconds: Double = 2.0) async throws {
+        let sem = DispatchSemaphore(value: 0)
+        var capturedError: Error?
+        let cancelledFlag = NSLock()
+        var timedOut = false
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                sem.signal()
+                return
+            }
+            do {
+                try self.start()
+            } catch {
+                capturedError = error
+            }
+            cancelledFlag.lock()
+            let wasTimedOut = timedOut
+            cancelledFlag.unlock()
+            if wasTimedOut {
+                self.stop()
+            }
+            sem.signal()
+        }
+
+        let waitResult = await Task.detached {
+            sem.wait(timeout: .now() + seconds)
+        }.value
+
+        if waitResult == .timedOut {
+            cancelledFlag.lock()
+            timedOut = true
+            cancelledFlag.unlock()
+            throw NSError(domain: "GODACoreAudioTap", code: -999, userInfo: [
+                NSLocalizedDescriptionKey: "CoreAudio Process Tap quá thời gian chờ (\(seconds)s) — chuyển sang ScreenCaptureKit."
+            ])
+        }
+        if let err = capturedError {
+            throw err
+        }
     }
 
     func stop() {
