@@ -134,8 +134,10 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     func sleep() {
         guard !isSleeping else { return }
         isSleeping = true
-        // Load lightweight blank page to release heavy web app JS/DOM memory while keeping WKWebsiteDataStore intact
-        webView.loadHTMLString("<html><body style='background:#0f172a;color:#94a3b8;font-family:-apple-system;display:flex;align-items:center;justify-content:center;height:100vh'>Đang ngủ để tiết kiệm RAM…</body></html>", baseURL: nil)
+        // Preserve URL before clearing heavy JS/DOM; navigate to tiny empty page & clear WebContent caches
+        webView.stopLoading()
+        webView.loadHTMLString("", baseURL: nil)
+        URLCache.shared.removeAllCachedResponses()
     }
 
     func wakeIfNeeded() {
@@ -477,6 +479,23 @@ final class WebViewPool: ObservableObject {
         }
     }
 
+    /// Returns existing session WITHOUT spawning a heavy WKWebView (used by sidebar!).
+    func existingSession(for accountID: UUID) -> AccountWebSession? {
+        sessions[accountID]
+    }
+
+    func sleepAllExcept(_ activeAccountID: UUID?) {
+        for (id, session) in sessions where id != activeAccountID && !session.account.alwaysAwake {
+            session.sleep()
+        }
+        // Truly destroy sleeping WebViews so macOS reclaims the entire 400-700MB WebContent process!
+        let toDrop = sessions.filter { $0.key != activeAccountID && $0.value.isSleeping }.map(\.key)
+        for id in toDrop {
+            sessions.removeValue(forKey: id)
+        }
+        objectWillChange.send()
+    }
+
     func session(for account: ChatAccount) -> AccountWebSession {
         if let existing = sessions[account.id] {
             existing.updateAccount(account)
@@ -489,6 +508,7 @@ final class WebViewPool: ObservableObject {
         s.onDownloadStarted = onDownloadStarted
         s.onDownloadFinished = onDownloadFinished
         sessions[account.id] = s
+        objectWillChange.send()
         return s
     }
 
@@ -508,6 +528,7 @@ final class WebViewPool: ObservableObject {
     func removeSession(for accountID: UUID) {
         sessions[accountID]?.sleep()
         sessions.removeValue(forKey: accountID)
+        objectWillChange.send()
     }
 
     func checkAutoSleep(activeAccountID: UUID?, defaultMinutes: Int, maxAwake: Int = 0) {
@@ -524,6 +545,7 @@ final class WebViewPool: ObservableObject {
             }
         }
         // Enforce optional max concurrent awake accounts (excluding active & Always Awake)
+        // Truly remove sleeping WKWebView references so macOS terminates the WebContent process (reclaims 400-700MB each!)
         if maxAwake > 0 {
             let awakeOthers = sessions.values
                 .filter { !$0.isSleeping && $0.accountID != activeAccountID && !$0.account.alwaysAwake }
@@ -532,8 +554,16 @@ final class WebViewPool: ObservableObject {
             if awakeOthers.count > allowedOthers {
                 for s in awakeOthers.dropFirst(allowedOthers) {
                     s.sleep()
+                    sessions.removeValue(forKey: s.accountID)
                 }
+                objectWillChange.send()
             }
+        }
+        // Release any already-sleeping non-active sessions to keep RAM minimal
+        let sleepingIDs = sessions.filter { $0.key != activeAccountID && $0.value.isSleeping }.map(\.key)
+        if !sleepingIDs.isEmpty {
+            for id in sleepingIDs { sessions.removeValue(forKey: id) }
+            objectWillChange.send()
         }
     }
 

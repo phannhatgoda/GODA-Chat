@@ -113,11 +113,14 @@ struct GodaChatApp: App {
                 }
                 Divider()
                 ForEach(app.config.accounts.prefix(8)) { acc in
-                    let count = app.pool.session(for: acc).unreadCount
+                    let count = app.pool.existingSession(for: acc.id)?.unreadCount ?? 0
                     Button(count > 0 ? "\(acc.name) (\(count))" : acc.name) {
                         NSApp.activate(ignoringOtherApps: true)
                         app.selectAccount(acc.id)
                     }
+                }
+                Button("Cho ngủ tất cả tab nền (giải phóng RAM)") {
+                    app.sleepAllBackgroundAccounts()
                 }
                 Divider()
                 Button(app.config.manualDoNotDisturb ? "Tắt Không làm phiền" : "Bật Không làm phiền") {

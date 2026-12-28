@@ -496,8 +496,8 @@ struct AppConfig: Codable {
     var quickReplies: [QuickReplySnippet] = QuickReplySnippet.defaults
 
     // General & Window UX
-    var defaultAutoSleepMinutes: Int = 25
-    var maxAwakeAccounts: Int = 0 // 0 = unlimited
+    var defaultAutoSleepMinutes: Int = 15
+    var maxAwakeAccounts: Int = 3 // Lazy + auto-sleep keeps RAM lean on 16GB Macs! (0 = unlimited)
     var sidebarWidth: Double = 84
     var aiPanelWidth: Double = 330
     var splitViewRatio: Double = 0.5

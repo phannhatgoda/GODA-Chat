@@ -15,7 +15,52 @@ enum BridgeScripts {
           window.__GODA_MUTED__ = \(mutedJS);
           window.__GODA_REDUCE_MOTION__ = \(reduceJS);
 
-          // 0) Reduce motion / RAM saver mode (disables animations, transitions, blurs & autoplay loops)
+          // 0) Aggressive Reduce Motion / RAM saver mode:
+          //    - Kills CSS animations, transitions, blurs & autoplay videos
+          //    - Throttles decorative requestAnimationFrame / canvas snowfall
+          //    - Hides non-interactive seasonal floating corner overlays (e.g. Christmas snowman/trees/snow!)
+          const __godaOrigRAF = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+          if (__godaOrigRAF) {
+            window.requestAnimationFrame = function(cb) {
+              if (window.__GODA_REDUCE_MOTION__) {
+                // Keep app functional while drastically cutting animation FPS (~1fps instead of 60fps)
+                return setTimeout(() => cb(performance.now()), 900);
+              }
+              return __godaOrigRAF(cb);
+            };
+          }
+
+          const hideDecorativeOverlays = () => {
+            if (!window.__GODA_REDUCE_MOTION__) return;
+            // Pause decorative videos & animated canvases
+            document.querySelectorAll('video[autoplay], video[loop]').forEach(v => {
+              try { v.pause(); } catch (_) {}
+            });
+            // Hide non-interactive fixed/absolute seasonal overlays (snowfall, corner snowman/trees, holiday stickers)
+            const all = document.querySelectorAll('canvas, img, svg, div');
+            for (const el of all) {
+              if (el.children.length > 8) continue;
+              const cls = ((el.className || '').toString() + ' ' + (el.id || '')).toLowerCase();
+              const isSeasonalName = /snow|noel|xmas|christmas|santa|snowman|holiday|decor|confetti|firework|particle|lottie|effect-overlay|tet-decor/.test(cls);
+              const cs = getComputedStyle(el);
+              const isFloatingNoPointer = (cs.position === 'fixed' || cs.position === 'absolute') &&
+                (cs.pointerEvents === 'none') &&
+                el.tagName !== 'BODY' && el.tagName !== 'HTML';
+
+              if (isSeasonalName && (cs.position === 'fixed' || cs.position === 'absolute' || el.tagName === 'CANVAS' || el.tagName === 'IMG')) {
+                el.style.setProperty('display', 'none', 'important');
+                el.setAttribute('data-goda-hidden-decor', '1');
+              } else if (isFloatingNoPointer && (el.tagName === 'CANVAS' || el.tagName === 'IMG' || el.tagName === 'SVG')) {
+                const r = el.getBoundingClientRect();
+                // Skip tiny UI icons (<=36px) and avoid hiding full-screen structural wrappers with inputs
+                if (r.width >= 48 && r.height >= 48 && !el.querySelector('input, textarea, button, a')) {
+                  el.style.setProperty('display', 'none', 'important');
+                  el.setAttribute('data-goda-hidden-decor', '1');
+                }
+              }
+            }
+          };
+
           const applyReduceMotion = () => {
             const id = '__goda_reduce_motion_css__';
             let style = document.getElementById(id);
@@ -27,19 +72,28 @@ enum BridgeScripts {
                   *, *::before, *::after {
                     animation-duration: 0.001ms !important;
                     animation-iteration-count: 1 !important;
+                    animation-play-state: paused !important;
                     transition-duration: 0.001ms !important;
                     scroll-behavior: auto !important;
                     backdrop-filter: none !important;
                     -webkit-backdrop-filter: none !important;
                   }
+                  [class*="snow" i], [class*="noel" i], [class*="xmas" i], [class*="christmas" i],
+                  [class*="snowman" i], [class*="holiday" i], [class*="confetti" i], [class*="lottie" i],
+                  [id*="snow" i], [id*="noel" i], [id*="xmas" i], [id*="christmas" i] {
+                    display: none !important;
+                    animation: none !important;
+                  }
                 `;
                 (document.head || document.documentElement).appendChild(style);
               }
-              document.querySelectorAll('video[autoplay], video[loop]').forEach(v => {
-                try { v.pause(); } catch (_) {}
+              hideDecorativeOverlays();
+            } else {
+              if (style) style.remove();
+              document.querySelectorAll('[data-goda-hidden-decor="1"]').forEach(el => {
+                el.style.removeProperty('display');
+                el.removeAttribute('data-goda-hidden-decor');
               });
-            } else if (style) {
-              style.remove();
             }
           };
           window.__GODA_SET_REDUCE_MOTION__ = (flag) => {
@@ -47,6 +101,7 @@ enum BridgeScripts {
             applyReduceMotion();
           };
           document.addEventListener('DOMContentLoaded', applyReduceMotion);
+          setInterval(() => { if (window.__GODA_REDUCE_MOTION__) hideDecorativeOverlays(); }, 2500);
           if (window.__GODA_REDUCE_MOTION__) applyReduceMotion();
 
           const post = (name, payload) => {

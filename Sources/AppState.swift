@@ -185,6 +185,7 @@ final class AppState: ObservableObject {
             guard let self else { return }
             let total = self.pool.totalUnread()
             self.totalUnread = total
+            self.objectWillChange.send()
             NotificationManager.shared.updateDockBadge(total: self.config.showDockBadge ? total : 0)
         }
 
@@ -265,6 +266,9 @@ final class AppState: ObservableObject {
         config.selectedAccountID = id
         activeScreen = .account(id)
         pool.session(for: acc).wakeIfNeeded()
+        // Enforce max concurrent awake accounts immediately when switching!
+        pool.checkAutoSleep(activeAccountID: id, defaultMinutes: config.defaultAutoSleepMinutes, maxAwake: config.maxAwakeAccounts)
+        objectWillChange.send()
         saveConfig()
     }
 
@@ -304,6 +308,19 @@ final class AppState: ObservableObject {
         guard let idx = config.accounts.firstIndex(where: { $0.id == updated.id }) else { return }
         config.accounts[idx] = updated
         saveConfig()
+    }
+
+    func sleepAccount(_ id: UUID) {
+        pool.removeSession(for: id)
+        if case .account(let cur) = activeScreen, cur == id {
+            activeScreen = .godaAI
+        }
+        showToast("Đã giải phóng RAM tài khoản (phiên đăng nhập vẫn giữ nguyên)")
+    }
+
+    func sleepAllBackgroundAccounts() {
+        pool.sleepAllExcept(activeAccount?.id)
+        showToast("Đã cho ngủ mọi tab nền — giải phóng RAM ngay!")
     }
 
     func deleteAccount(_ id: UUID) {

@@ -211,9 +211,10 @@ struct MainView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 6) {
                     ForEach(app.config.accounts) { acc in
+                        let existing = app.pool.existingSession(for: acc.id)
                         SidebarAccountTile(
                             account: acc,
-                            session: app.pool.session(for: acc),
+                            session: existing,
                             isSelected: app.activeScreen == .account(acc.id),
                             isSecondary: app.isSplitView && app.secondaryAccountID == acc.id,
                             expanded: sidebarExpanded
@@ -222,9 +223,13 @@ struct MainView: View {
                         }
                         .padding(.horizontal, 6)
                         .contextMenu {
-                            Button(app.pool.session(for: acc).isSleeping ? "Đánh thức" : "Cho ngủ (giải phóng RAM)") {
-                                let s = app.pool.session(for: acc)
-                                if s.isSleeping { s.wakeIfNeeded() } else { s.sleep() }
+                            let isSleepingNow = (app.pool.existingSession(for: acc.id)?.isSleeping ?? true)
+                            Button(isSleepingNow ? "Đánh thức" : "Cho ngủ (giải phóng RAM)") {
+                                if isSleepingNow {
+                                    app.selectAccount(acc.id)
+                                } else {
+                                    app.sleepAccount(acc.id)
+                                }
                             }
                             Button("Tải lại") { app.pool.session(for: acc).reload() }
                             Divider()
@@ -355,7 +360,7 @@ struct MainView: View {
 
             if let acc = app.activeAccount {
                 HStack(spacing: 7) {
-                    if let img = app.pool.session(for: acc).favicon {
+                    if let img = app.pool.existingSession(for: acc.id)?.favicon {
                         Image(nsImage: img)
                             .resizable()
                             .scaledToFit()
@@ -383,7 +388,7 @@ struct MainView: View {
                             .background(Color.green.opacity(0.12), in: Capsule())
                             .help("Tài khoản này chỉ dùng AI Local — không gửi dữ liệu lên Cloud API")
                     }
-                    if app.pool.session(for: acc).isLoading {
+                    if app.pool.existingSession(for: acc.id)?.isLoading == true {
                         ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
                     }
                 }
@@ -474,13 +479,12 @@ struct MainView: View {
                 .help(acc.isMuted ? "Đang tắt tiếng" : "Tắt tiếng tab này")
 
                 Button {
-                    let s = app.pool.session(for: acc)
-                    if s.isSleeping { s.wakeIfNeeded() } else { s.sleep() }
+                    app.sleepAccount(acc.id)
                 } label: {
-                    Image(systemName: app.pool.session(for: acc).isSleeping ? "sun.max.fill" : "moon.zzz")
+                    Image(systemName: "moon.zzz")
                 }
                 .buttonStyle(.borderless)
-                .help("Ngủ / Đánh thức để tiết kiệm RAM")
+                .help("Cho ngủ tài khoản này (giải phóng ngay ~500 MB RAM)")
             }
 
             Button {
@@ -736,12 +740,16 @@ struct SidebarActionTile: View {
 
 struct SidebarAccountTile: View {
     let account: ChatAccount
-    @ObservedObject var session: AccountWebSession
+    let session: AccountWebSession?
     let isSelected: Bool
     let isSecondary: Bool
     let expanded: Bool
     let action: () -> Void
     @StateObject private var hover = HoverStateVM()
+
+    private var isSleeping: Bool { session?.isSleeping ?? true }
+    private var unreadCount: Int { session?.unreadCount ?? 0 }
+    private var favicon: NSImage? { session?.favicon }
 
     var body: some View {
         Button(action: action) {
@@ -754,13 +762,13 @@ struct SidebarAccountTile: View {
                                 .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                 .foregroundColor(isSelected ? .primary : .secondary)
                                 .lineLimit(1)
-                            Text(session.isSleeping ? "Đang ngủ" : (account.allowCloudAI ? "Cloud OK" : "Local"))
+                            Text(isSleeping ? "Đang ngủ" : (account.allowCloudAI ? "Cloud OK" : "Local"))
                                 .font(.system(size: 9.5))
-                                .foregroundColor(session.isSleeping ? .secondary : (account.allowCloudAI ? .orange : .green))
+                                .foregroundColor(isSleeping ? .secondary : (account.allowCloudAI ? .orange : .green))
                         }
                         Spacer(minLength: 2)
-                        if session.unreadCount > 0 {
-                            Text(session.unreadCount > 99 ? "99+" : "\(session.unreadCount)")
+                        if unreadCount > 0 {
+                            Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                                 .font(.system(size: 9.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 6)
@@ -802,13 +810,13 @@ struct SidebarAccountTile: View {
         }
         .buttonStyle(.plain)
         .onHover { hover.isHovering = $0 }
-        .help("\(account.name) \(session.isSleeping ? "(Đang ngủ)" : "(Đang chạy)") • \(account.allowCloudAI ? "AI Cloud cho phép" : "Chỉ AI Local")")
+        .help("\(account.name) \(isSleeping ? "(Đang ngủ — tiết kiệm RAM)" : "(Đang chạy)") • \(account.allowCloudAI ? "AI Cloud cho phép" : "Chỉ AI Local")")
     }
 
     private func avatarIcon(size: CGFloat) -> some View {
         ZStack {
             Group {
-                if let img = session.favicon {
+                if let img = favicon {
                     Image(nsImage: img)
                         .resizable()
                         .scaledToFit()
@@ -825,11 +833,11 @@ struct SidebarAccountTile: View {
                         )
                 }
             }
-            .saturation(session.isSleeping ? 0.12 : 1.0)
-            .opacity(session.isSleeping ? 0.62 : 1.0)
+            .saturation(isSleeping ? 0.18 : 1.0)
+            .opacity(isSleeping ? 0.68 : 1.0)
 
-            if !expanded && session.unreadCount > 0 {
-                Text(session.unreadCount > 99 ? "99+" : "\(session.unreadCount)")
+            if !expanded && unreadCount > 0 {
+                Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 5)
@@ -838,7 +846,7 @@ struct SidebarAccountTile: View {
                     .offset(x: size * 0.35, y: -size * 0.35)
             }
 
-            if session.isSleeping {
+            if isSleeping {
                 Circle()
                     .fill(Color(NSColor.windowBackgroundColor))
                     .frame(width: 15, height: 15)

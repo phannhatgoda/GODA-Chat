@@ -271,8 +271,15 @@ struct SettingsView: View {
                         .frame(width: 150)
                         .onChange(of: app.config.maxAwakeAccounts) { _, _ in app.saveConfig() }
                     }
-                    Text("Đang thức \(app.pool.awakeCount()) trên \(app.config.accounts.count) tài khoản.")
-                        .font(.caption2).foregroundColor(.secondary)
+                    HStack {
+                        Text("Đang thức \(app.pool.awakeCount()) trên \(app.config.accounts.count) tài khoản.")
+                            .font(.caption2).foregroundColor(.secondary)
+                        Spacer()
+                        Button("Cho ngủ mọi tab nền ngay") {
+                            app.sleepAllBackgroundAccounts()
+                        }
+                        .controlSize(.small)
+                    }
                 }
                 .padding(8)
             }
