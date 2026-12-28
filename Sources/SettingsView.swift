@@ -337,6 +337,30 @@ struct SettingsView: View {
                 .padding(8)
             }
 
+            GroupBox("GODA MiT (Ghi âm & Biên bản cuộc họp)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("AI mặc định viết biên bản", selection: $app.config.aiSettings.godaMitDefaultAIMode) {
+                        ForEach(AIProviderMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }
+                    .onChange(of: app.config.aiSettings.godaMitDefaultAIMode) { _, _ in app.saveConfig() }
+
+                    Picker("Engine ghi lời mặc định (STT)", selection: $app.config.aiSettings.godaMitDefaultSTTMode) {
+                        ForEach(MeetingSTTMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }
+                    .onChange(of: app.config.aiSettings.godaMitDefaultSTTMode) { _, _ in app.saveConfig() }
+
+                    Picker("Tự phát hiện cuộc họp (Mic + Loa)", selection: $app.config.aiSettings.godaMitAutoDetectMode) {
+                        ForEach(CallDetectMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }
+                    .onChange(of: app.config.aiSettings.godaMitAutoDetectMode) { _, _ in app.saveConfig() }
+
+                    Toggle("Tự gộp biên bản GODA MiT vào phân tích tổng hợp của GODA AI", isOn: $app.config.aiSettings.includeMeetingsInGodaAI)
+                        .font(.caption)
+                        .onChange(of: app.config.aiSettings.includeMeetingsInGodaAI) { _, _ in app.saveConfig() }
+                }
+                .padding(8)
+            }
+
             GroupBox("Ollama (AI chạy Local miễn phí)") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {

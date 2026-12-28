@@ -168,6 +168,9 @@ struct BriefingView: View {
 
             Toggle("Chỉ lấy nhóm/mail đã ghim", isOn: $vm.includeOnlyPinned)
                 .font(.caption)
+            Toggle("Gộp biên bản họp GODA MiT", isOn: $app.config.aiSettings.includeMeetingsInGodaAI)
+                .font(.caption)
+                .onChange(of: app.config.aiSettings.includeMeetingsInGodaAI) { _, _ in app.saveConfig() }
 
             // Per-account AI engine picker when a single account chip is selected!
             if let sid = vm.selectedScopeAccountID,

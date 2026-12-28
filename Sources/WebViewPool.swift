@@ -468,6 +468,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
 @MainActor
 final class WebViewPool: ObservableObject {
     @Published private(set) var sessions: [UUID: AccountWebSession] = [:]
+    @Published var lastBadges: [UUID: Int] = [:] // Preserves badges even when tab is sleeping!
 
     var onNotification: ((ChatAccount, String, String) -> Void)?
     var onBadgeChanged: ((UUID, Int) -> Void)?
@@ -572,6 +573,8 @@ final class WebViewPool: ObservableObject {
     }
 
     func totalUnread() -> Int {
-        sessions.values.reduce(0) { $0 + $1.unreadCount }
+        var merged = lastBadges
+        for (id, s) in sessions { merged[id] = s.unreadCount }
+        return merged.values.reduce(0, +)
     }
 }

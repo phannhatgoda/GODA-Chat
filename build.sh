@@ -140,6 +140,7 @@ swiftc \
   -framework UniformTypeIdentifiers \
   -framework AVFoundation \
   -framework Speech \
+  -framework CoreAudio \
   -framework AuthenticationServices \
   -lsqlite3 \
   "${EXTRA_FRAMEWORKS[@]}" \

@@ -207,29 +207,45 @@ enum BridgeScripts {
 
           const parseMessengerUnread = (title) => {
             const m = title.match(/[\\(\\[](\\d+\\+?)[\\)\\]]/);
-            if (m) return parseInt(m[1], 10) || 0;
+            const titleCount = m ? (parseInt(m[1], 10) || 0) : 0;
 
-            // Messenger flashes title to "<Name> sent a message" / "<Name> đã gửi..."
             const lower = title.toLowerCase();
-            const isFlashingMsg = lower.includes('nhắn tin') || lower.includes('đã gửi') || lower.includes('sent a message') || lower.includes('messaged you');
+            const isFlashingMsg = lower.includes('nhắn tin') || lower.includes('đã gửi') || lower.includes('sent a message') || lower.includes('messaged you') || lower.includes('new message');
 
-            // Check DOM unread indicators in conversation list & nav rail
+            // 1) Explicit aria unread attributes
             let domCount = 0;
-            const ariaUnread = document.querySelectorAll('[aria-label*="chưa đọc" i], [aria-label*="unread message" i], [aria-label*="tin nhắn chưa đọc" i]');
-            ariaUnread.forEach(el => {
+            document.querySelectorAll('[aria-label*="chưa đọc" i], [aria-label*="unread message" i], [aria-label*="tin nhắn chưa đọc" i], [aria-label*="đánh dấu là đã đọc" i], [aria-label*="mark as read" i]').forEach(el => {
               const lbl = el.getAttribute('aria-label') || '';
               const nm = lbl.match(/(\\d+)/);
-              if (nm) domCount = Math.max(domCount, parseInt(nm[1], 10) || 0);
-              else domCount = Math.max(domCount, 1);
+              domCount = Math.max(domCount, nm ? (parseInt(nm[1], 10) || 1) : 1);
             });
 
-            // Count unread rows (Messenger puts bold/unread aria or blue dot span inside rows)
-            if (domCount === 0) {
-              const dots = document.querySelectorAll('[role="navigation"] [role="row"] [aria-label*="Mark as read" i], [role="navigation"] [role="row"] [aria-label*="Đánh dấu là đã đọc" i]');
-              if (dots.length > 0) domCount = dots.length;
-            }
+            // 2) Locale-independent check: count Messenger conversation rows with blue unread dot OR bold preview text!
+            let rowUnread = 0;
+            const rows = document.querySelectorAll('[role="navigation"] a[href*="/t/"], [role="grid"] [role="row"] a[href*="/t/"]');
+            rows.forEach(row => {
+              const spans = row.querySelectorAll('span');
+              let hasBold = false;
+              let hasBlueDot = false;
+              for (const s of spans) {
+                if (s.children.length === 0) {
+                  const cs = getComputedStyle(s);
+                  const w = parseInt(cs.fontWeight, 10) || 400;
+                  if (w >= 600 && (s.textContent || '').trim().length > 2) hasBold = true;
+                  const r = s.getBoundingClientRect();
+                  if (r.width >= 6 && r.width <= 14 && r.height >= 6 && r.height <= 14) {
+                    const bg = (cs.backgroundColor || '').replace(/\\s+/g, '');
+                    if (bg.includes('0,132,255') || bg.includes('8,102,255') || bg.includes('0,104,255') || bg.includes('24,119,242')) {
+                      hasBlueDot = true;
+                    }
+                  }
+                }
+              }
+              if (hasBlueDot || hasBold) rowUnread += 1;
+            });
 
-            if (domCount > 0) return domCount;
+            const best = Math.max(titleCount, domCount, rowUnread);
+            if (best > 0) return best;
             if (isFlashingMsg) return Math.max(1, stableBadge);
             return 0;
           };
@@ -550,10 +566,16 @@ enum BridgeScripts {
             threadTitle = !isBadTitle(candSubj) ? candSubj : 'Hộp thư đến Outlook';
             const bodies = document.querySelectorAll('[role="document"], [aria-label*="Nội dung thư" i], [aria-label*="Message body" i]');
             if (bodies.length > 0) {
+              // Capture From / To / Cc header metadata so AI distinguishes direct action vs CC/FYI!
+              const fromEl = document.querySelector('[data-testid="MessageHeaderFrom"], span[class*="sender" i]');
+              const toEl = document.querySelector('[aria-label*="Đến:" i], [aria-label*="To:" i], [data-testid="MessageHeaderTo"]');
+              const ccEl = document.querySelector('[aria-label*="Cc:" i], [data-testid="MessageHeaderCc"]');
+              const fromName = cleanNodeText(fromEl) || 'Người gửi Outlook';
+              const toText = toEl ? cleanNodeText(toEl).slice(0, 140) : '';
+              const ccText = ccEl ? cleanNodeText(ccEl).slice(0, 140) : '';
+              const headerTag = `[Tiêu đề: ${threadTitle}]` + (toText ? ` [To: ${toText}]` : '') + (ccText ? ` [Cc: ${ccText}]` : '');
               bodies.forEach((b, i) => {
-                const fromEl = document.querySelector('[data-testid="MessageHeaderFrom"], span[class*="sender" i]');
-                const fromName = cleanNodeText(fromEl) || 'Người gửi Outlook';
-                pushMsg(i, fromName, false, cleanNodeText(b), b);
+                pushMsg(i, fromName, false, `${headerTag} — ${cleanNodeText(b)}`, b);
               });
             } else {
               const rows = document.querySelectorAll('[role="option"], [data-convid]');

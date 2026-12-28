@@ -26,10 +26,11 @@ final class MeetingsViewModel: ObservableObject {
         }
     }
 
-    func createNew() {
+    func createNew(titlePrefix: String? = nil, defaultAIMode: AIProviderMode = .localFirst) {
         let fmt = DateFormatter()
         fmt.dateFormat = "dd/MM HH:mm"
-        let m = MeetingRecord(title: "Cuộc họp \(fmt.string(from: Date()))")
+        let baseTitle = titlePrefix.map { "\($0) — \(fmt.string(from: Date()))" } ?? "Cuộc họp \(fmt.string(from: Date()))"
+        let m = MeetingRecord(title: baseTitle, aiMode: defaultAIMode, allowCloudAI: defaultAIMode.isCloud)
         DatabaseStore.shared.saveMeeting(m)
         selectedMeetingID = m.id
         activeTab = 0 // Always land on Ghi âm & Audio first!
@@ -71,7 +72,7 @@ struct MeetingsView: View {
                         .foregroundColor(Color(hex: "#C9853E"))
                     Spacer()
                     Button {
-                        vm.createNew()
+                        vm.createNew(defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
                     } label: {
                         Label("Mới", systemImage: "plus")
                     }
@@ -160,7 +161,7 @@ struct MeetingsView: View {
                         .foregroundColor(.secondary)
                         .frame(maxWidth: 480)
                     Button("+ Tạo cuộc họp đầu tiên") {
-                        vm.createNew()
+                        vm.createNew(defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(hex: "#C9853E"))
@@ -168,7 +169,18 @@ struct MeetingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onAppear { vm.reload() }
+        .onAppear {
+            vm.reload()
+            vm.sttMode = app.config.aiSettings.godaMitDefaultSTTMode
+            app.meetingDetector.isCurrentlyRecording = { [weak recorder] in
+                recorder?.isRecording ?? false
+            }
+            if let detected = app.pendingAutoStartMeetingLabel {
+                app.pendingAutoStartMeetingLabel = nil
+                vm.createNew(titlePrefix: detected, defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
+                recorder.startRecording(enableLiveSpeech: true)
+            }
+        }
         .alert("Xóa biên bản cuộc họp?", isPresented: Binding(
             get: { vm.deleteCandidate != nil },
             set: { if !$0 { vm.deleteCandidate = nil } }

@@ -119,6 +119,30 @@ struct MainView: View {
 
                     VStack(spacing: 0) {
                         topToolbar
+                        if app.meetingDetector.showSuggestionBanner, let label = app.meetingDetector.detectedLabel {
+                            HStack(spacing: 10) {
+                                Image(systemName: "waveform.and.mic")
+                                    .foregroundColor(GodaTheme.navy)
+                                Text("Phát hiện **\(label)** đang bật Micro & Loa — ghi biên bản bằng GODA MiT?")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(GodaTheme.navy)
+                                Spacer()
+                                Button("Ghi âm ngay") {
+                                    app.startDetectedMeeting(label: label)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(GodaTheme.royalBlue)
+                                .controlSize(.small)
+                                Button("Bỏ qua") {
+                                    app.meetingDetector.dismissBanner()
+                                }
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(GodaTheme.goldTint)
+                            .overlay(Rectangle().frame(height: 1).foregroundColor(GodaTheme.gold), alignment: .bottom)
+                        }
                         if app.config.showAddressBar, let acc = app.activeAccount {
                             addressBar(for: acc)
                         }
@@ -215,6 +239,7 @@ struct MainView: View {
                         SidebarAccountTile(
                             account: acc,
                             session: existing,
+                            persistedUnread: app.pool.lastBadges[acc.id] ?? 0,
                             isSelected: app.activeScreen == .account(acc.id),
                             isSecondary: app.isSplitView && app.secondaryAccountID == acc.id,
                             expanded: sidebarExpanded
@@ -741,6 +766,7 @@ struct SidebarActionTile: View {
 struct SidebarAccountTile: View {
     let account: ChatAccount
     let session: AccountWebSession?
+    var persistedUnread: Int = 0
     let isSelected: Bool
     let isSecondary: Bool
     let expanded: Bool
@@ -748,7 +774,7 @@ struct SidebarAccountTile: View {
     @StateObject private var hover = HoverStateVM()
 
     private var isSleeping: Bool { session?.isSleeping ?? true }
-    private var unreadCount: Int { session?.unreadCount ?? 0 }
+    private var unreadCount: Int { session?.unreadCount ?? persistedUnread }
     private var favicon: NSImage? { session?.favicon }
 
     var body: some View {

@@ -137,8 +137,36 @@ final class DigestManager: ObservableObject {
             }
         }
 
-        let allAllowCloud = !targetAccounts.isEmpty && targetAccounts.allSatisfy(\.allowCloudAI)
-        let scopeLabel = targetAccounts.map(\.name).joined(separator: ", ")
+        // Cross-include recent GODA MiT meeting minutes so GODA AI gives unified executive advice!
+        var allAllowCloud = !targetAccounts.isEmpty && targetAccounts.allSatisfy(\.allowCloudAI)
+        var scopeNames = targetAccounts.map(\.name)
+        if aiSettings.includeMeetingsInGodaAI && (!explicitAccounts || targetAccounts.count > 1) {
+            let recentMeetings = DatabaseStore.shared.fetchMeetings(limit: 12)
+                .filter { $0.updatedAt >= since && (!$0.minutesMarkdown.isEmpty || !$0.transcript.isEmpty) }
+            for m in recentMeetings {
+                if !m.allowCloudAI { allAllowCloud = false }
+                let body = m.minutesMarkdown.isEmpty ? m.transcript : m.minutesMarkdown
+                msgs.append(CapturedMessage(
+                    id: "mit_\(m.id.uuidString)",
+                    accountID: m.id,
+                    accountName: "GODA MiT",
+                    adapter: "generic",
+                    threadID: "mit:\(m.id.uuidString)",
+                    threadTitle: m.title,
+                    sender: "Biên bản họp",
+                    isMe: false,
+                    content: "[Biên bản GODA MiT • \(m.template.rawValue)] \(String(body.prefix(2400)))",
+                    links: [],
+                    capturedAt: m.updatedAt,
+                    source: "manual"
+                ))
+            }
+            if !recentMeetings.isEmpty {
+                scopeNames.append("GODA MiT (\(recentMeetings.count) họp)")
+            }
+        }
+
+        let scopeLabel = scopeNames.joined(separator: ", ")
 
         let report = await AIEngine.generateDigest(
             messages: msgs,

@@ -83,6 +83,7 @@ final class AppState: ObservableObject {
         wireCallbacks()
         startTimers()
         observeScreenSleep()
+        startMeetingDetector()
         DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
 
         Task {
@@ -181,8 +182,9 @@ final class AppState: ObservableObject {
             }
         }
 
-        pool.onBadgeChanged = { [weak self] _, _ in
+        pool.onBadgeChanged = { [weak self] accID, count in
             guard let self else { return }
+            self.pool.lastBadges[accID] = count
             let total = self.pool.totalUnread()
             self.totalUnread = total
             self.objectWillChange.send()
@@ -207,6 +209,27 @@ final class AppState: ObservableObject {
         NotificationManager.shared.onOpenBriefing = { [weak self] in
             self?.activeScreen = .godaAI
         }
+    }
+
+    @Published var pendingAutoStartMeetingLabel: String? = nil
+    let meetingDetector = MeetingDetector.shared
+
+    private func startMeetingDetector() {
+        meetingDetector.detectModeProvider = { [weak self] in
+            self?.config.aiSettings.godaMitAutoDetectMode ?? .suggest
+        }
+        meetingDetector.onAutoStartMeeting = { [weak self] label in
+            guard let self else { return }
+            self.startDetectedMeeting(label: label)
+        }
+        meetingDetector.startMonitoring()
+    }
+
+    func startDetectedMeeting(label: String) {
+        meetingDetector.dismissBanner()
+        pendingAutoStartMeetingLabel = label
+        activeScreen = .meetings
+        showToast("Mở GODA MiT — sẵn sàng ghi âm \(label)")
     }
 
     private func startTimers() {

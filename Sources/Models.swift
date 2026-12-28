@@ -356,7 +356,41 @@ struct AISettings: Codable, Hashable {
     var openAIModel: String = "gpt-4o-mini"
     var retentionDays: Int = 30
     var autoCaptureOnScroll: Bool = true
+    var includeMeetingsInGodaAI: Bool = true
+    var godaMitDefaultAIMode: AIProviderMode = .localFirst
+    var godaMitDefaultSTTMode: MeetingSTTMode = .appleSpeechLocal
+    var godaMitWhisperModelPath: String = ""
+    var godaMitAutoDetectMode: CallDetectMode = .suggest
     var godaOpsBaseURL: String = ""
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preferredMode = (try? c.decode(AIProviderMode.self, forKey: .preferredMode)) ?? .localFirst
+        allowFallbackToCloud = (try? c.decode(Bool.self, forKey: .allowFallbackToCloud)) ?? false
+        redactPIIBeforeCloud = (try? c.decode(Bool.self, forKey: .redactPIIBeforeCloud)) ?? true
+        redactPhones = (try? c.decode(Bool.self, forKey: .redactPhones)) ?? true
+        redactEmails = (try? c.decode(Bool.self, forKey: .redactEmails)) ?? true
+        redactIDNumbers = (try? c.decode(Bool.self, forKey: .redactIDNumbers)) ?? true
+        redactBankAndOTP = (try? c.decode(Bool.self, forKey: .redactBankAndOTP)) ?? true
+        redactTokensInURLs = (try? c.decode(Bool.self, forKey: .redactTokensInURLs)) ?? true
+        ollamaEndpoint = (try? c.decode(String.self, forKey: .ollamaEndpoint)) ?? "http://127.0.0.1:11434"
+        ollamaModel = (try? c.decode(String.self, forKey: .ollamaModel)) ?? "qwen2.5:7b"
+        geminiModel = (try? c.decode(String.self, forKey: .geminiModel)) ?? "gemini-2.5-flash"
+        groqModel = (try? c.decode(String.self, forKey: .groqModel)) ?? "llama-3.3-70b-versatile"
+        anthropicModel = (try? c.decode(String.self, forKey: .anthropicModel)) ?? "claude-sonnet-4-5"
+        openAIBaseURL = (try? c.decode(String.self, forKey: .openAIBaseURL)) ?? "https://api.openai.com/v1"
+        openAIModel = (try? c.decode(String.self, forKey: .openAIModel)) ?? "gpt-4o-mini"
+        retentionDays = (try? c.decode(Int.self, forKey: .retentionDays)) ?? 30
+        autoCaptureOnScroll = (try? c.decode(Bool.self, forKey: .autoCaptureOnScroll)) ?? true
+        includeMeetingsInGodaAI = (try? c.decode(Bool.self, forKey: .includeMeetingsInGodaAI)) ?? true
+        godaMitDefaultAIMode = (try? c.decode(AIProviderMode.self, forKey: .godaMitDefaultAIMode)) ?? .localFirst
+        godaMitDefaultSTTMode = (try? c.decode(MeetingSTTMode.self, forKey: .godaMitDefaultSTTMode)) ?? .appleSpeechLocal
+        godaMitWhisperModelPath = (try? c.decode(String.self, forKey: .godaMitWhisperModelPath)) ?? ""
+        godaMitAutoDetectMode = (try? c.decode(CallDetectMode.self, forKey: .godaMitAutoDetectMode)) ?? .suggest
+        godaOpsBaseURL = (try? c.decode(String.self, forKey: .godaOpsBaseURL)) ?? ""
+    }
 }
 
 struct CloudAuditEntry: Identifiable, Codable, Hashable {
