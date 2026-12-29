@@ -1167,7 +1167,8 @@ enum BridgeScripts {
             }
           }
 
-          // 2) Index visible month-grid day cells with their bounding boxes so absolute-positioned event overlays still match exact day!
+          // 2) Index visible month-grid day cells AND standalone day-number headers (e.g. "30 Thg11", "02", "07", "28", "1 Thg1")
+          //    so even absolute-positioned OWA week overlays map 100% accurately to the day right above them!
           const dayCells = [];
           document.querySelectorAll('[role="gridcell"], [data-date]').forEach(cell => {
             const r = cell.getBoundingClientRect();
@@ -1178,53 +1179,86 @@ enum BridgeScripts {
             }
           });
 
+          const dayHeaders = [];
+          document.querySelectorAll('span, div, button').forEach(el => {
+            if (el.children.length > 1) return;
+            const t = (el.textContent || '').trim();
+            if (!/^\\d{1,2}(\\s*thg\\s*\\d{1,2})?$/i.test(t)) return;
+            const r = el.getBoundingClientRect();
+            // Exclude the left mini-calendar (left < 245) — only index the main month grid!
+            if (r.left < 245 || r.top < 110 || r.width < 8 || r.width > 95 || r.height < 10 || r.height > 36) return;
+            dayHeaders.push({ x: r.left, y: r.top, w: r.width, label: t });
+          });
+
           const findCellDateByPoint = (x, y) => {
             for (const c of dayCells) {
               if (x >= c.rect.left - 4 && x <= c.rect.right + 4 && y >= c.rect.top - 4 && y <= c.rect.bottom + 4) {
                 return c.label;
               }
             }
-            return '';
+            // Nearest day-number header above & slightly left of this event pill
+            let best = null;
+            let bestScore = Infinity;
+            for (const h of dayHeaders) {
+              const dy = y - h.y;
+              const dx = x - h.x;
+              if (dy >= -4 && dy <= 165 && dx >= -18 && dx <= 240) {
+                const score = dy * 2 + Math.abs(dx);
+                if (score < bestScore) {
+                  bestScore = score;
+                  best = h.label;
+                }
+              }
+            }
+            return best || '';
           };
 
-          // 3) Collect all visible calendar event pills & their full untruncated aria-labels
+          // 3) Collect ALL visible calendar event pills (both role="button" and styled event divs with "9 SA / 2:20 CH / 14:00")
           const events = [];
           const seen = new Set();
-          const eventEls = document.querySelectorAll(
-            '[data-app-section="CalendarItem"], [role="button"][aria-label*="202"], [role="button"][aria-label*="SA"], [role="button"][aria-label*="CH"], [role="button"][aria-label*="AM"], [role="button"][aria-label*="PM"], [class*="calendar" i] [role="button"], [role="grid"] [role="button"]'
+          const candidateEls = document.querySelectorAll(
+            '[data-app-section="CalendarItem"], [role="button"], [class*="calendar" i] [title], [role="grid"] div, [role="grid"] span'
           );
 
-          eventEls.forEach(el => {
+          candidateEls.forEach(el => {
             const r = el.getBoundingClientRect();
-            if (r.width < 25 || r.height < 12 || r.left < 165 || r.top < 105) return;
+            if (r.width < 32 || r.width > 420 || r.height < 14 || r.height > 52 || r.left < 240 || r.top < 115) return;
 
             const aria = (el.getAttribute('aria-label') || '').trim();
+            const titleAttr = (el.getAttribute('title') || '').trim();
             const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
             if (!text && !aria) return;
+            if (text.length > 260) return;
 
             const lowText = text.toLowerCase();
-            if (text.length < 3 && aria.length < 10) return;
-            if (/^(hôm nay|today|tháng|tuần|ngày|sự kiện mới|new event|chia sẻ|share|in|print|thêm lịch|add calendar|hiển thị tất cả)/.test(lowText)) return;
+            if (text.length < 4 && aria.length < 10) return;
+            if (/^(hôm nay|today|tháng|tuần|ngày|sự kiện mới|new event|chia sẻ|share|in|print|thêm lịch|add calendar|hiển thị tất cả|tìm kiếm)/.test(lowText)) return;
             if (/^\\d{1,2}(\\s*thg\\s*\\d{1,2})?$/i.test(text)) return;
+
+            // Must look like a calendar event pill (starts with time like "9 SA", "2:20 CH", "14:00", or has OWA date/time aria-label)
+            const startsWithTime = /^\\d{1,2}(?::\\d{2})?\\s*(?:SA|CH|AM|PM)\\s+\\S/i.test(text) || /^\\d{1,2}:\\d{2}\\s+\\S/.test(text);
+            const ariaLooksEvent = aria.length >= 16 && /(?:\\d{1,2}(?::\\d{2})?\\s*(?:SA|CH|AM|PM)|\\b[01]?\\d:[0-5]\\d\\b|đến|to\\s+\\d)/i.test(aria);
+            if (!startsWithTime && !ariaLooksEvent) return;
+
+            // Avoid picking an outer wrapper when an inner child is already the exact pill
+            if (!ariaLooksEvent && el.children.length > 5) return;
 
             let cellDateText = '';
             const cell = el.closest('[role="gridcell"], [data-date]');
             if (cell) {
               cellDateText = cell.getAttribute('data-date') || cell.getAttribute('aria-label') || (cell.innerText || '').split('\\n')[0] || '';
             }
-            if (!cellDateText) {
-              cellDateText = findCellDateByPoint(r.left + Math.min(20, r.width / 2), r.top + r.height / 2);
+            if (!cellDateText || cellDateText.length > 60) {
+              const geo = findCellDateByPoint(r.left + 10, r.top + r.height / 2);
+              if (geo) cellDateText = geo;
             }
 
-            const looksLikeEvent = /(?:\\d{1,2}(?::\\d{2})?\\s*(?:SA|CH|AM|PM)|\\b[01]?\\d:[0-5]\\d\\b|đến|to\\s+\\d)/i.test(text + ' ' + aria);
-            if (!looksLikeEvent) return;
-
-            const key = (aria || text) + '|' + cellDateText;
+            const key = Math.round(r.left / 15) + ':' + Math.round(r.top / 10) + '|' + text.slice(0, 40).toLowerCase();
             if (seen.has(key)) return;
             seen.add(key);
 
             events.push({
-              title: text.slice(0, 240),
+              title: (titleAttr.length > text.length ? titleAttr : text).slice(0, 240),
               ariaLabel: aria.slice(0, 600),
               cellDateText: cellDateText.trim().slice(0, 120),
               timeText: ''

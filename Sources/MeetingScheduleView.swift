@@ -9,9 +9,10 @@ final class MeetingScheduleVM: ObservableObject {
         case month = "Lịch tháng"
     }
 
-    @Published var viewMode: ViewMode = .list
+    @Published var viewMode: ViewMode = .month
     @Published var displayedMonth: Date = Date()
     @Published var selectedDay: Date = Calendar.current.startOfDay(for: Date())
+    @Published var showQuickIngestEditor: Bool = false
     @Published var quickInputText: String = ""
     @Published var isParsing: Bool = false
     @Published var isDropTargeted: Bool = false
@@ -50,20 +51,36 @@ struct MeetingScheduleView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+        VStack(spacing: 0) {
+            // Compact Top Header + Sync Bar + Collapsible Quick-Ingest
+            VStack(alignment: .leading, spacing: 10) {
                 headerAndSyncBar
-                quickIngestCard
-                if conflictMeetingCount > 0 {
+                quickIngestStrip
+                if conflictMeetingCount > 0 && vm.viewMode == .list {
                     conflictRadarCard
                 }
-                if vm.viewMode == .month {
-                    monthCalendarSection
-                } else {
-                    scheduleTimelineSection
-                }
             }
-            .padding(18)
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+            .background(Color(NSColor.windowBackgroundColor))
+
+            Divider()
+
+            // Main Workspace: 2-Column Month Calendar (Left Grid + Right Detail Panel) OR Balanced List View
+            if vm.viewMode == .month {
+                monthTwoColumnWorkspace
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        scheduleTimelineSection
+                    }
+                    .frame(maxWidth: 1040, alignment: .leading)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .background(Color(NSColor.controlBackgroundColor).opacity(0.28))
+            }
         }
         .background(Color(NSColor.windowBackgroundColor))
         .overlay {
@@ -101,48 +118,48 @@ struct MeetingScheduleView: View {
                 allMeetings: app.scheduledMeetings
             ) { saved in
                 app.upsertScheduledMeeting(saved)
+                vm.selectedDay = Calendar.current.startOfDay(for: saved.startAt)
+                vm.displayedMonth = saved.startAt
                 app.showToast("Đã lưu lịch họp \"\(saved.title)\"")
             }
         }
     }
 
-    // MARK: - Header & Calendar Sync Strip
+    // MARK: - Header & Calendar Sync Bar
 
     private var headerAndSyncBar: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Label("Lịch họp thông minh — GODA MiT", systemImage: "calendar.badge.clock")
-                            .font(.title3.bold())
-                            .foregroundColor(GodaTheme.navy)
-                        Text("\(upcomingMeetings.count) sắp tới")
-                            .font(.caption2.bold())
-                            .foregroundColor(Color(hex: "#1E40AF"))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(hex: "#EFF6FF"), in: Capsule())
-                        if conflictMeetingCount > 0 {
-                            Label("\(conflictMeetingCount) lịch trùng", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption2.bold())
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.red, in: Capsule())
-                        }
+                Label("Lịch họp thông minh", systemImage: "calendar.badge.clock")
+                    .font(.headline)
+                    .foregroundColor(GodaTheme.navy)
+                Text("\(upcomingMeetings.count) sắp tới")
+                    .font(.caption2.bold())
+                    .foregroundColor(Color(hex: "#1E40AF"))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color(hex: "#EFF6FF"), in: Capsule())
+                if conflictMeetingCount > 0 {
+                    Label("\(conflictMeetingCount) lịch trùng", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.red, in: Capsule())
+                }
+                if app.isSyncingCalendars || vm.isParsing {
+                    HStack(spacing: 5) {
+                        ProgressView().scaleEffect(0.55).frame(width: 13, height: 13)
+                        Text(vm.isParsing ? "Đang phân tích…" : "Đang đồng bộ…")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
-                    Text("Nhận lịch từ link, đoạn chat, ảnh chụp màn hình hoặc đồng bộ trực tiếp Lịch Outlook & Google — tự phát hiện xung đột, nhắc họp, mở link & ghi âm tự động.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
                 Spacer()
-                if app.isSyncingCalendars {
-                    ProgressView().scaleEffect(0.65).frame(width: 16, height: 16)
-                }
 
-                // View Mode Switcher: Danh sách | Lịch tháng
-                HStack(spacing: 4) {
-                    ForEach(MeetingScheduleVM.ViewMode.allCases, id: \.self) { mode in
+                // Segmented View Mode Switcher: Lịch tháng | Danh sách
+                HStack(spacing: 3) {
+                    ForEach([MeetingScheduleVM.ViewMode.month, .list], id: \.self) { mode in
                         let selected = vm.viewMode == mode
                         Button {
                             withAnimation(.easeInOut(duration: 0.14)) {
@@ -157,20 +174,22 @@ struct MeetingScheduleView: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(selected ? Color(hex: "#1E40AF") : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                            .background(selected ? Color(hex: "#1E40AF") : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                             .foregroundColor(selected ? .white : .primary)
                         }
                         .buttonStyle(.plain)
                     }
                 }
+                .padding(3)
+                .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Button {
                     Task { _ = await app.syncOutlookWebCalendar() }
                 } label: {
                     Label("Đọc Lịch Outlook (đã login)", systemImage: "envelope.badge.shield.half.filled")
-                        .font(.caption.bold())
+                        .font(.caption2.bold())
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(hex: "#0078D4"))
@@ -184,19 +203,18 @@ struct MeetingScheduleView: View {
                     Task { await app.syncAllCalendars(includeApple: true) }
                 } label: {
                     Label("Lịch Mac (Google/Outlook)", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                        .font(.caption.bold())
+                        .font(.caption2.bold())
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(hex: "#1E40AF"))
                 .controlSize(.small)
                 .disabled(app.isSyncingCalendars)
-                .help("Kéo tự động tất cả sự kiện từ ứng dụng Lịch macOS (bao gồm Google Calendar & Outlook/Microsoft 365 đã kết nối trong Cài đặt Mac)")
 
                 Button {
                     vm.showICSManagerPopover.toggle()
                 } label: {
                     Label("Link ICS (\(app.config.calendarFeeds.count))", systemImage: "link.circle")
-                        .font(.caption.bold())
+                        .font(.caption2.bold())
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -208,100 +226,73 @@ struct MeetingScheduleView: View {
                     _ = app.scanChatForScheduledMeetings()
                 } label: {
                     Label("Quét từ Chat/Email", systemImage: "text.magnifyingglass")
-                        .font(.caption.bold())
+                        .font(.caption2.bold())
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Tự động tìm lời mời họp có ngày/giờ rõ ràng trong tin nhắn Zalo, FPT Chat, Outlook gần đây")
 
                 Spacer()
 
                 Toggle("Tự đồng bộ 15p", isOn: $app.config.enableAppleCalendarSync)
-                    .font(.caption)
+                    .font(.caption2)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .onChange(of: app.config.enableAppleCalendarSync) { _, _ in app.saveConfig() }
             }
         }
-        .padding(14)
-        .background(Color(NSColor.controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.14)))
     }
 
-    // MARK: - Smart Quick-Ingest Card (Paste Chat / Link / Screenshot OCR / .ics)
+    // MARK: - Compact Collapsible Quick-Ingest Strip
 
-    private var quickIngestCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Nhận lịch họp nhanh (Dán Chat / Link / Ảnh chụp màn hình / File .ics)", systemImage: "sparkles.rectangle.stack")
-                    .font(.subheadline.bold())
-                    .foregroundColor(Color(hex: "#C9853E"))
-                Spacer()
-                if vm.isParsing {
-                    HStack(spacing: 5) {
-                        ProgressView().scaleEffect(0.55).frame(width: 12, height: 12)
-                        Text("Đang phân tích lịch…").font(.caption2).foregroundColor(.secondary)
-                    }
-                }
-            }
-
-            TextEditor(text: $vm.quickInputText)
-                .font(.system(size: 12.5))
-                .frame(height: 68)
-                .padding(6)
-                .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color(hex: "#C9853E").opacity(0.4), lineWidth: 1)
-                )
-                .overlay(alignment: .topLeading) {
-                    if vm.quickInputText.isEmpty {
-                        Text("Ví dụ: \"Mai 9h30-10h30 họp chốt YEP 2026 với chị Dương qua Google Meet https://meet.google.com/abc-defg-hij\" — hoặc bấm Dán ảnh chụp (⌘V) / kéo thả ảnh lịch họp vào đây…")
-                            .font(.caption)
-                            .foregroundColor(.secondary.opacity(0.75))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .allowsHitTesting(false)
-                    }
-                }
-
+    private var quickIngestStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button {
-                    Task { await parseTextInput(source: .manual) }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        vm.showQuickIngestEditor.toggle()
+                    }
                 } label: {
-                    Label("Phân tích & Thêm lịch (AI)", systemImage: "wand.and.stars")
-                        .font(.caption.bold())
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.caption.bold())
+                            .foregroundColor(Color(hex: "#C9853E"))
+                        Text("Nhận lịch nhanh (Dán Chat / Link / Ảnh chụp / .ics)")
+                            .font(.caption.bold())
+                            .foregroundColor(GodaTheme.navy)
+                        Image(systemName: vm.showQuickIngestEditor ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.secondary)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#C9853E"))
-                .controlSize(.small)
-                .disabled(vm.isParsing || vm.quickInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(.plain)
+
+                Spacer()
 
                 Button {
                     Task { await pasteScreenshotFromClipboard() }
                 } label: {
-                    Label("Dán ảnh chụp (⌘V)", systemImage: "camera.viewfinder")
-                        .font(.caption.bold())
+                    Label("Dán ảnh (⌘V)", systemImage: "camera.viewfinder")
+                        .font(.caption2.bold())
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
                 .disabled(vm.isParsing)
-                .help("Chụp màn hình lịch họp / tin nhắn mời họp (⌘⇧⌃4) rồi bấm nút này — Apple Vision OCR + AI tự đọc ngày giờ & link!")
 
                 Button {
                     pickScreenshotOrICSFile()
                 } label: {
                     Label("Chọn ảnh / .ics", systemImage: "doc.badge.plus")
-                        .font(.caption)
+                        .font(.caption2)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
                 .disabled(vm.isParsing)
 
-                Spacer()
-
                 Button {
-                    let start = nextCleanHalfHour()
+                    var comps = Calendar.current.dateComponents([.year, .month, .day], from: vm.selectedDay)
+                    comps.hour = 9; comps.minute = 0
+                    let start = Calendar.current.date(from: comps) ?? nextCleanHalfHour()
                     vm.editingMeeting = ScheduledMeeting(
                         title: "Cuộc họp mới",
                         startAt: start,
@@ -310,10 +301,44 @@ struct MeetingScheduleView: View {
                     )
                 } label: {
                     Label("Tạo tay", systemImage: "plus")
-                        .font(.caption)
+                        .font(.caption2.bold())
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#C9853E"))
+                .controlSize(.mini)
+            }
+
+            if vm.showQuickIngestEditor {
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextEditor(text: $vm.quickInputText)
+                        .font(.system(size: 12.5))
+                        .frame(height: 54)
+                        .padding(5)
+                        .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(hex: "#C9853E").opacity(0.45), lineWidth: 1))
+                        .overlay(alignment: .topLeading) {
+                            if vm.quickInputText.isEmpty {
+                                Text("Dán đoạn chat mời họp hoặc link Google Meet / MS Teams / Zoom (vd: \"Mai 9h30 họp chốt YEP với chị Dương https://meet.google.com/...\")")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary.opacity(0.8))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+
+                    Button {
+                        Task { await parseTextInput(source: .manual) }
+                    } label: {
+                        Label("Phân tích AI", systemImage: "wand.and.stars")
+                            .font(.caption.bold())
+                            .frame(height: 32)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(hex: "#C9853E"))
+                    .controlSize(.small)
+                    .disabled(vm.isParsing || vm.quickInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
 
             if !vm.statusNote.isEmpty {
@@ -322,128 +347,244 @@ struct MeetingScheduleView: View {
                     .foregroundColor(Color(hex: "#1E40AF"))
             }
         }
-        .padding(14)
-        .background(GodaTheme.goldTint.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(GodaTheme.gold.opacity(0.55), lineWidth: 1))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(GodaTheme.goldTint.opacity(0.42), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(GodaTheme.gold.opacity(0.48), lineWidth: 1))
     }
 
-    // MARK: - Conflict Radar Card
+    // MARK: - 2-Column Executive Monthly Calendar Workspace (Left Month Grid | Right Day Detail Sidebar)
 
-    private var conflictRadarCard: some View {
-        let conflicting = upcomingMeetings.filter { !(conflictsMap[$0.id] ?? []).isEmpty }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Cảnh báo xung đột lịch họp (\(conflicting.count) cuộc họp bị trùng giờ)", systemImage: "exclamationmark.triangle.fill")
-                    .font(.subheadline.bold())
-                    .foregroundColor(.red)
-                Spacer()
-            }
-            ForEach(conflicting.prefix(4)) { m in
-                let confs = conflictsMap[m.id] ?? []
-                let slots = MeetingScheduleEngine.suggestFreeSlots(for: m, against: app.scheduledMeetings, now: now, limit: 2)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text(formatDayTimeRange(m.startAt, m.endAt))
-                            .font(.caption.bold().monospaced())
-                            .foregroundColor(.red)
-                        Text(m.title)
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                        if let first = confs.first {
-                            Text("trùng \(first.overlapMinutes)p với \"\(first.otherTitle)\" (\(first.otherRangeText))")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    if !slots.isEmpty {
-                        HStack(spacing: 6) {
-                            Text("Gợi ý dời sang:")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                            ForEach(slots) { slot in
-                                Button(slot.label) {
-                                    var moved = m
-                                    moved.startAt = slot.startAt
-                                    moved.endAt = slot.endAt
-                                    moved.remindedPre = false
-                                    moved.remindedStart = false
-                                    app.upsertScheduledMeeting(moved)
-                                    app.showToast("Đã dời \"\(m.title)\" sang \(slot.label)")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-                    }
-                }
-                .padding(8)
-                .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            }
-        }
-        .padding(12)
-        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.red.opacity(0.32), lineWidth: 1))
-    }
-
-    // MARK: - Monthly Calendar Grid View (Full Month Overview + Selected Day Detail)
-
-    private var monthCalendarSection: some View {
+    private var monthTwoColumnWorkspace: some View {
         let cal = Calendar.current
         let monthTitle = formatMonthTitle(vm.displayedMonth)
         let days = buildMonthGridDays(for: vm.displayedMonth)
         let monthMeetings = app.scheduledMeetings.filter {
             cal.isDate($0.startAt, equalTo: vm.displayedMonth, toGranularity: .month)
         }
-        let selectedDayMeetings = app.scheduledMeetings
+        let weekdays = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
+
+        return HStack(spacing: 0) {
+            // LEFT COLUMN: Sleek Monthly Calendar Card
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    // Month Navigation Header
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Button {
+                                if let prev = cal.date(byAdding: .month, value: -1, to: vm.displayedMonth) {
+                                    vm.displayedMonth = prev
+                                }
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.caption.bold())
+                                    .frame(width: 26, height: 26)
+                                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                if let next = cal.date(byAdding: .month, value: 1, to: vm.displayedMonth) {
+                                    vm.displayedMonth = next
+                                }
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .frame(width: 26, height: 26)
+                                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Text(monthTitle)
+                            .font(.title3.bold())
+                            .foregroundColor(GodaTheme.navy)
+
+                        Button("Hôm nay") {
+                            vm.displayedMonth = Date()
+                            vm.selectedDay = cal.startOfDay(for: Date())
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Text("\(monthMeetings.count) cuộc họp")
+                            .font(.caption.bold())
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.secondary.opacity(0.1), in: Capsule())
+                    }
+
+                    // Calendar Grid Card
+                    VStack(spacing: 0) {
+                        // Weekday Headers
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
+                            ForEach(Array(weekdays.enumerated()), id: \.offset) { idx, wd in
+                                let isWeekend = idx >= 5
+                                Text(wd)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(isWeekend ? Color(hex: "#C9853E") : .secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(isWeekend ? GodaTheme.goldTint.opacity(0.32) : Color(NSColor.controlBackgroundColor).opacity(0.65))
+                            }
+                        }
+
+                        Divider()
+
+                        // Day Cells
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 4) {
+                            ForEach(days, id: \.self) { day in
+                                monthDayCell(day: day)
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.secondary.opacity(0.16), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
+
+                    // Compact Legend
+                    HStack(spacing: 14) {
+                        legendDot(color: Color(hex: "#1E40AF"), label: "Họp Online (Meet / Teams / Zoom)")
+                        legendDot(color: Color(hex: "#C9853E"), label: "Trực tiếp / Zalo / Khác")
+                        legendDot(color: .red, label: "Trùng lịch")
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .padding(16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.3))
+
+            Divider()
+
+            // RIGHT COLUMN: Dedicated Selected-Day Agenda Sidebar (replaces awkward bottom stretch!)
+            selectedDayDetailSidebar
+                .frame(width: 360)
+                .background(Color(NSColor.windowBackgroundColor))
+        }
+    }
+
+    private func monthDayCell(day: Date) -> some View {
+        let cal = Calendar.current
+        let inMonth = cal.isDate(day, equalTo: vm.displayedMonth, toGranularity: .month)
+        let isToday = cal.isDateInToday(day)
+        let isSelected = cal.isDate(day, inSameDayAs: vm.selectedDay)
+        let weekday = cal.component(.weekday, from: day)
+        let isWeekend = (weekday == 1 || weekday == 7)
+        let dayEvents = app.scheduledMeetings
+            .filter { cal.isDate($0.startAt, inSameDayAs: day) }
+            .sorted { $0.startAt < $1.startAt }
+        let hasDayConflict = dayEvents.contains { !(conflictsMap[$0.id] ?? []).isEmpty }
+
+        return Button {
+            vm.selectedDay = day
+            if !inMonth { vm.displayedMonth = day }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text("\(cal.component(.day, from: day))")
+                        .font(.system(size: 11.5, weight: isToday || isSelected ? .bold : .medium))
+                        .foregroundColor(isToday ? .white : (inMonth ? (isWeekend ? Color(hex: "#9A6224") : .primary) : .secondary.opacity(0.4)))
+                        .frame(width: 22, height: 22)
+                        .background(
+                            isToday
+                                ? AnyShapeStyle(LinearGradient(colors: [Color(hex: "#1E40AF"), Color(hex: "#3B82F6")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                : AnyShapeStyle(Color.clear),
+                            in: Circle()
+                        )
+                    Spacer()
+                    if hasDayConflict {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9))
+                            .foregroundColor(.red)
+                    } else if dayEvents.count > 0 {
+                        Text("\(dayEvents.count)")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(Color(hex: "#1E40AF").opacity(0.75))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color(hex: "#EFF6FF"), in: Capsule())
+                    }
+                }
+
+                ForEach(dayEvents.prefix(2)) { ev in
+                    let evConflict = !(conflictsMap[ev.id] ?? []).isEmpty
+                    let tint: Color = evConflict
+                        ? .red
+                        : ((ev.platform == .msTeams || ev.platform == .googleMeet || ev.platform == .zoom) ? Color(hex: "#1E40AF") : Color(hex: "#C9853E"))
+                    HStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(tint)
+                            .frame(width: 2.5, height: 12)
+                        Text(formatTime(ev.startAt))
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(tint)
+                        Text(ev.title)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(.primary.opacity(0.9))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 5))
+                }
+
+                if dayEvents.count > 2 {
+                    Text("+\(dayEvents.count - 2) cuộc họp")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .padding(.leading, 3)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
+            .background(
+                isSelected
+                    ? Color(hex: "#EFF6FF")
+                    : (inMonth
+                        ? (isWeekend ? GodaTheme.goldTint.opacity(0.22) : Color(NSColor.windowBackgroundColor))
+                        : Color(NSColor.controlBackgroundColor).opacity(0.4)),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(
+                        isSelected ? Color(hex: "#1E40AF") : (isToday ? Color(hex: "#1E40AF").opacity(0.4) : Color.secondary.opacity(0.12)),
+                        lineWidth: isSelected ? 1.6 : 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var selectedDayDetailSidebar: some View {
+        let cal = Calendar.current
+        let dayMeetings = app.scheduledMeetings
             .filter { cal.isDate($0.startAt, inSameDayAs: vm.selectedDay) }
             .sorted { $0.startAt < $1.startAt }
-        let weekdays = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ Nhật"]
 
-        return VStack(alignment: .leading, spacing: 14) {
-            // Month navigation toolbar
-            HStack(spacing: 10) {
-                Button {
-                    if let prev = cal.date(byAdding: .month, value: -1, to: vm.displayedMonth) {
-                        vm.displayedMonth = prev
-                    }
-                } label: {
-                    Image(systemName: "chevron.left")
+        return VStack(alignment: .leading, spacing: 0) {
+            // Selected Day Header
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(formatVietnameseWeekday(vm.selectedDay))
                         .font(.caption.bold())
-                        .padding(6)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                        .foregroundColor(Color(hex: "#C9853E"))
+                        .textCase(.uppercase)
+                    Text(formatFullDay(vm.selectedDay))
+                        .font(.title3.bold())
+                        .foregroundColor(GodaTheme.navy)
                 }
-                .buttonStyle(.plain)
-
-                Text(monthTitle)
-                    .font(.headline)
-                    .foregroundColor(GodaTheme.navy)
-                    .frame(minWidth: 140)
-
-                Button {
-                    if let next = cal.date(byAdding: .month, value: 1, to: vm.displayedMonth) {
-                        vm.displayedMonth = next
-                    }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.bold())
-                        .padding(6)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-
-                Button("Hôm nay") {
-                    vm.displayedMonth = Date()
-                    vm.selectedDay = cal.startOfDay(for: Date())
-                }
-                .controlSize(.small)
-
-                Text("\(monthMeetings.count) cuộc họp trong tháng")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
                 Spacer()
-
                 Button {
                     var comps = cal.dateComponents([.year, .month, .day], from: vm.selectedDay)
                     comps.hour = 9; comps.minute = 0
@@ -455,151 +596,383 @@ struct MeetingScheduleView: View {
                         remindBeforeMinutes: app.config.defaultMeetingRemindMinutes
                     )
                 } label: {
-                    Label("+ Thêm lịch ngày \(formatFullDay(vm.selectedDay))", systemImage: "plus.circle.fill")
+                    Label("Thêm", systemImage: "plus")
                         .font(.caption.bold())
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(hex: "#C9853E"))
                 .controlSize(.small)
             }
+            .padding(14)
 
-            // 7-column calendar grid
-            VStack(spacing: 0) {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
-                    ForEach(weekdays, id: \.self) { wd in
-                        Text(wd)
-                            .font(.caption2.bold())
-                            .foregroundColor(wd == "Chủ Nhật" ? Color(hex: "#C9853E") : .secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(Color(NSColor.controlBackgroundColor).opacity(0.75))
-                            .overlay(Rectangle().stroke(Color.secondary.opacity(0.12), lineWidth: 0.5))
-                    }
-                }
+            Divider()
 
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
-                    ForEach(days, id: \.self) { day in
-                        let inMonth = cal.isDate(day, equalTo: vm.displayedMonth, toGranularity: .month)
-                        let isToday = cal.isDateInToday(day)
-                        let isSelected = cal.isDate(day, inSameDayAs: vm.selectedDay)
-                        let dayEvents = app.scheduledMeetings
-                            .filter { cal.isDate($0.startAt, inSameDayAs: day) }
-                            .sorted { $0.startAt < $1.startAt }
-                        let hasDayConflict = dayEvents.contains { !(conflictsMap[$0.id] ?? []).isEmpty }
-
-                        Button {
-                            vm.selectedDay = day
-                            if !inMonth { vm.displayedMonth = day }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 4) {
-                                    Text("\(cal.component(.day, from: day))")
-                                        .font(.system(size: 11.5, weight: isToday || isSelected ? .bold : .medium))
-                                        .foregroundColor(isToday ? .white : (inMonth ? .primary : .secondary.opacity(0.45)))
-                                        .frame(width: 22, height: 22)
-                                        .background(isToday ? Color(hex: "#1E40AF") : Color.clear, in: Circle())
-                                    Spacer()
-                                    if hasDayConflict {
-                                        Circle().fill(Color.red).frame(width: 6, height: 6)
-                                    }
-                                }
-
-                                ForEach(dayEvents.prefix(3)) { ev in
-                                    let evConflict = !(conflictsMap[ev.id] ?? []).isEmpty
-                                    let pillTint: Color = evConflict
-                                        ? .red
-                                        : (ev.platform == .msTeams || ev.platform == .googleMeet ? Color(hex: "#1E40AF") : Color(hex: "#C9853E"))
-                                    HStack(spacing: 3) {
-                                        Text(formatTime(ev.startAt))
-                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        Text(ev.title)
-                                            .font(.system(size: 9.5, weight: .medium))
-                                            .lineLimit(1)
-                                    }
-                                    .foregroundColor(pillTint)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(pillTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                                }
-
-                                if dayEvents.count > 3 {
-                                    Text("+\(dayEvents.count - 3) cuộc họp nữa")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundColor(.secondary)
-                                }
-
-                                Spacer(minLength: 0)
-                            }
-                            .padding(5)
-                            .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
-                            .background(
-                                isSelected
-                                    ? Color(hex: "#EFF6FF").opacity(0.85)
-                                    : (inMonth ? Color(NSColor.windowBackgroundColor) : Color(NSColor.controlBackgroundColor).opacity(0.35))
-                            )
-                            .overlay(
-                                Rectangle().stroke(
-                                    isSelected ? Color(hex: "#1E40AF").opacity(0.75) : Color.secondary.opacity(0.14),
-                                    lineWidth: isSelected ? 1.5 : 0.5
-                                )
-                            )
-                            .contentShape(Rectangle())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if dayMeetings.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "sun.max.fill")
+                                .font(.system(size: 28))
+                                .foregroundColor(Color(hex: "#C9853E").opacity(0.65))
+                            Text("Ngày trống lịch")
+                                .font(.subheadline.bold())
+                            Text("Không có cuộc họp nào vào \(formatFullDay(vm.selectedDay)).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                        .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
 
-            // Selected Day Details Panel
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Chi tiết ngày \(formatFullDay(vm.selectedDay)) (\(selectedDayMeetings.count) cuộc họp)", systemImage: "list.bullet.rectangle")
-                        .font(.subheadline.bold())
-                        .foregroundColor(GodaTheme.navy)
-                    Spacer()
-                }
-                if selectedDayMeetings.isEmpty {
-                    Text("Ngày \(formatFullDay(vm.selectedDay)) hiện chưa có cuộc họp nào — khung giờ trống hoàn toàn.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.vertical, 8)
-                } else {
-                    ForEach(selectedDayMeetings) { item in
-                        scheduledMeetingRowCard(item, isPast: item.endAt < now.addingTimeInterval(-1800))
+                        // Helpful Upcoming Jump List inside the right sidebar!
+                        if !upcomingMeetings.isEmpty {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("LỊCH SẮP TỚI GẦN NHẤT")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.secondary)
+                                    .padding(.top, 6)
+                                ForEach(upcomingMeetings.prefix(5)) { up in
+                                    Button {
+                                        vm.selectedDay = cal.startOfDay(for: up.startAt)
+                                        vm.displayedMonth = up.startAt
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(formatShortDay(up.startAt))
+                                                    .font(.system(size: 9.5, weight: .bold))
+                                                    .foregroundColor(Color(hex: "#1E40AF"))
+                                                Text(formatTime(up.startAt))
+                                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            .frame(width: 56, alignment: .leading)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(up.title)
+                                                    .font(.caption.bold())
+                                                    .foregroundColor(.primary)
+                                                    .lineLimit(1)
+                                                Text(up.platform.rawValue)
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .padding(8)
+                                        .background(Color(NSColor.controlBackgroundColor).opacity(0.55), in: RoundedRectangle(cornerRadius: 9))
+                                        .contentShape(RoundedRectangle(cornerRadius: 9))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    } else {
+                        ForEach(dayMeetings) { item in
+                            compactSidebarAgendaCard(item, isPast: item.endAt < now.addingTimeInterval(-1800))
+                        }
                     }
                 }
+                .padding(12)
             }
-            .padding(12)
-            .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
-    private func buildMonthGridDays(for monthDate: Date) -> [Date] {
-        var cal = Calendar(identifier: .gregorian)
-        cal.firstWeekday = 2 // Monday-first Vietnamese calendar
-        let comps = cal.dateComponents([.year, .month], from: monthDate)
-        guard let firstOfMonth = cal.date(from: comps),
-              let range = cal.range(of: .day, in: .month, for: firstOfMonth) else { return [] }
-        let weekday = cal.component(.weekday, from: firstOfMonth) // 1=Sun, 2=Mon...7=Sat
-        let leadingBlanks = (weekday + 5) % 7 // Mon=0, Tue=1 ... Sun=6
-        let totalCells = ((leadingBlanks + range.count + 6) / 7) * 7
-        guard let gridStart = cal.date(byAdding: .day, value: -leadingBlanks, to: firstOfMonth) else { return [] }
-        return (0..<totalCells).compactMap { cal.date(byAdding: .day, value: $0, to: gridStart) }
+    private func compactSidebarAgendaCard(_ item: ScheduledMeeting, isPast: Bool) -> some View {
+        let conflicts = conflictsMap[item.id] ?? []
+        let hasConflict = !conflicts.isEmpty && !isPast
+        let isLiveNow = item.startAt <= now && item.endAt >= now
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("\(formatTime(item.startAt)) – \(formatTime(item.endAt))")
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(isLiveNow ? .red : (hasConflict ? .red : Color(hex: "#1E40AF")))
+                Text("(\(item.durationMinutes)p)")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Spacer()
+                if isLiveNow {
+                    Text("LIVE")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.red, in: Capsule())
+                }
+                Label(item.platform.rawValue, systemImage: item.platform.symbolName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(Color(hex: "#1E40AF"))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(hex: "#EFF6FF"), in: Capsule())
+            }
+
+            Text(item.title)
+                .font(.system(size: 13, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                Label(item.calendarName ?? item.source.rawValue, systemImage: item.source.symbolName)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            if !item.attendees.isEmpty {
+                Label(item.attendees, systemImage: "person.2")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+
+            if let urlStr = item.meetingURL, !urlStr.isEmpty {
+                meetingLinkActionRow(urlString: urlStr)
+            }
+
+            if hasConflict, let c = conflicts.first {
+                let slots = MeetingScheduleEngine.suggestFreeSlots(for: item, against: app.scheduledMeetings, now: now, limit: 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Trùng \(c.overlapMinutes)p với \"\(c.otherTitle)\"", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2.bold())
+                        .foregroundColor(.red)
+                    if !slots.isEmpty {
+                        HStack(spacing: 4) {
+                            ForEach(slots) { slot in
+                                Button("Dời: \(slot.label)") {
+                                    var moved = item
+                                    moved.startAt = slot.startAt
+                                    moved.endAt = slot.endAt
+                                    moved.remindedPre = false
+                                    moved.remindedStart = false
+                                    app.upsertScheduledMeeting(moved)
+                                    vm.selectedDay = Calendar.current.startOfDay(for: slot.startAt)
+                                    app.showToast("Đã dời \"\(item.title)\" sang \(slot.label)")
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            }
+
+            if !isPast {
+                Divider()
+                HStack(spacing: 8) {
+                    Picker("", selection: Binding(
+                        get: { item.remindBeforeMinutes },
+                        set: { val in
+                            var copy = item; copy.remindBeforeMinutes = val; copy.remindedPre = false
+                            app.upsertScheduledMeeting(copy)
+                        }
+                    )) {
+                        Text("Tắt nhắc").tag(0)
+                        Text("Nhắc 5p").tag(5)
+                        Text("Nhắc 10p").tag(10)
+                        Text("Nhắc 15p").tag(15)
+                        Text("Nhắc 30p").tag(30)
+                    }
+                    .labelsHidden()
+                    .frame(width: 84)
+                    .controlSize(.mini)
+
+                    Toggle("Tự mở", isOn: Binding(
+                        get: { item.autoOpenAndRecord },
+                        set: { val in
+                            var copy = item; copy.autoOpenAndRecord = val
+                            if !val { copy.attendeeAbsentAutoBrief = false }
+                            app.upsertScheduledMeeting(copy)
+                        }
+                    ))
+                    .font(.caption2)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+
+                    Toggle("Họp thay", isOn: Binding(
+                        get: { item.attendeeAbsentAutoBrief },
+                        set: { val in
+                            var copy = item; copy.attendeeAbsentAutoBrief = val
+                            if val { copy.autoOpenAndRecord = true }
+                            app.upsertScheduledMeeting(copy)
+                        }
+                    ))
+                    .font(.caption2)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        app.joinAndRecordScheduledMeeting(item, absentMode: item.attendeeAbsentAutoBrief)
+                    } label: {
+                        Label("Vào họp & Ghi âm", systemImage: "video.badge.waveform")
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(hex: "#1E40AF"))
+                    .controlSize(.small)
+
+                    if item.source != .appleCalendar {
+                        Button {
+                            Task {
+                                let res = await MeetingScheduleEngine.pushToAppleCalendar(item)
+                                app.showToast(res.message)
+                            }
+                        } label: {
+                            Image(systemName: "calendar.badge.plus").font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Đẩy vào Lịch macOS")
+                    }
+
+                    Button { vm.editingMeeting = item } label: {
+                        Image(systemName: "pencil").font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Sửa lịch họp")
+
+                    Button(role: .destructive) {
+                        app.deleteScheduledMeeting(item.id)
+                        app.showToast("Đã xóa lịch họp \"\(item.title)\"")
+                    } label: {
+                        Image(systemName: "trash").font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Xóa lịch họp")
+                }
+            } else {
+                HStack {
+                    if let linkedID = item.linkedMeetingRecordID {
+                        Button("Mở biên bản") {
+                            app.pendingOpenMeetingID = linkedID
+                            app.openMeetingsScheduleTab = false
+                        }
+                        .controlSize(.mini)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        app.deleteScheduledMeeting(item.id)
+                    } label: {
+                        Label("Xóa", systemImage: "trash").font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
+        .padding(11)
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11)
+                .stroke(hasConflict ? Color.red.opacity(0.55) : (isLiveNow ? Color(hex: "#C9853E").opacity(0.75) : Color.secondary.opacity(0.16)), lineWidth: hasConflict || isLiveNow ? 1.4 : 1)
+        )
+        .opacity(isPast ? 0.72 : 1.0)
     }
 
-    private func formatMonthTitle(_ d: Date) -> String {
-        let cal = Calendar.current
-        return "Tháng \(cal.component(.month, from: d)) / \(cal.component(.year, from: d))"
+    // MARK: - Reusable Clickable Link + 1-Click Copy Button Row
+
+    private func meetingLinkActionRow(urlString: String) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                if let url = URL(string: urlString) {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 10.5))
+                    Text(urlString)
+                        .font(.caption2)
+                        .underline()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundColor(Color(hex: "#1E40AF"))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Bấm để mở link phòng họp trên trình duyệt")
+
+            Spacer(minLength: 4)
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(urlString, forType: .string)
+                app.showToast("Đã sao chép link họp — dán gửi đồng nghiệp ngay!")
+            } label: {
+                Label("Sao chép", systemImage: "doc.on.doc")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(hex: "#1E40AF"))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(hex: "#EFF6FF"), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Sao chép nhanh link họp để gửi cho đồng nghiệp")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(hex: "#1E40AF").opacity(0.2), lineWidth: 0.75))
     }
 
-    private func formatFullDay(_ d: Date) -> String {
-        let f = DateFormatter(); f.dateFormat = "dd/MM/yyyy"; return f.string(from: d)
+    private func legendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label).font(.caption2).foregroundColor(.secondary)
+        }
     }
 
-    // MARK: - Schedule Timeline
+    // MARK: - Conflict Radar Card (List View)
+
+    private var conflictRadarCard: some View {
+        let conflicting = upcomingMeetings.filter { !(conflictsMap[$0.id] ?? []).isEmpty }
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("Cảnh báo xung đột lịch họp (\(conflicting.count) cuộc họp bị trùng giờ)", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.bold())
+                .foregroundColor(.red)
+            ForEach(conflicting.prefix(3)) { m in
+                let confs = conflictsMap[m.id] ?? []
+                let slots = MeetingScheduleEngine.suggestFreeSlots(for: m, against: app.scheduledMeetings, now: now, limit: 2)
+                HStack(spacing: 8) {
+                    Text(formatDayTimeRange(m.startAt, m.endAt))
+                        .font(.caption2.bold().monospaced())
+                        .foregroundColor(.red)
+                    Text(m.title).font(.caption2.bold()).lineLimit(1)
+                    if let first = confs.first {
+                        Text("trùng \(first.overlapMinutes)p với \"\(first.otherTitle)\"")
+                            .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    ForEach(slots) { slot in
+                        Button("Dời: \(slot.label)") {
+                            var moved = m; moved.startAt = slot.startAt; moved.endAt = slot.endAt
+                            moved.remindedPre = false; moved.remindedStart = false
+                            app.upsertScheduledMeeting(moved)
+                            app.showToast("Đã dời \"\(m.title)\" sang \(slot.label)")
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.red.opacity(0.32), lineWidth: 1))
+    }
+
+    // MARK: - List View Timeline
 
     private var scheduleTimelineSection: some View {
         let cal = Calendar.current
@@ -615,7 +988,7 @@ struct MeetingScheduleView: View {
                         .foregroundColor(Color(hex: "#1E40AF").opacity(0.55))
                     Text("Chưa có lịch họp sắp tới")
                         .font(.headline)
-                    Text("Dán đoạn chat mời họp, dán ảnh chụp màn hình (⌘V), đồng bộ Lịch Mac (Google/Outlook) hoặc bấm Quét lịch từ Chat/Email ở trên.")
+                    Text("Dán đoạn chat mời họp, dán ảnh chụp màn hình (⌘V), bấm Đọc Lịch Outlook (đã login) hoặc Đồng bộ Lịch Mac ở trên.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -672,7 +1045,6 @@ struct MeetingScheduleView: View {
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 10) {
-                // Time column
                 VStack(alignment: .leading, spacing: 2) {
                     Text(formatTime(item.startAt))
                         .font(.system(size: 14, weight: .bold, design: .monospaced))
@@ -686,7 +1058,7 @@ struct MeetingScheduleView: View {
                 }
                 .frame(width: 68, alignment: .leading)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text(item.title)
                             .font(.system(size: 13.5, weight: .semibold))
@@ -726,11 +1098,7 @@ struct MeetingScheduleView: View {
                     }
 
                     if let urlStr = item.meetingURL, !urlStr.isEmpty {
-                        Text(urlStr)
-                            .font(.caption2)
-                            .foregroundColor(.blue)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        meetingLinkActionRow(urlString: urlStr)
                     }
 
                     if hasConflict, let c = conflicts.first {
@@ -752,9 +1120,7 @@ struct MeetingScheduleView: View {
                     Picker("Nhắc:", selection: Binding(
                         get: { item.remindBeforeMinutes },
                         set: { val in
-                            var copy = item
-                            copy.remindBeforeMinutes = val
-                            copy.remindedPre = false
+                            var copy = item; copy.remindBeforeMinutes = val; copy.remindedPre = false
                             app.upsertScheduledMeeting(copy)
                         }
                     )) {
@@ -771,8 +1137,7 @@ struct MeetingScheduleView: View {
                     Toggle("Tự mở & ghi âm", isOn: Binding(
                         get: { item.autoOpenAndRecord },
                         set: { val in
-                            var copy = item
-                            copy.autoOpenAndRecord = val
+                            var copy = item; copy.autoOpenAndRecord = val
                             if !val { copy.attendeeAbsentAutoBrief = false }
                             app.upsertScheduledMeeting(copy)
                         }
@@ -780,13 +1145,11 @@ struct MeetingScheduleView: View {
                     .font(.caption2)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
-                    .help("Đến giờ họp tự mở link họp & bật ghi âm GODA MiT")
 
                     Toggle("Họp thay & viết biên bản", isOn: Binding(
                         get: { item.attendeeAbsentAutoBrief },
                         set: { val in
-                            var copy = item
-                            copy.attendeeAbsentAutoBrief = val
+                            var copy = item; copy.attendeeAbsentAutoBrief = val
                             if val { copy.autoOpenAndRecord = true }
                             app.upsertScheduledMeeting(copy)
                         }
@@ -794,7 +1157,6 @@ struct MeetingScheduleView: View {
                     .font(.caption2)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
-                    .help("Chế độ vắng mặt: đến giờ tự mở link, ghi âm âm thanh hệ thống, hết giờ tự dừng, chép lời & AI tự soạn biên bản gửi thông báo (lưu ý: nếu phòng họp yêu cầu duyệt vào phòng, cần có phiên trình duyệt đã login)")
 
                     Spacer()
 
@@ -815,34 +1177,27 @@ struct MeetingScheduleView: View {
                                 app.showToast(res.message)
                             }
                         } label: {
-                            Image(systemName: "calendar.badge.plus")
-                                .font(.caption)
+                            Image(systemName: "calendar.badge.plus").font(.caption)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        .help("Đẩy lịch họp này vào Lịch macOS (đồng bộ sang Google/Outlook Calendar)")
+                        .help("Đẩy vào Lịch macOS")
                     }
 
-                    Button {
-                        vm.editingMeeting = item
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.caption)
+                    Button { vm.editingMeeting = item } label: {
+                        Image(systemName: "pencil").font(.caption)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .help("Chỉnh sửa lịch họp")
 
                     Button(role: .destructive) {
                         app.deleteScheduledMeeting(item.id)
                         app.showToast("Đã xóa lịch họp \"\(item.title)\"")
                     } label: {
-                        Image(systemName: "trash")
-                            .font(.caption)
+                        Image(systemName: "trash").font(.caption)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .help("Xóa lịch họp")
                 }
             } else {
                 HStack {
@@ -873,21 +1228,21 @@ struct MeetingScheduleView: View {
         .opacity(isPast ? 0.72 : 1.0)
     }
 
-    // MARK: - ICS Feed Popover (Outlook & Google Calendar .ics URLs)
+    // MARK: - ICS Feed Popover
 
     private var icsFeedsPopover: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Đồng bộ link ICS (Outlook / Google Calendar)", systemImage: "calendar.badge.clock")
                 .font(.headline)
                 .foregroundColor(GodaTheme.navy)
-            Text("Dán link `.ics` (Outlook Web › Cài đặt › Lịch › Chia sẻ lịch › Xuất bản ICS, hoặc Google Calendar › Địa chỉ bí mật dạng iCal). GODA Chat tự kéo lịch mới mỗi 15 phút.")
+            Text("Dán link `.ics` từ Google Calendar hoặc Outlook (nếu Outlook công ty khóa link public, hãy dùng nút **Đọc Lịch Outlook (đã login)** màu xanh ngay bên cạnh!).")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
             Divider()
 
             HStack(spacing: 6) {
-                TextField("Tên (vd: Outlook Công ty)", text: $vm.newFeedName)
+                TextField("Tên (vd: Google cá nhân)", text: $vm.newFeedName)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 150)
                 TextField("https://...basic.ics hoặc webcal://...", text: $vm.newFeedURL)
@@ -958,7 +1313,7 @@ struct MeetingScheduleView: View {
         .frame(width: 470)
     }
 
-    // MARK: - Actions (Parse Text, Clipboard OCR, Drop Files/.ics)
+    // MARK: - Actions
 
     private func parseTextInput(source: ScheduledMeetingSource) async {
         let txt = vm.quickInputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1098,7 +1453,20 @@ struct MeetingScheduleView: View {
         return handled
     }
 
-    // MARK: - Date Formatting Helpers
+    // MARK: - Date & Calendar Grid Helpers
+
+    private func buildMonthGridDays(for monthDate: Date) -> [Date] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2 // Monday-first Vietnamese calendar
+        let comps = cal.dateComponents([.year, .month], from: monthDate)
+        guard let firstOfMonth = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: firstOfMonth) else { return [] }
+        let weekday = cal.component(.weekday, from: firstOfMonth)
+        let leadingBlanks = (weekday + 5) % 7
+        let totalCells = ((leadingBlanks + range.count + 6) / 7) * 7
+        guard let gridStart = cal.date(byAdding: .day, value: -leadingBlanks, to: firstOfMonth) else { return [] }
+        return (0..<totalCells).compactMap { cal.date(byAdding: .day, value: $0, to: gridStart) }
+    }
 
     private func nextCleanHalfHour() -> Date {
         let now = Date()
@@ -1117,6 +1485,31 @@ struct MeetingScheduleView: View {
         if cal.isDateInToday(d) { return "Hôm nay" }
         if cal.isDateInTomorrow(d) { return "Ngày mai" }
         let f = DateFormatter(); f.dateFormat = "dd/MM"; return f.string(from: d)
+    }
+
+    private func formatMonthTitle(_ d: Date) -> String {
+        let cal = Calendar.current
+        return "Tháng \(cal.component(.month, from: d)), \(cal.component(.year, from: d))"
+    }
+
+    private func formatFullDay(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "dd/MM/yyyy"; return f.string(from: d)
+    }
+
+    private func formatVietnameseWeekday(_ d: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(d) { return "Hôm nay" }
+        if cal.isDateInTomorrow(d) { return "Ngày mai" }
+        let wd = cal.component(.weekday, from: d)
+        switch wd {
+        case 1: return "Chủ Nhật"
+        case 2: return "Thứ Hai"
+        case 3: return "Thứ Ba"
+        case 4: return "Thứ Tư"
+        case 5: return "Thứ Năm"
+        case 6: return "Thứ Sáu"
+        default: return "Thứ Bảy"
+        }
     }
 
     private func formatDayTimeRange(_ start: Date, _ end: Date) -> String {

@@ -690,6 +690,31 @@ enum MeetingScheduleEngine {
         return relDays.contains(where: { lower.contains($0) })
     }
 
+    /// Detects leftover bogus chat-scan records (e.g. Google Meet link-preview boilerplate saved by v1.18.0).
+    static func isLegacyBogusMeeting(_ m: ScheduledMeeting) -> Bool {
+        guard m.source == .chatScan else { return false }
+        let lowTitle = m.title.lowercased()
+        let lowAtt = m.attendees.lowercased()
+        if lowTitle.contains("gọi trong thời gian thực của google")
+            || lowTitle.contains("chia sẻ video, màn hình")
+            || lowTitle.contains("real-time meetings by google")
+            || lowAtt.contains("bạn cùng lớp và khách hàng") {
+            return true
+        }
+        return false
+    }
+
+    /// Extracts Google Meet `ijlm=<epoch_ms>` creation timestamp if present (reveals when an ad-hoc Meet link was actually created!).
+    static func extractMeetURLTimestamp(_ urlString: String?) -> Date? {
+        guard let urlString,
+              let rx = try? NSRegularExpression(pattern: #"[?&]ijlm=(\d{12,14})\b"#),
+              let m = rx.firstMatch(in: urlString, range: NSRange(urlString.startIndex..<urlString.endIndex, in: urlString)),
+              let r = Range(m.range(at: 1), in: urlString),
+              let ms = Double(urlString[r]),
+              ms > 1_600_000_000_000 else { return nil }
+        return Date(timeIntervalSince1970: ms / 1000.0)
+    }
+
     // MARK: - Scan Captured Messages in GODA Chat for Meeting Invites
 
     static func scanMeetingsFromMessages(
@@ -709,10 +734,39 @@ enum MeetingScheduleEngine {
 
             let hasLink = lower.contains("meet.google.com") || lower.contains("teams.microsoft.com") || lower.contains("zoom.us/j") || lower.contains("webex.com")
             let hasCue = cues.contains(where: { lower.contains($0) })
-            // STRICT GUARD: Require an explicit time or scheduled date!
-            // Prevents ad-hoc bare Meet links (e.g. `adhoc=1` + Google preview boilerplate) from fabricating fake "ĐANG DIỄN RA" meetings!
-            guard hasExplicitScheduleTimeOrDate(cleanedText) else { continue }
             guard hasLink || hasCue else { continue }
+
+            let hasExplicitSchedule = hasExplicitScheduleTimeOrDate(cleanedText)
+            if !hasExplicitSchedule {
+                // If a bare chat link has NO explicit date/time:
+                // Use the link's own creation timestamp (`ijlm=...`) or the message's sent timestamp (`capturedAt`).
+                // If it's already in the past (or older than 30 mins), SKIP it completely!
+                guard hasLink else { continue }
+                let linkInfo = extractMeetingLink(from: rawText)
+                let inferredStart = extractMeetURLTimestamp(linkInfo.url) ?? msg.capturedAt
+                let inferredEnd = inferredStart.addingTimeInterval(3600)
+                // Only treat as live meeting if it started within the last 30 mins and is NOT past!
+                guard inferredStart >= referenceDate.addingTimeInterval(-1800), inferredEnd > referenceDate else { continue }
+                let cleanTitle = extractCleanTitle(from: cleanedText, meetingURL: linkInfo.url, platform: linkInfo.platform)
+                var liveMeeting = ScheduledMeeting(
+                    externalUID: "msg:\(msg.id)",
+                    title: cleanTitle,
+                    startAt: inferredStart,
+                    endAt: inferredEnd,
+                    meetingURL: linkInfo.url,
+                    platform: linkInfo.platform,
+                    location: linkInfo.platform.rawValue,
+                    attendees: msg.isMe ? "" : msg.sender,
+                    notes: String(cleanedText.prefix(400)),
+                    source: .chatScan,
+                    calendarName: "\(msg.accountName) • \(msg.threadTitle)",
+                    remindBeforeMinutes: defaultRemindMinutes
+                )
+                if liveMeeting.title.isEmpty { liveMeeting.title = "Cuộc họp \(linkInfo.platform.rawValue)" }
+                let dedup = "\(liveMeeting.title.lowercased())|\(Int(liveMeeting.startAt.timeIntervalSince1970 / 300))"
+                if seenKeys.insert(dedup).inserted { found.append(liveMeeting) }
+                continue
+            }
 
             var parsed = parseInviteRuleBased(
                 text: cleanedText,
@@ -720,8 +774,8 @@ enum MeetingScheduleEngine {
                 source: .chatScan,
                 defaultRemindMinutes: defaultRemindMinutes
             )
-            // Keep only upcoming / today meetings (never resurrect expired past links!)
-            guard parsed.endAt >= referenceDate.addingTimeInterval(-1800) else { continue }
+            // Drop any past meetings (never resurrect expired chats!)
+            guard parsed.endAt > referenceDate else { continue }
             parsed.externalUID = "msg:\(msg.id)"
             parsed.calendarName = "\(msg.accountName) • \(msg.threadTitle)"
             if parsed.attendees.isEmpty && !msg.isMe {

@@ -92,7 +92,10 @@ final class AppState: ObservableObject {
 
         notifications = DatabaseStore.shared.fetchNotifications()
         followUps = DatabaseStore.shared.fetchFollowUps()
-        scheduledMeetings = DatabaseStore.shared.fetchScheduledMeetings()
+        let loadedSched = DatabaseStore.shared.fetchScheduledMeetings()
+        let bogus = loadedSched.filter { MeetingScheduleEngine.isLegacyBogusMeeting($0) }
+        for b in bogus { DatabaseStore.shared.deleteScheduledMeeting(id: b.id) }
+        scheduledMeetings = loadedSched.filter { !MeetingScheduleEngine.isLegacyBogusMeeting($0) }
         NotificationManager.shared.defaultAutoDismissSeconds = config.notificationAutoDismissSeconds
         isLocked = config.enableTouchIDLock
 
@@ -584,6 +587,10 @@ final class AppState: ObservableObject {
     }
 
     func scanChatForScheduledMeetings() -> Int {
+        // Also sweep any leftover bogus chat-scan items saved by earlier versions
+        let staleBogus = scheduledMeetings.filter { MeetingScheduleEngine.isLegacyBogusMeeting($0) }
+        for b in staleBogus { deleteScheduledMeeting(b.id) }
+
         let recent = DatabaseStore.shared.fetchRecentMessages(limit: 400)
         let detected = MeetingScheduleEngine.scanMeetingsFromMessages(
             recent,
