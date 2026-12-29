@@ -24,6 +24,12 @@ final class MeetingsViewModel: ObservableObject {
     @Published var speakerSuggestStatus: String = ""
     @Published var showMetaAndAIConfig: Bool = false
     @Published var showHybridNotes: Bool = true
+    @Published var showAttachmentsBar: Bool = true
+    @Published var isDropTargeted: Bool = false
+    @Published var isImportingAttachment: Bool = false
+    @Published var showAddLinkPopover: Bool = false
+    @Published var linkURLInput: String = ""
+    @Published var previewAttachment: MeetingAttachment? = nil
 
     func reload() {
         meetings = DatabaseStore.shared.fetchMeetings()
@@ -85,6 +91,7 @@ final class MeetingsViewModel: ObservableObject {
     }
 
     func confirmDelete(_ m: MeetingRecord) {
+        MeetingAttachmentManager.deleteAllFiles(for: m.id)
         DatabaseStore.shared.deleteMeeting(id: m.id)
         if selectedMeetingID == m.id { selectedMeetingID = nil }
         if recordingMeetingID == m.id { recordingMeetingID = nil }
@@ -490,6 +497,38 @@ struct MeetingsView: View {
             default:
                 docsEditorTab
             }
+        }
+        .overlay {
+            if vm.isDropTargeted {
+                ZStack {
+                    Color(hex: "#1E40AF").opacity(0.08)
+                    VStack(spacing: 10) {
+                        Image(systemName: "arrow.down.doc.fill")
+                            .font(.system(size: 38, weight: .semibold))
+                            .foregroundColor(Color(hex: "#1E40AF"))
+                        Text("Thả Slide, Docs, PDF, Sheet, Ảnh hoặc Link vào đây")
+                            .font(.headline)
+                            .foregroundColor(GodaTheme.navy)
+                        Text("AI sẽ đọc nội dung & đối chiếu với transcript khi viết biên bản (tự dọn sau \(app.config.meetingAttachmentRetentionDays) ngày nếu không bấm Giữ lại)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 5]))
+                            .foregroundColor(Color(hex: "#C9853E"))
+                    )
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $vm.isDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
+        .sheet(item: $vm.previewAttachment) { att in
+            attachmentPreviewSheet(att)
         }
     }
 
@@ -985,6 +1024,11 @@ struct MeetingsView: View {
 
                 Divider()
 
+                // Meeting Context Attachments Strip (Slides, Docs, PDF, Sheet, Image OCR, Web/Google Links)
+                meetingAttachmentsBar
+
+                Divider()
+
                 let displaySegments = buildDisplaySegments()
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -1451,8 +1495,11 @@ struct MeetingsView: View {
         if recorder.isRecording {
             d.transcript = recorder.formattedTranscript()
         }
-        guard !d.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            app.showToast("Chưa có transcript — hãy ghi âm hoặc dán nội dung họp trước")
+        let hasTranscript = !d.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasNotes = !d.userNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAttachments = !d.attachments.isEmpty
+        guard hasTranscript || hasNotes || hasAttachments else {
+            app.showToast("Chưa có transcript hoặc tài liệu — hãy ghi âm, dán nội dung hoặc kéo thả slide/docs trước")
             return
         }
         vm.isGenerating = true
@@ -1465,7 +1512,416 @@ struct MeetingsView: View {
         vm.draft = d
         vm.saveDraft()
         vm.activeTab = 2 // Jump to Docs editor once generated!
-        app.showToast("Đã soạn biên bản xong (\(res.engineUsed))")
+        let attSuffix = d.attachments.isEmpty ? "" : " • đối chiếu \(d.attachments.count) tài liệu"
+        app.showToast("Đã soạn biên bản xong (\(res.engineUsed)\(attSuffix))")
+    }
+
+    // MARK: - Meeting Context Attachments UI & Drag-and-Drop Handlers
+
+    private var meetingAttachmentsBar: some View {
+        let items = vm.draft?.attachments ?? []
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        vm.showAttachmentsBar.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "paperclip.circle.fill")
+                            .font(.caption.bold())
+                            .foregroundColor(Color(hex: "#1E40AF"))
+                        Text("Tài liệu & Link ngữ cảnh\(items.isEmpty ? "" : " (\(items.count))")")
+                            .font(.caption.bold())
+                            .foregroundColor(.primary)
+                        if vm.isImportingAttachment {
+                            ProgressView().scaleEffect(0.5).frame(width: 12, height: 12)
+                        }
+                        Image(systemName: vm.showAttachmentsBar ? "chevron.up" : "chevron.down")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    pickAttachmentFiles()
+                } label: {
+                    Label("Thêm file", systemImage: "doc.badge.plus")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(vm.isImportingAttachment)
+
+                Button {
+                    vm.linkURLInput = ""
+                    vm.showAddLinkPopover = true
+                } label: {
+                    Label("Thêm link", systemImage: "link.badge.plus")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(vm.isImportingAttachment)
+                .popover(isPresented: $vm.showAddLinkPopover) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Thêm link tài liệu / slide / web").font(.headline)
+                        Text("Hỗ trợ Google Docs, Google Slides, Google Sheets công khai và trang web — AI sẽ tự đọc văn bản để đối chiếu.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextField("https://docs.google.com/... hoặc link web", text: $vm.linkURLInput)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                let raw = vm.linkURLInput
+                                vm.showAddLinkPopover = false
+                                Task { await addLinkAttachment(raw) }
+                            }
+                        HStack {
+                            Spacer()
+                            Button("Hủy") { vm.showAddLinkPopover = false }
+                                .controlSize(.small)
+                            Button("Thêm & đọc") {
+                                let raw = vm.linkURLInput
+                                vm.showAddLinkPopover = false
+                                Task { await addLinkAttachment(raw) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(hex: "#1E40AF"))
+                            .controlSize(.small)
+                            .disabled(vm.linkURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 360)
+                }
+            }
+
+            if vm.showAttachmentsBar {
+                if items.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.and.arrow.down.on.square")
+                            .font(.caption)
+                            .foregroundColor(Color(hex: "#1E40AF").opacity(0.75))
+                        Text("Kéo thả Slide (.pptx, .pdf), Docs (.docx, .txt), Bảng tính (.xlsx), Ảnh hoặc Link vào đây để AI đối chiếu thuật ngữ & số liệu (tự xóa sau \(app.config.meetingAttachmentRetentionDays) ngày nếu không bấm Giữ lại).")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(hex: "#EFF6FF").opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .foregroundColor(Color(hex: "#1E40AF").opacity(0.32))
+                    )
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(items) { att in
+                                attachmentChipCard(att)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color(hex: "#EFF6FF").opacity(0.35))
+    }
+
+    private func attachmentChipCard(_ att: MeetingAttachment) -> some View {
+        let daysLeft = att.daysRemaining()
+        let tint: Color = {
+            switch att.kind {
+            case .slide: return Color(hex: "#C9853E")
+            case .document: return Color(hex: "#1E40AF")
+            case .sheet: return Color(hex: "#0F766E")
+            case .image: return Color(hex: "#7C3AED")
+            case .link: return Color(hex: "#0284C7")
+            case .other: return .secondary
+            }
+        }()
+
+        return HStack(spacing: 7) {
+            Image(systemName: att.kind.symbolName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(tint)
+                .frame(width: 22, height: 22)
+                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(att.name)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: 170, alignment: .leading)
+                HStack(spacing: 5) {
+                    if !att.extractionNote.isEmpty {
+                        Text(att.extractionNote)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    if att.keepForever {
+                        Label("Đã giữ", systemImage: "pin.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.green)
+                    } else if let d = daysLeft {
+                        Text(d == 0 ? "Sắp xóa" : "Còn \(d) ngày")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(d <= 2 ? .orange : .secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 4) {
+                Button {
+                    togglePinAttachment(att.id)
+                } label: {
+                    Image(systemName: att.keepForever ? "pin.slash.fill" : "pin")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(att.keepForever ? .green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(att.keepForever ? "Bỏ giữ (tự xóa sau \(app.config.meetingAttachmentRetentionDays) ngày)" : "Giữ lại vĩnh viễn (không tự xóa sau \(app.config.meetingAttachmentRetentionDays) ngày)")
+
+                Button {
+                    vm.previewAttachment = att
+                } label: {
+                    Image(systemName: "eye")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(hex: "#1E40AF"))
+                }
+                .buttonStyle(.plain)
+                .help("Xem nội dung AI đã đọc & mở tệp/link gốc")
+
+                Button {
+                    removeAttachment(att)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+                .help("Xóa tài liệu này khỏi cuộc họp")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(att.keepForever ? Color.green.opacity(0.45) : tint.opacity(0.24), lineWidth: 1)
+        )
+    }
+
+    private func attachmentPreviewSheet(_ att: MeetingAttachment) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: att.kind.symbolName)
+                    .font(.title3)
+                    .foregroundColor(Color(hex: "#1E40AF"))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(att.name).font(.headline).lineLimit(1)
+                    HStack(spacing: 8) {
+                        Text(att.kind.rawValue).font(.caption2.bold()).foregroundColor(Color(hex: "#1E40AF"))
+                        if att.fileSizeBytes > 0 {
+                            Text(MeetingAttachmentManager.formattedByteSize(att.fileSizeBytes)).font(.caption2).foregroundColor(.secondary)
+                        }
+                        if !att.extractionNote.isEmpty {
+                            Text(att.extractionNote).font(.caption2).foregroundColor(.secondary)
+                        }
+                        if att.keepForever {
+                            Label("Giữ vĩnh viễn", systemImage: "pin.fill").font(.caption2.bold()).foregroundColor(.green)
+                        } else if let d = att.daysRemaining() {
+                            Text("Tự xóa sau \(d) ngày").font(.caption2).foregroundColor(d <= 2 ? .orange : .secondary)
+                        }
+                    }
+                }
+                Spacer()
+                Button(att.keepForever ? "Bỏ giữ" : "Giữ lại") {
+                    togglePinAttachment(att.id)
+                    if let updated = vm.draft?.attachments.first(where: { $0.id == att.id }) {
+                        vm.previewAttachment = updated
+                    }
+                }
+                .controlSize(.small)
+
+                if let localPath = att.localFilePath, FileManager.default.fileExists(atPath: localPath) {
+                    Button("Mở tệp") {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: localPath))
+                    }
+                    .controlSize(.small)
+                } else if let src = att.sourceURL, let url = URL(string: src), src.lowercased().hasPrefix("http") {
+                    Button("Mở link") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Divider()
+
+            Text("Nội dung văn bản AI đã trích xuất để đối chiếu khi viết biên bản:")
+                .font(.caption.bold())
+                .foregroundColor(.secondary)
+
+            ScrollView {
+                Text(att.extractedText.isEmpty ? "(Chưa có văn bản trích xuất — AI vẫn tham chiếu tiêu đề & đường dẫn của tài liệu này.)" : att.extractedText)
+                    .font(.system(size: 12.5))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
+
+            HStack {
+                Spacer()
+                Button("Đóng") { vm.previewAttachment = nil }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(hex: "#1E40AF"))
+                    .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 620, height: 460)
+    }
+
+    private func pickAttachmentFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [
+            .pdf, .plainText, .rtf, .image, .spreadsheet, .presentation, .data,
+            UTType(filenameExtension: "pptx") ?? .data,
+            UTType(filenameExtension: "docx") ?? .data,
+            UTType(filenameExtension: "xlsx") ?? .data,
+            UTType(filenameExtension: "md") ?? .plainText,
+            UTType(filenameExtension: "csv") ?? .commaSeparatedText,
+        ]
+        panel.begin { resp in
+            guard resp == .OK, !panel.urls.isEmpty else { return }
+            Task { await addFileAttachments(panel.urls) }
+        }
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        var handled = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                handled = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL? = {
+                        if let u = item as? URL { return u }
+                        if let d = item as? Data { return URL(dataRepresentation: d, relativeTo: nil) }
+                        if let s = item as? String { return URL(string: s) }
+                        return nil
+                    }()
+                    guard let fileURL = url, fileURL.isFileURL else { return }
+                    Task { @MainActor in
+                        await self.addFileAttachments([fileURL])
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                handled = true
+                provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+                    let urlStr: String? = {
+                        if let u = item as? URL { return u.absoluteString }
+                        if let d = item as? Data { return String(data: d, encoding: .utf8) }
+                        if let s = item as? String { return s }
+                        return nil
+                    }()
+                    guard let urlStr, !urlStr.isEmpty else { return }
+                    Task { @MainActor in
+                        if let u = URL(string: urlStr), u.isFileURL {
+                            await self.addFileAttachments([u])
+                        } else {
+                            await self.addLinkAttachment(urlStr)
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                handled = true
+                provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                    let raw: String? = {
+                        if let s = item as? String { return s }
+                        if let d = item as? Data { return String(data: d, encoding: .utf8) }
+                        return nil
+                    }()
+                    guard let txt = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          txt.lowercased().hasPrefix("http://") || txt.lowercased().hasPrefix("https://") else { return }
+                    Task { @MainActor in
+                        await self.addLinkAttachment(txt)
+                    }
+                }
+            }
+        }
+        return handled
+    }
+
+    private func addFileAttachments(_ urls: [URL]) async {
+        guard let meetingID = vm.draft?.id else { return }
+        vm.isImportingAttachment = true
+        defer { vm.isImportingAttachment = false }
+        let days = app.config.meetingAttachmentRetentionDays
+        var added = 0
+        for url in urls {
+            let att = await MeetingAttachmentManager.importFile(from: url, for: meetingID, retentionDays: days)
+            _ = vm.updateMeeting(id: meetingID) { rec in
+                rec.attachments.append(att)
+            }
+            added += 1
+        }
+        if added > 0 {
+            vm.showAttachmentsBar = true
+            app.showToast("Đã thêm \(added) tài liệu ngữ cảnh (tự dọn sau \(days) ngày nếu không bấm Giữ lại)")
+        }
+    }
+
+    private func addLinkAttachment(_ rawURL: String) async {
+        guard let meetingID = vm.draft?.id else { return }
+        vm.isImportingAttachment = true
+        defer { vm.isImportingAttachment = false }
+        let days = app.config.meetingAttachmentRetentionDays
+        guard let att = await MeetingAttachmentManager.importLink(rawURL, retentionDays: days) else {
+            app.showToast("Đường dẫn không hợp lệ — hãy nhập link bắt đầu bằng https://")
+            return
+        }
+        _ = vm.updateMeeting(id: meetingID) { rec in
+            rec.attachments.append(att)
+        }
+        vm.showAttachmentsBar = true
+        app.showToast("Đã thêm link \"\(att.name)\" để AI đối chiếu")
+    }
+
+    private func togglePinAttachment(_ attachmentID: UUID) {
+        guard let meetingID = vm.draft?.id else { return }
+        let days = app.config.meetingAttachmentRetentionDays
+        var pinnedNow = false
+        _ = vm.updateMeeting(id: meetingID) { rec in
+            if let idx = rec.attachments.firstIndex(where: { $0.id == attachmentID }) {
+                rec.attachments[idx] = MeetingAttachmentManager.toggleKeepForever(rec.attachments[idx], retentionDays: days)
+                pinnedNow = rec.attachments[idx].keepForever
+            }
+        }
+        app.showToast(pinnedNow ? "Đã ghim giữ lại vĩnh viễn (không tự xóa)" : "Đã bỏ giữ — tự xóa sau \(days) ngày")
+    }
+
+    private func removeAttachment(_ att: MeetingAttachment) {
+        guard let meetingID = vm.draft?.id else { return }
+        MeetingAttachmentManager.deleteAttachmentFiles(att)
+        _ = vm.updateMeeting(id: meetingID) { rec in
+            rec.attachments.removeAll(where: { $0.id == att.id })
+        }
+        app.showToast("Đã xóa tài liệu \"\(att.name)\"")
     }
 
     private func importAndTranscribeAudio() {

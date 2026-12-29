@@ -581,6 +581,37 @@ struct SettingsView: View {
                     Toggle("Tự gộp biên bản GODA MiT vào phân tích tổng hợp của GODA AI", isOn: $app.config.aiSettings.includeMeetingsInGodaAI)
                         .font(.caption)
                         .onChange(of: app.config.aiSettings.includeMeetingsInGodaAI) { _, _ in app.saveConfig() }
+
+                    Divider()
+
+                    HStack(spacing: 10) {
+                        Text("Lưu file tài liệu/slide đính kèm cuộc họp:")
+                            .font(.caption.bold())
+                        Picker("", selection: $app.config.meetingAttachmentRetentionDays) {
+                            Text("3 ngày").tag(3)
+                            Text("7 ngày (Mặc định)").tag(7)
+                            Text("14 ngày").tag(14)
+                            Text("30 ngày").tag(30)
+                        }
+                        .labelsHidden()
+                        .frame(width: 150)
+                        .controlSize(.small)
+                        .onChange(of: app.config.meetingAttachmentRetentionDays) { _, _ in app.saveConfig() }
+                        Spacer()
+                        Button("Dọn file hết hạn") {
+                            let res = app.purgeExpiredMeetingAttachments()
+                            if res.removedCount > 0 {
+                                app.showToast("Đã dọn \(res.removedCount) tài liệu quá hạn (\(MeetingAttachmentManager.formattedByteSize(res.freedBytes)))")
+                            } else {
+                                app.showToast("Không có tài liệu cuộc họp nào quá hạn")
+                            }
+                        }
+                        .controlSize(.mini)
+                    }
+                    let usedBytes = MeetingAttachmentManager.totalManagedStorageBytes()
+                    Text("Tệp đính kèm lưu cục bộ tại máy (\(MeetingAttachmentManager.formattedByteSize(usedBytes))) và tự động xóa sau \(app.config.meetingAttachmentRetentionDays) ngày nếu bạn không bấm \"Giữ lại\".")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
                 .padding(8)
             }

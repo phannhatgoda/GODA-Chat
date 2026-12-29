@@ -483,6 +483,49 @@ struct MeetingActionItem: Identifiable, Codable, Hashable {
     var isDone: Bool = false
 }
 
+enum MeetingAttachmentKind: String, Codable, CaseIterable, Identifiable {
+    case slide = "Slide"
+    case document = "Tài liệu"
+    case sheet = "Bảng tính"
+    case image = "Hình ảnh"
+    case link = "Liên kết"
+    case other = "Tệp khác"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .slide: return "rectangle.stack.fill"
+        case .document: return "doc.text.fill"
+        case .sheet: return "tablecells.fill"
+        case .image: return "photo.fill"
+        case .link: return "link"
+        case .other: return "paperclip"
+        }
+    }
+}
+
+struct MeetingAttachment: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var kind: MeetingAttachmentKind
+    var name: String
+    var sourceURL: String? = nil
+    var localFilePath: String? = nil
+    var fileSizeBytes: Int64 = 0
+    var extractedText: String = ""
+    var extractionNote: String = ""
+    var addedAt: Date = Date()
+    var expiresAt: Date? = nil
+    var keepForever: Bool = false
+
+    func daysRemaining(from now: Date = Date()) -> Int? {
+        guard !keepForever, let exp = expiresAt else { return nil }
+        let secs = exp.timeIntervalSince(now)
+        if secs <= 0 { return 0 }
+        return max(1, Int(ceil(secs / 86_400.0)))
+    }
+}
+
 struct MeetingRecord: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var title: String
@@ -497,6 +540,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var durationSeconds: Double = 0
     var transcript: String = ""
     var userNotes: String = "" // Hybrid Notes (Granola-style rough bullets prioritized by AI)
+    var attachments: [MeetingAttachment] = [] // Slides, Docs, PDFs, Sheets, Images (OCR), Links (auto-cleaned after 7d unless pinned)
     var minutesMarkdown: String = ""
     var actionItems: [MeetingActionItem] = []
     var updatedAt: Date = Date()
@@ -515,6 +559,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         durationSeconds: Double = 0,
         transcript: String = "",
         userNotes: String = "",
+        attachments: [MeetingAttachment] = [],
         minutesMarkdown: String = "",
         actionItems: [MeetingActionItem] = [],
         updatedAt: Date = Date()
@@ -532,6 +577,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.durationSeconds = durationSeconds
         self.transcript = transcript
         self.userNotes = userNotes
+        self.attachments = attachments
         self.minutesMarkdown = minutesMarkdown
         self.actionItems = actionItems
         self.updatedAt = updatedAt
@@ -560,6 +606,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         durationSeconds = (try? c.decode(Double.self, forKey: .durationSeconds)) ?? 0
         transcript = (try? c.decode(String.self, forKey: .transcript)) ?? ""
         userNotes = (try? c.decode(String.self, forKey: .userNotes)) ?? ""
+        attachments = (try? c.decode([MeetingAttachment].self, forKey: .attachments)) ?? []
         minutesMarkdown = (try? c.decode(String.self, forKey: .minutesMarkdown)) ?? ""
         actionItems = (try? c.decode([MeetingActionItem].self, forKey: .actionItems)) ?? []
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()
@@ -626,6 +673,7 @@ struct AppConfig: Codable {
     var enableLocalMCP: Bool = false
     var localMCPPort: Int = 48123
     var hasCompletedOnboarding: Bool = false
+    var meetingAttachmentRetentionDays: Int = 7 // Auto-prune unpinned meeting files after 7 days!
 
     // Resilient decoding so v1.0 config.json upgrades seamlessly to v1.1+
     init(
@@ -697,6 +745,7 @@ struct AppConfig: Codable {
         enableLocalMCP = (try? c.decode(Bool.self, forKey: .enableLocalMCP)) ?? false
         localMCPPort = (try? c.decode(Int.self, forKey: .localMCPPort)) ?? 48123
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
+        meetingAttachmentRetentionDays = (try? c.decode(Int.self, forKey: .meetingAttachmentRetentionDays)) ?? 7
     }
 }
 

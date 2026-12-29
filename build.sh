@@ -148,6 +148,8 @@ swiftc \
   -framework AuthenticationServices \
   -framework EventKit \
   -framework Network \
+  -framework PDFKit \
+  -framework Vision \
   -lsqlite3 \
   "${EXTRA_FRAMEWORKS[@]}" \
   "$ROOT_DIR"/Sources/*.swift \

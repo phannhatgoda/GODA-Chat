@@ -914,6 +914,8 @@ enum AIEngine {
         }
         let glossaryTerms = MeetingRecorder.parseGlossaryTerms(settings.godaMitGlossary)
         let glossaryHint = glossaryTerms.isEmpty ? "" : "\nDanh sách tên riêng / nhân sự gợi ý (giữ đúng chính tả): \(glossaryTerms.joined(separator: ", "))."
+        let attSnippet = MeetingAttachmentManager.buildAIContextBlock(for: meeting.attachments, maxTotalChars: 2500)
+        let attUserPrefix = attSnippet.isEmpty ? "" : "Tài liệu/Slide đính kèm (có thể chứa tên nhân sự / người trình bày):\n\(attSnippet)\n\n"
 
         let systemPrompt = """
         Bạn là chuyên gia phân tích transcript cuộc họp tiếng Việt.
@@ -921,12 +923,12 @@ enum AIEngine {
         \(cleanLabels.joined(separator: ", "))\(glossaryHint)
 
         Quy tắc chặt chẽ:
-        - CHỈ đoán khi có bằng chứng rõ trong transcript. Nếu không chắc, BỎ QUA nhãn đó (KHÔNG bịa tên).
+        - CHỈ đoán khi có bằng chứng rõ trong transcript (có thể đối chiếu tên chính tả từ slide/tài liệu đính kèm). Nếu không chắc, BỎ QUA nhãn đó (KHÔNG bịa tên).
         - Không gán cùng một tên cho 2 nhãn khác nhau trừ khi thực sự rõ ràng.
         - Trả về DUY NHẤT JSON hợp lệ:
         {"suggestions":[{"label":"Speaker 1","name":"Anh Nhật","confidence":"high|medium|low","evidence":"00:12 - câu trích ngắn làm bằng chứng"}]}
         """
-        let userPrompt = "Transcript:\n\(excerpt)"
+        let userPrompt = "\(attUserPrefix)Transcript:\n\(excerpt)"
 
         var rawText: String?
         var engineUsed = ""
@@ -1025,12 +1027,14 @@ enum AIEngine {
         let isoFmt = DateFormatter()
         isoFmt.dateFormat = "yyyy-MM-dd"
         let isoMeetingDate = isoFmt.string(from: meeting.meetingDate)
+        let attachmentNames = meeting.attachments.map { "[\($0.kind.rawValue)] \($0.name)" }
+        let attachmentHeaderLine = attachmentNames.isEmpty ? "" : "\n- **Tài liệu / Link đính kèm:** \(attachmentNames.joined(separator: "; "))"
         let headerMeta = """
         - **Tiêu đề:** \(meeting.title)
         - **Thời gian:** \(dateFmt.string(from: meeting.meetingDate))
         - **Địa điểm / Kênh:** \(meeting.location)
         - **Người tham dự:** \(meeting.attendees.isEmpty ? "(chưa ghi nhận)" : meeting.attendees)
-        - **Mẫu biên bản:** \(meeting.template.rawValue)
+        - **Mẫu biên bản:** \(meeting.template.rawValue)\(attachmentHeaderLine)
         """
 
         let glossaryTerms = MeetingRecorder.parseGlossaryTerms(settings.godaMitGlossary)
@@ -1043,14 +1047,29 @@ enum AIEngine {
             ? ""
             : "\nGhi chú tay nhanh của người dùng (ƯU TIÊN CAO NHẤT — dùng làm khung trọng tâm & mở rộng bằng số liệu/chi tiết từ transcript):\n\(String(userNotesTrimmed.prefix(4000)))\n"
 
+        let attachmentsContext = MeetingAttachmentManager.buildAIContextBlock(for: meeting.attachments, maxTotalChars: 12_000)
+        let attachmentsBlock = attachmentsContext.isEmpty
+            ? ""
+            : "\n\nTài liệu / Slide / Link đính kèm cuộc họp (ĐỌC KỸ ĐỂ HIỂU NGỮ CẢNH, THUẬT NGỮ, SỐ LIỆU VÀ ĐỐI CHIẾU VỚI TRANSCRIPT):\n\(attachmentsContext)\n"
+
         let memoryBlock = WorkIntelligenceEngine.buildMemoryContextPrompt(from: DatabaseStore.shared.loadWorkMemory())
         let memorySection = memoryBlock.isEmpty ? "" : "\n\(memoryBlock)\n"
+
+        let crossRefRule = attachmentsContext.isEmpty
+            ? ""
+            : """
+        \nĐỐI CHIẾU TÀI LIỆU / SLIDE / LINK ĐÍNH KÈM (QUAN TRỌNG):
+        - Đọc toàn bộ tài liệu đính kèm (slide, docs, bảng tính, ảnh OCR, link) để nắm ĐÚNG tên dự án, thuật ngữ chuyên ngành, tên nhân sự, hạng mục và con số gốc — dùng để sửa các từ nhận dạng giọng nói nghe nhầm trong transcript.
+        - So sánh đối chiếu giữa nội dung đề xuất trên tài liệu/slide với những gì mọi người THỰC SỰ thảo luận, góp ý, sửa đổi hoặc chốt trong transcript.
+        - Nếu cuộc họp điều chỉnh con số, hạng mục, tiến độ hoặc chưa chốt so với tài liệu gốc, hãy nêu rõ sự chênh lệch/điều chỉnh đó trong `discussions`, `decisions` hoặc `risks`.
+        - KHÔNG biến toàn bộ nội dung trên slide thành quyết định đã chốt nếu transcript không xác nhận đã thống nhất.
+        """
 
         let systemPrompt = """
         Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & Granola).
         Ngày diễn ra cuộc họp là **\(isoMeetingDate)** (\(dateFmt.string(from: meeting.meetingDate))).
-        Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối\(userNotesTrimmed.isEmpty ? "" : " VÀ kết hợp chặt chẽ với ghi chú tay nhanh của người dùng") để soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
-        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "tích kịch" -> "ticket", "cấp quân bẩn quyền" -> "cấp phân quyền / bản quyền", "2 không 17" / "2.027" -> "2027").\(glossaryNote)\(memorySection)
+        Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối\(userNotesTrimmed.isEmpty ? "" : " VÀ kết hợp chặt chẽ với ghi chú tay nhanh của người dùng")\(attachmentsContext.isEmpty ? "" : " VÀ đối chiếu đầy đủ với tài liệu/slide/link đính kèm") để soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
+        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "tích kịch" -> "ticket", "cấp quân bẩn quyền" -> "cấp phân quyền / bản quyền", "2 không 17" / "2.027" -> "2027").\(glossaryNote)\(crossRefRule)\(memorySection)
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
@@ -1065,12 +1084,12 @@ enum AIEngine {
           "nextSteps": ["Bước tiếp theo cụ thể nếu có"]
         }
         QUY TẮC NGHIÊM NGẶT:
-        - CHỈ dùng thông tin thực sự có trong transcript\(userNotesTrimmed.isEmpty ? "" : " và ghi chú tay"), TUYỆT ĐỐI KHÔNG tự bịa thêm đầu việc hay chi tiết không được nhắc tới.
+        - CHỈ dùng thông tin thực sự có trong transcript\(userNotesTrimmed.isEmpty ? "" : ", ghi chú tay")\(attachmentsContext.isEmpty ? "" : " và tài liệu đính kèm"), TUYỆT ĐỐI KHÔNG tự bịa thêm đầu việc hay chi tiết không có căn cứ.
         - TUYỆT ĐỐI KHÔNG đặt `dueDate` trước ngày họp (\(isoMeetingDate)). Nếu cuộc họp không nói rõ ngày hạn của một đầu việc cụ thể thì ĐỂ `dueDate: null` (không tự đoán ngày!).
         - Viết tiếng Việt chuẩn, súc tích, chuyên nghiệp.
         """
 
-        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\n\nTranscript:\n\(String(cleanTranscript.prefix(20000)))"
+        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\(attachmentsBlock)\n\nTranscript:\n\(String(cleanTranscript.prefix(20000)))"
 
         var rawText: String?
         var engineUsed = "Offline Rule-Based (100% Local)"

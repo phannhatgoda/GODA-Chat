@@ -95,6 +95,7 @@ final class AppState: ObservableObject {
         startMeetingDetector()
         _ = LicenseManager.shared
         DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
+        _ = purgeExpiredMeetingAttachments()
         if config.enableLocalMCP {
             LocalMCPServer.shared.start(port: config.localMCPPort)
         }
@@ -434,12 +435,31 @@ final class AppState: ObservableObject {
 
     private var lastAutoWakeDayKey: String = ""
     private var lastAutoSleepDayKey: String = ""
+    private var lastAttachmentPurgeAt: Date = Date()
+
+    @discardableResult
+    func purgeExpiredMeetingAttachments(now: Date = Date()) -> (removedCount: Int, freedBytes: Int64) {
+        let all = DatabaseStore.shared.fetchMeetings()
+        let res = MeetingAttachmentManager.purgeExpiredAttachments(in: all, now: now)
+        if !res.changedIDs.isEmpty {
+            let changedSet = Set(res.changedIDs)
+            for m in res.updatedMeetings where changedSet.contains(m.id) {
+                DatabaseStore.shared.saveMeeting(m)
+            }
+            meetingsRevision += 1
+        }
+        lastAttachmentPurgeAt = now
+        return (res.removedCount, res.freedBytes)
+    }
 
     private func startTimers() {
         sleepTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.checkSleepWakeSchedule()
+                if Date().timeIntervalSince(self.lastAttachmentPurgeAt) >= 6 * 3600 {
+                    _ = self.purgeExpiredMeetingAttachments()
+                }
                 let activeID = self.activeAccount?.id
                 self.pool.checkAutoSleep(
                     activeAccountID: activeID,
