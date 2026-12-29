@@ -97,6 +97,13 @@ final class DatabaseStore {
                     updated_at REAL NOT NULL,
                     payload_json TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS scheduled_meetings (
+                    id TEXT PRIMARY KEY,
+                    start_at REAL NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_scheduled_meetings_start ON scheduled_meetings(start_at ASC);
             """)
         }
     }
@@ -634,6 +641,66 @@ final class DatabaseStore {
                 return decoded
             }
             return WorkMemoryProfile()
+        }
+    }
+
+    // MARK: - GODA MiT Scheduled Meetings
+
+    func saveScheduledMeeting(_ item: ScheduledMeeting) {
+        saveScheduledMeetings([item])
+    }
+
+    func saveScheduledMeetings(_ items: [ScheduledMeeting]) {
+        guard !items.isEmpty else { return }
+        queue.sync {
+            guard let db else { return }
+            let sql = "INSERT OR REPLACE INTO scheduled_meetings (id, start_at, payload_json) VALUES (?, ?, ?);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            exec("BEGIN TRANSACTION;")
+            for item in items {
+                guard let data = try? JSONEncoder().encode(item),
+                      let json = String(data: data, encoding: .utf8) else { continue }
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, item.id.uuidString, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(stmt, 2, item.startAt.timeIntervalSince1970)
+                sqlite3_bind_text(stmt, 3, json, -1, SQLITE_TRANSIENT)
+                sqlite3_step(stmt)
+            }
+            exec("COMMIT;")
+        }
+    }
+
+    func fetchScheduledMeetings(limit: Int = 200) -> [ScheduledMeeting] {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = "SELECT payload_json FROM scheduled_meetings ORDER BY start_at ASC LIMIT ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(limit))
+            var out: [ScheduledMeeting] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let json = colString(stmt, 0),
+                   let decoded = try? JSONDecoder().decode(ScheduledMeeting.self, from: Data(json.utf8)) {
+                    out.append(decoded)
+                }
+            }
+            return out
+        }
+    }
+
+    func deleteScheduledMeeting(id: UUID) {
+        queue.sync {
+            guard let db else { return }
+            let sql = "DELETE FROM scheduled_meetings WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
         }
     }
 

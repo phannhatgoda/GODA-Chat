@@ -691,6 +691,9 @@ struct AppConfig: Codable {
     var hasCompletedOnboarding: Bool = false
     var meetingAttachmentRetentionDays: Int = 7 // Auto-prune unpinned meeting files after 7 days!
     var meetingAudioRetentionDays: Int = 7 // Auto-prune unpinned meeting .wav recordings after 7 days (0 = never)!
+    var calendarFeeds: [CalendarFeedSource] = [] // Outlook / Google Calendar .ics subscription URLs
+    var enableAppleCalendarSync: Bool = false // Native macOS EventKit sync (Google/Outlook/iCloud calendars)
+    var defaultMeetingRemindMinutes: Int = 5
 
     // Resilient decoding so v1.0 config.json upgrades seamlessly to v1.1+
     init(
@@ -764,6 +767,99 @@ struct AppConfig: Codable {
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         meetingAttachmentRetentionDays = (try? c.decode(Int.self, forKey: .meetingAttachmentRetentionDays)) ?? 7
         meetingAudioRetentionDays = (try? c.decode(Int.self, forKey: .meetingAudioRetentionDays)) ?? 7
+        calendarFeeds = (try? c.decode([CalendarFeedSource].self, forKey: .calendarFeeds)) ?? []
+        enableAppleCalendarSync = (try? c.decode(Bool.self, forKey: .enableAppleCalendarSync)) ?? false
+        defaultMeetingRemindMinutes = (try? c.decode(Int.self, forKey: .defaultMeetingRemindMinutes)) ?? 5
+    }
+}
+
+// MARK: - GODA MiT Smart Meeting Scheduler & Calendar Sync Models
+
+enum ScheduledMeetingSource: String, Codable, CaseIterable, Identifiable {
+    case manual = "Chat / Nhập tay"
+    case screenshot = "Ảnh chụp màn hình"
+    case chatScan = "Quét từ Chat/Email"
+    case appleCalendar = "Lịch macOS"
+    case icsFeed = "Lịch ICS (Outlook/Google)"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .manual: return "text.badge.plus"
+        case .screenshot: return "camera.viewfinder"
+        case .chatScan: return "bubble.left.and.text.bubble.right"
+        case .appleCalendar: return "calendar"
+        case .icsFeed: return "calendar.badge.clock"
+        }
+    }
+}
+
+enum MeetingPlatform: String, Codable, CaseIterable, Identifiable {
+    case googleMeet = "Google Meet"
+    case msTeams = "Microsoft Teams"
+    case zoom = "Zoom"
+    case zalo = "Zalo Call"
+    case fptChat = "FPT / OnMeeting"
+    case inPerson = "Họp trực tiếp"
+    case other = "Trực tuyến"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .googleMeet: return "video.fill"
+        case .msTeams: return "person.3.fill"
+        case .zoom: return "video.circle.fill"
+        case .zalo: return "phone.bubble.left.fill"
+        case .fptChat: return "building.2.fill"
+        case .inPerson: return "person.2.fill"
+        case .other: return "globe"
+        }
+    }
+}
+
+enum ScheduledMeetingStatus: String, Codable, CaseIterable {
+    case upcoming
+    case inProgress
+    case completed
+    case skipped
+}
+
+struct CalendarFeedSource: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var icsURL: String
+    var enabled: Bool = true
+    var lastSyncedAt: Date? = nil
+}
+
+struct ScheduledMeeting: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var externalUID: String? = nil
+    var title: String
+    var startAt: Date
+    var endAt: Date
+    var meetingURL: String? = nil
+    var platform: MeetingPlatform = .other
+    var location: String = ""
+    var attendees: String = ""
+    var notes: String = ""
+    var source: ScheduledMeetingSource = .manual
+    var calendarName: String? = nil
+    var remindBeforeMinutes: Int = 5
+    var autoOpenAndRecord: Bool = false
+    var attendeeAbsentAutoBrief: Bool = false
+    var status: ScheduledMeetingStatus = .upcoming
+    var remindedPre: Bool = false
+    var remindedStart: Bool = false
+    var autoStarted: Bool = false
+    var linkedMeetingRecordID: UUID? = nil
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+
+    var durationMinutes: Int {
+        max(15, Int(round(endAt.timeIntervalSince(startAt) / 60.0)))
     }
 }
 

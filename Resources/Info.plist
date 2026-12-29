@@ -46,6 +46,10 @@
     <string>GODA Chat lưu file tải về từ các dịch vụ chat và email vào thư mục Tải về.</string>
     <key>NSRemindersFullAccessUsageDescription</key>
     <string>GODA Chat cần quyền Lời nhắc để đẩy đầu việc từ GODA AI và biên bản họp GODA MiT thẳng vào ứng dụng Lời nhắc (Apple Reminders).</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>GODA Chat cần quyền Lịch để đồng bộ lịch họp Google/Outlook trên máy Mac, phát hiện trùng lịch và nhắc họp tự động trong GODA MiT.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>GODA Chat cần quyền Lịch để đồng bộ lịch họp Google/Outlook trên máy Mac, phát hiện trùng lịch, nhắc họp và đẩy lịch họp mới vào Lịch hệ thống.</string>
     <key>NSUserNotificationAlertStyle</key>
     <string>banner</string>
     <key>NSAppTransportSecurity</key>

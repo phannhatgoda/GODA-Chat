@@ -36,6 +36,10 @@ final class AppState: ObservableObject {
     @Published var showTriageSheet: Bool = false
     @Published var showOnboardingSheet: Bool = false
     @Published var followUps: [FollowUpItem] = []
+    @Published var scheduledMeetings: [ScheduledMeeting] = []
+    @Published var activeUpcomingBanner: ScheduledMeeting? = nil
+    @Published var isSyncingCalendars: Bool = false
+    @Published var openMeetingsScheduleTab: Bool = false
     @Published var toastMessage: String?
 
     let pool = WebViewPool()
@@ -47,6 +51,10 @@ final class AppState: ObservableObject {
     private var scheduleTimer: Timer?
     private var autoCaptureTimer: Timer?
     private var badgePollTimer: Timer?
+    private var meetingReminderTimer: Timer?
+    private var lastCalendarSyncAt: Date = .distantPast
+    private var activeAutoBriefMeetingID: UUID? = nil
+    private var activeAutoBriefEndAt: Date? = nil
     private var lastDirectNotifyAt: [UUID: Date] = [:]
 
     init() {
@@ -84,6 +92,7 @@ final class AppState: ObservableObject {
 
         notifications = DatabaseStore.shared.fetchNotifications()
         followUps = DatabaseStore.shared.fetchFollowUps()
+        scheduledMeetings = DatabaseStore.shared.fetchScheduledMeetings()
         NotificationManager.shared.defaultAutoDismissSeconds = config.notificationAutoDismissSeconds
         isLocked = config.enableTouchIDLock
 
@@ -384,6 +393,11 @@ final class AppState: ObservableObject {
     func stopActiveMeetingRecording(autoStopped: Bool = false) {
         guard meetingRecorder.isRecording else { return }
         let targetID = activeRecordingMeetingID
+        let shouldAutoBrief = (targetID != nil && targetID == activeAutoBriefMeetingID)
+        if shouldAutoBrief {
+            activeAutoBriefMeetingID = nil
+            activeAutoBriefEndAt = nil
+        }
         let res = meetingRecorder.stopRecording()
         meetingDetector.notifyRecordingStopped()
         activeRecordingMeetingID = nil
@@ -401,6 +415,13 @@ final class AppState: ObservableObject {
             DatabaseStore.shared.saveMeeting(rec)
             savedRecord = rec
             meetingsRevision += 1
+        }
+
+        // Mark any linked scheduled meeting completed
+        if let targetID, let sIdx = scheduledMeetings.firstIndex(where: { $0.linkedMeetingRecordID == targetID }) {
+            scheduledMeetings[sIdx].status = .completed
+            scheduledMeetings[sIdx].updatedAt = Date()
+            DatabaseStore.shared.saveScheduledMeeting(scheduledMeetings[sIdx])
         }
 
         showToast(autoStopped
@@ -427,6 +448,7 @@ final class AppState: ObservableObject {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
                         self.showToast("Đã tách đa người nói họp trực tiếp (chung mic) — bấm 'Gán tên' hoặc 'AI Viết biên bản'!")
                     }
+                    if shouldAutoBrief { await self.autoGenerateReportAfterMeeting(meetingID: targetID) }
                 }
             } else if sttMode == .deepgramDiarize && !KeychainStore.load(.deepgramAPIKey).isEmpty {
                 Task { [weak self] in
@@ -440,6 +462,7 @@ final class AppState: ObservableObject {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
                         self.showToast("Đã tách đa người nói — bấm 'Gán tên' để đặt tên thật!")
                     }
+                    if shouldAutoBrief { await self.autoGenerateReportAfterMeeting(meetingID: targetID) }
                 }
             } else if !KeychainStore.load(.groqAPIKey).isEmpty {
                 Task { [weak self] in
@@ -452,7 +475,251 @@ final class AppState: ObservableObject {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
                         self.showToast("Đã tinh chỉnh transcript chuẩn 2 kênh (Bạn & Người bên kia)!")
                     }
+                    if shouldAutoBrief { await self.autoGenerateReportAfterMeeting(meetingID: targetID) }
                 }
+            } else if shouldAutoBrief {
+                Task { [weak self] in
+                    await self?.autoGenerateReportAfterMeeting(meetingID: targetID)
+                }
+            }
+        } else if shouldAutoBrief, let targetID {
+            Task { [weak self] in
+                await self?.autoGenerateReportAfterMeeting(meetingID: targetID)
+            }
+        }
+    }
+
+    private func autoGenerateReportAfterMeeting(meetingID: UUID) async {
+        guard var rec = DatabaseStore.shared.fetchMeetings().first(where: { $0.id == meetingID }),
+              !rec.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let res = await AIEngine.generateMeetingMinutes(meeting: rec, settings: config.aiSettings)
+        rec.minutesMarkdown = res.markdown
+        rec.actionItems = res.actionItems
+        rec.engineUsed = res.engineUsed
+        rec.updatedAt = Date()
+        DatabaseStore.shared.saveMeeting(rec)
+        meetingsRevision += 1
+        NotificationManager.shared.postBriefingNotification(
+            title: "GODA MiT đã soạn xong biên bản họp thay",
+            body: "\(rec.title) — bấm mở GODA MiT để xem & gửi biên bản báo cáo."
+        )
+        showToast("Đã tự động viết xong biên bản báo cáo: \(rec.title)")
+    }
+
+    // MARK: - GODA MiT Smart Meeting Scheduler, Calendar Sync & Auto-Join/Record
+
+    var upcomingScheduledMeetingsCount: Int {
+        let now = Date()
+        return scheduledMeetings.filter { $0.status == .upcoming && $0.endAt >= now }.count
+    }
+
+    var scheduledConflictsMap: [UUID: [MeetingScheduleEngine.ScheduleConflict]] {
+        MeetingScheduleEngine.detectConflicts(in: scheduledMeetings)
+    }
+
+    func upsertScheduledMeeting(_ item: ScheduledMeeting) {
+        var copy = item
+        copy.updatedAt = Date()
+        if let idx = scheduledMeetings.firstIndex(where: { $0.id == copy.id }) {
+            scheduledMeetings[idx] = copy
+        } else {
+            scheduledMeetings.append(copy)
+        }
+        scheduledMeetings.sort { $0.startAt < $1.startAt }
+        DatabaseStore.shared.saveScheduledMeeting(copy)
+    }
+
+    func deleteScheduledMeeting(_ id: UUID) {
+        if activeUpcomingBanner?.id == id { activeUpcomingBanner = nil }
+        scheduledMeetings.removeAll(where: { $0.id == id })
+        DatabaseStore.shared.deleteScheduledMeeting(id: id)
+    }
+
+    func syncAllCalendars(includeApple: Bool? = nil, silent: Bool = false) async {
+        guard !isSyncingCalendars else { return }
+        isSyncingCalendars = true
+        defer { isSyncingCalendars = false; lastCalendarSyncAt = Date() }
+
+        var incoming: [ScheduledMeeting] = []
+        var notes: [String] = []
+        let remindMins = config.defaultMeetingRemindMinutes
+
+        let shouldSyncApple = includeApple ?? config.enableAppleCalendarSync
+        if shouldSyncApple {
+            let ekRes = await MeetingScheduleEngine.syncAppleCalendars(daysAhead: 14, defaultRemindMinutes: remindMins)
+            if let err = ekRes.error {
+                if !silent { notes.append(err) }
+            } else {
+                incoming.append(contentsOf: ekRes.meetings)
+                notes.append("Lịch Mac (\(ekRes.calendarCount) lịch): \(ekRes.meetings.count) cuộc họp")
+            }
+        }
+
+        var updatedFeeds = config.calendarFeeds
+        var feedsChanged = false
+        for idx in updatedFeeds.indices where updatedFeeds[idx].enabled {
+            let res = await MeetingScheduleEngine.syncICSFeed(updatedFeeds[idx], daysAhead: 14, defaultRemindMinutes: remindMins)
+            if let err = res.error {
+                if !silent { notes.append("\(updatedFeeds[idx].name): \(err)") }
+            } else {
+                incoming.append(contentsOf: res.meetings)
+                updatedFeeds[idx].lastSyncedAt = Date()
+                feedsChanged = true
+                notes.append("\(updatedFeeds[idx].name): \(res.meetings.count) cuộc họp")
+            }
+        }
+        if feedsChanged {
+            config.calendarFeeds = updatedFeeds
+            saveConfig()
+        }
+
+        if !incoming.isEmpty {
+            let merged = MeetingScheduleEngine.mergeSyncedMeetings(existing: scheduledMeetings, incoming: incoming)
+            scheduledMeetings = merged
+            DatabaseStore.shared.saveScheduledMeetings(merged)
+        }
+        if !silent {
+            showToast(notes.isEmpty ? "Chưa bật Lịch Mac hoặc link ICS nào" : "Đã đồng bộ: " + notes.joined(separator: " • "))
+        }
+    }
+
+    func scanChatForScheduledMeetings() -> Int {
+        let recent = DatabaseStore.shared.fetchRecentMessages(limit: 400)
+        let detected = MeetingScheduleEngine.scanMeetingsFromMessages(
+            recent,
+            referenceDate: Date(),
+            defaultRemindMinutes: config.defaultMeetingRemindMinutes
+        )
+        guard !detected.isEmpty else {
+            showToast("Không tìm thấy lời mời họp sắp tới trong tin nhắn/email gần đây")
+            return 0
+        }
+        let beforeCount = scheduledMeetings.count
+        let merged = MeetingScheduleEngine.mergeSyncedMeetings(existing: scheduledMeetings, incoming: detected)
+        scheduledMeetings = merged
+        DatabaseStore.shared.saveScheduledMeetings(merged)
+        let added = max(0, merged.count - beforeCount)
+        showToast(added > 0 ? "Đã tự quét & thêm \(added) lịch họp từ Chat/Email!" : "Các lịch họp từ Chat/Email đều đã có trong danh sách")
+        return added
+    }
+
+    func joinAndRecordScheduledMeeting(_ item: ScheduledMeeting, absentMode: Bool = false) {
+        activeUpcomingBanner = nil
+        if let urlStr = item.meetingURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = URL(string: urlStr),
+           (url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https") {
+            NSWorkspace.shared.open(url)
+        }
+
+        let defaultAI = config.aiSettings.godaMitDefaultAIMode
+        let rec = MeetingRecord(
+            title: item.title,
+            meetingDate: Date(),
+            location: item.location.isEmpty ? item.platform.rawValue : item.location,
+            attendees: item.attendees,
+            aiMode: defaultAI,
+            allowCloudAI: defaultAI.isCloud,
+            userNotes: item.notes
+        )
+        DatabaseStore.shared.saveMeeting(rec)
+
+        var updated = item
+        updated.status = .inProgress
+        updated.autoStarted = true
+        updated.remindedStart = true
+        updated.linkedMeetingRecordID = rec.id
+        upsertScheduledMeeting(updated)
+
+        pendingOpenMeetingID = rec.id
+        openMeetingsScheduleTab = false
+        activeScreen = .meetings
+        meetingsRevision += 1
+
+        if !meetingRecorder.isRecording {
+            activeRecordingMeetingID = rec.id
+            lastSegmentsMeetingID = rec.id
+            if absentMode {
+                activeAutoBriefMeetingID = rec.id
+                activeAutoBriefEndAt = max(item.endAt.addingTimeInterval(60), Date().addingTimeInterval(180))
+            }
+            meetingRecorder.startRecording(enableLiveSpeech: true, allowCloud: rec.allowCloudAI)
+            meetingDetector.notifyRecordingStarted(fromCall: item.meetingURL != nil)
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
+            win.makeKeyAndOrderFront(nil)
+        }
+        showToast(absentMode
+                  ? "Chế độ họp thay: đã mở link & bắt đầu ghi âm — sẽ tự viết biên bản khi hết giờ!"
+                  : "Đã mở cuộc họp \"\(item.title)\" & bật ghi âm GODA MiT!")
+    }
+
+    func checkScheduledMeetingsDue(now: Date = Date()) {
+        // 1) Auto-stop & generate report when absent-mode scheduled meeting reaches its end time
+        if let endDeadline = activeAutoBriefEndAt,
+           let targetID = activeAutoBriefMeetingID,
+           meetingRecorder.isRecording,
+           activeRecordingMeetingID == targetID,
+           now >= endDeadline {
+            stopActiveMeetingRecording(autoStopped: true)
+        }
+
+        // 2) Check pre-meeting reminders & auto-start triggers
+        let conflicts = scheduledConflictsMap
+        var changed = false
+        for idx in scheduledMeetings.indices {
+            var m = scheduledMeetings[idx]
+            guard m.status == .upcoming else { continue }
+
+            // Mark stale past meetings (>20m past end) automatically as skipped/past so they don't linger
+            if now > m.endAt.addingTimeInterval(1200) {
+                continue
+            }
+
+            let secsUntilStart = m.startAt.timeIntervalSince(now)
+            let preWindow = Double(max(0, m.remindBeforeMinutes) * 60)
+
+            // Pre-meeting reminder (e.g. 5 minutes before)
+            if m.remindBeforeMinutes > 0 && !m.remindedPre && secsUntilStart <= preWindow && secsUntilStart > 30 {
+                m.remindedPre = true
+                changed = true
+                scheduledMeetings[idx] = m
+                DatabaseStore.shared.saveScheduledMeeting(m)
+                activeUpcomingBanner = m
+                let minsLeft = max(1, Int(ceil(secsUntilStart / 60.0)))
+                let conflictHint = (conflicts[m.id]?.isEmpty == false) ? " ⚠️ Trùng lịch!" : ""
+                NotificationManager.shared.postBriefingNotification(
+                    title: "Sắp họp sau \(minsLeft) phút: \(m.title)\(conflictHint)",
+                    body: "\(m.platform.rawValue)\(m.attendees.isEmpty ? "" : " • \(m.attendees)") — mở GODA Chat để vào họp & ghi âm 1 chạm."
+                )
+            }
+
+            // Start time trigger (`T - 30s` .. `T + 3m`)
+            if secsUntilStart <= 30 && secsUntilStart >= -180 {
+                if (m.autoOpenAndRecord || m.attendeeAbsentAutoBrief) && !m.autoStarted {
+                    joinAndRecordScheduledMeeting(m, absentMode: m.attendeeAbsentAutoBrief)
+                    return
+                } else if !m.remindedStart {
+                    m.remindedStart = true
+                    changed = true
+                    scheduledMeetings[idx] = m
+                    DatabaseStore.shared.saveScheduledMeeting(m)
+                    activeUpcomingBanner = m
+                    NotificationManager.shared.postBriefingNotification(
+                        title: "Đến giờ họp: \(m.title)",
+                        body: "Bấm 'Vào họp & Ghi âm ngay' trên thanh nhắc của GODA Chat."
+                    )
+                }
+            }
+        }
+        if changed { objectWillChange.send() }
+
+        // 3) Periodic silent calendar sync every 15 minutes
+        let hasCalendarSync = config.enableAppleCalendarSync || config.calendarFeeds.contains(where: { $0.enabled })
+        if hasCalendarSync && now.timeIntervalSince(lastCalendarSyncAt) >= 900 {
+            Task { [weak self] in
+                await self?.syncAllCalendars(silent: true)
             }
         }
     }
@@ -570,6 +837,15 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 self?.pool.pollAwakeBadges()
             }
+        }
+
+        meetingReminderTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkScheduledMeetingsDue()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.checkScheduledMeetingsDue()
         }
     }
 

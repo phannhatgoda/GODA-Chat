@@ -120,6 +120,7 @@ struct MeetingsView: View {
                         .foregroundColor(Color(hex: "#C9853E"))
                     Spacer()
                     Button {
+                        app.openMeetingsScheduleTab = false
                         vm.createNew(defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
                     } label: {
                         Label("Mới", systemImage: "plus")
@@ -128,7 +129,47 @@ struct MeetingsView: View {
                     .tint(Color(hex: "#C9853E"))
                     .controlSize(.small)
                 }
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+
+                // Mode Switcher: Biên bản vs Lịch họp (Smart Scheduler)
+                HStack(spacing: 6) {
+                    Button {
+                        app.openMeetingsScheduleTab = false
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text.fill").font(.caption2)
+                            Text("Biên bản (\(vm.meetings.count))").font(.caption2.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(!app.openMeetingsScheduleTab ? Color(hex: "#C9853E") : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                        .foregroundColor(!app.openMeetingsScheduleTab ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    let upCount = app.upcomingScheduledMeetingsCount
+                    let hasConf = !app.scheduledConflictsMap.isEmpty
+                    Button {
+                        app.openMeetingsScheduleTab = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "calendar.badge.clock").font(.caption2)
+                            Text("Lịch họp\(upCount > 0 ? " (\(upCount))" : "")").font(.caption2.bold())
+                            if hasConf {
+                                Circle().fill(Color.red).frame(width: 6, height: 6)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(app.openMeetingsScheduleTab ? Color(hex: "#1E40AF") : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                        .foregroundColor(app.openMeetingsScheduleTab ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
 
                 Divider()
 
@@ -144,6 +185,7 @@ struct MeetingsView: View {
                             ForEach(vm.meetings) { m in
                                 HStack(spacing: 6) {
                                     Button {
+                                        app.openMeetingsScheduleTab = false
                                         vm.selectedMeetingID = m.id
                                         vm.draft = m
                                     } label: {
@@ -200,7 +242,9 @@ struct MeetingsView: View {
 
             Divider()
 
-            if vm.draft != nil {
+            if app.openMeetingsScheduleTab {
+                MeetingScheduleView()
+            } else if vm.draft != nil {
                 meetingWorkspace
             } else {
                 VStack(spacing: 14) {

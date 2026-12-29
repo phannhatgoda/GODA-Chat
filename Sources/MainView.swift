@@ -176,6 +176,47 @@ struct MainView: View {
                             .background(GodaTheme.goldTint)
                             .overlay(Rectangle().frame(height: 1).foregroundColor(GodaTheme.gold), alignment: .bottom)
                         }
+                        if let upcoming = app.activeUpcomingBanner {
+                            let minsLeft = max(0, Int(ceil(upcoming.startAt.timeIntervalSinceNow / 60.0)))
+                            let hasConflict = !(app.scheduledConflictsMap[upcoming.id] ?? []).isEmpty
+                            HStack(spacing: 10) {
+                                Image(systemName: "calendar.badge.clock")
+                                    .foregroundColor(Color(hex: "#1E40AF"))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(minsLeft == 0
+                                         ? "Đến giờ họp: **\(upcoming.title)** (\(upcoming.platform.rawValue))"
+                                         : "Sắp họp sau \(minsLeft) phút: **\(upcoming.title)** (\(upcoming.platform.rawValue))")
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(GodaTheme.navy)
+                                        .lineLimit(1)
+                                    if hasConflict {
+                                        Text("⚠️ Cảnh báo trùng lịch với cuộc họp khác — bấm 'Mở lịch' để xem khung giờ trống")
+                                            .font(.caption2.bold())
+                                            .foregroundColor(.red)
+                                    }
+                                }
+                                Spacer()
+                                Button("Vào họp & Ghi âm ngay") {
+                                    app.joinAndRecordScheduledMeeting(upcoming)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color(hex: "#1E40AF"))
+                                .controlSize(.small)
+                                Button("Mở lịch") {
+                                    app.openMeetingsScheduleTab = true
+                                    app.activeScreen = .meetings
+                                }
+                                .controlSize(.small)
+                                Button("Đóng") {
+                                    app.activeUpcomingBanner = nil
+                                }
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color(hex: "#EFF6FF"))
+                            .overlay(Rectangle().frame(height: 1).foregroundColor(Color(hex: "#1E40AF").opacity(0.35)), alignment: .bottom)
+                        }
                         if app.config.showAddressBar, let acc = app.activeAccount {
                             addressBar(for: acc)
                         }
