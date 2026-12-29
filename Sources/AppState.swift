@@ -96,6 +96,7 @@ final class AppState: ObservableObject {
         _ = LicenseManager.shared
         DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
         _ = purgeExpiredMeetingAttachments()
+        _ = purgeExpiredMeetingAudio()
         if config.enableLocalMCP {
             LocalMCPServer.shared.start(port: config.localMCPPort)
         }
@@ -452,13 +453,38 @@ final class AppState: ObservableObject {
         return (res.removedCount, res.freedBytes)
     }
 
+    @discardableResult
+    func purgeExpiredMeetingAudio(now: Date = Date()) -> (expiredMeetings: Int, deletedFiles: Int, freedBytes: Int64) {
+        let all = DatabaseStore.shared.fetchMeetings()
+        let res = MeetingAudioStorage.purgeExpiredAndOrphanRecordings(
+            in: all,
+            retentionDays: config.meetingAudioRetentionDays,
+            now: now
+        )
+        if !res.changedIDs.isEmpty {
+            let changedSet = Set(res.changedIDs)
+            for m in res.updatedMeetings where changedSet.contains(m.id) {
+                DatabaseStore.shared.saveMeeting(m)
+            }
+            meetingsRevision += 1
+        }
+        return (res.expiredMeetingsCount, res.deletedFilesCount, res.freedBytes)
+    }
+
+    @discardableResult
+    func purgeAllExpiredMeetingStorage(now: Date = Date()) -> (deletedFiles: Int, freedBytes: Int64) {
+        let att = purgeExpiredMeetingAttachments(now: now)
+        let aud = purgeExpiredMeetingAudio(now: now)
+        return (att.removedCount + aud.deletedFiles, att.freedBytes + aud.freedBytes)
+    }
+
     private func startTimers() {
         sleepTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.checkSleepWakeSchedule()
                 if Date().timeIntervalSince(self.lastAttachmentPurgeAt) >= 6 * 3600 {
-                    _ = self.purgeExpiredMeetingAttachments()
+                    _ = self.purgeAllExpiredMeetingStorage()
                 }
                 let activeID = self.activeAccount?.id
                 self.pool.checkAutoSleep(

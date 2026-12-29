@@ -537,6 +537,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var allowCloudAI: Bool = false // Local-first by default!
     var engineUsed: String = ""
     var audioFilePath: String?
+    var keepAudioForever: Bool = false // Pin audio to prevent automatic deletion after retention period
     var durationSeconds: Double = 0
     var transcript: String = ""
     var userNotes: String = "" // Hybrid Notes (Granola-style rough bullets prioritized by AI)
@@ -556,6 +557,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         allowCloudAI: Bool = false,
         engineUsed: String = "",
         audioFilePath: String? = nil,
+        keepAudioForever: Bool = false,
         durationSeconds: Double = 0,
         transcript: String = "",
         userNotes: String = "",
@@ -574,6 +576,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.allowCloudAI = allowCloudAI
         self.engineUsed = engineUsed
         self.audioFilePath = audioFilePath
+        self.keepAudioForever = keepAudioForever
         self.durationSeconds = durationSeconds
         self.transcript = transcript
         self.userNotes = userNotes
@@ -591,6 +594,18 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         return hasAudio || hasTranscript || hasMinutes
     }
 
+    /// Returns remaining days before local `.wav` audio is auto-pruned (nil when pinned, retention disabled, or no audio).
+    func audioDaysRemaining(retentionDays: Int, now: Date = Date()) -> Int? {
+        guard !keepAudioForever, retentionDays > 0,
+              let path = audioFilePath, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let exp = Calendar.current.date(byAdding: .day, value: retentionDays, to: meetingDate) else {
+            return nil
+        }
+        let secs = exp.timeIntervalSince(now)
+        if secs <= 0 { return 0 }
+        return max(1, Int(ceil(secs / 86_400.0)))
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
@@ -603,6 +618,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         allowCloudAI = (try? c.decode(Bool.self, forKey: .allowCloudAI)) ?? false
         engineUsed = (try? c.decode(String.self, forKey: .engineUsed)) ?? ""
         audioFilePath = try? c.decode(String?.self, forKey: .audioFilePath)
+        keepAudioForever = (try? c.decode(Bool.self, forKey: .keepAudioForever)) ?? false
         durationSeconds = (try? c.decode(Double.self, forKey: .durationSeconds)) ?? 0
         transcript = (try? c.decode(String.self, forKey: .transcript)) ?? ""
         userNotes = (try? c.decode(String.self, forKey: .userNotes)) ?? ""
@@ -674,6 +690,7 @@ struct AppConfig: Codable {
     var localMCPPort: Int = 48123
     var hasCompletedOnboarding: Bool = false
     var meetingAttachmentRetentionDays: Int = 7 // Auto-prune unpinned meeting files after 7 days!
+    var meetingAudioRetentionDays: Int = 7 // Auto-prune unpinned meeting .wav recordings after 7 days (0 = never)!
 
     // Resilient decoding so v1.0 config.json upgrades seamlessly to v1.1+
     init(
@@ -746,6 +763,7 @@ struct AppConfig: Codable {
         localMCPPort = (try? c.decode(Int.self, forKey: .localMCPPort)) ?? 48123
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         meetingAttachmentRetentionDays = (try? c.decode(Int.self, forKey: .meetingAttachmentRetentionDays)) ?? 7
+        meetingAudioRetentionDays = (try? c.decode(Int.self, forKey: .meetingAudioRetentionDays)) ?? 7
     }
 }
 

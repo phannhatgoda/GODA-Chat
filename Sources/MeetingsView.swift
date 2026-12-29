@@ -30,6 +30,7 @@ final class MeetingsViewModel: ObservableObject {
     @Published var showAddLinkPopover: Bool = false
     @Published var linkURLInput: String = ""
     @Published var previewAttachment: MeetingAttachment? = nil
+    @Published var showStoragePopover: Bool = false
 
     func reload() {
         meetings = DatabaseStore.shared.fetchMeetings()
@@ -90,19 +91,23 @@ final class MeetingsViewModel: ObservableObject {
         return target
     }
 
-    func confirmDelete(_ m: MeetingRecord) {
+    @discardableResult
+    func confirmDelete(_ m: MeetingRecord) -> (deletedAudioFiles: Int, freedBytes: Int64) {
+        let audioRes = MeetingAudioStorage.deleteAudioFiles(for: m)
         MeetingAttachmentManager.deleteAllFiles(for: m.id)
         DatabaseStore.shared.deleteMeeting(id: m.id)
         if selectedMeetingID == m.id { selectedMeetingID = nil }
         if recordingMeetingID == m.id { recordingMeetingID = nil }
         deleteCandidate = nil
         reload()
+        return (audioRes.deletedFiles, audioRes.freedBytes)
     }
 }
 
 struct MeetingsView: View {
     @EnvironmentObject var app: AppState
     @StateObject private var vm = MeetingsViewModel()
+    @StateObject private var audioPlayer = MeetingAudioPlayer()
     @ObservedObject private var recorder = MeetingRecorder.shared
 
     var body: some View {
@@ -270,8 +275,17 @@ struct MeetingsView: View {
         }
         .onChange(of: recorder.isRecording) { _, recording in
             if recording {
+                audioPlayer.stop()
                 app.meetingDetector.dismissBanner()
             }
+        }
+        .onChange(of: vm.selectedMeetingID) { _, newID in
+            if audioPlayer.loadedMeetingID != newID {
+                audioPlayer.stop()
+            }
+        }
+        .onDisappear {
+            audioPlayer.stop()
         }
         .alert("Xóa biên bản cuộc họp?", isPresented: Binding(
             get: { vm.deleteCandidate != nil },
@@ -281,6 +295,9 @@ struct MeetingsView: View {
             Button("Xóa", role: .destructive) {
                 if let c = vm.deleteCandidate {
                     let name = c.title
+                    if audioPlayer.loadedMeetingID == c.id {
+                        audioPlayer.stop()
+                    }
                     if (vm.recordingMeetingID == c.id || app.activeRecordingMeetingID == c.id) && recorder.isRecording {
                         _ = recorder.stopRecording()
                         app.meetingDetector.notifyRecordingStopped()
@@ -288,12 +305,16 @@ struct MeetingsView: View {
                         app.activeRecordingMeetingID = nil
                         vm.recordingMeetingID = nil
                     }
-                    vm.confirmDelete(c)
-                    app.showToast("Đã xóa biên bản \"\(name)\"")
+                    let audioRes = vm.confirmDelete(c)
+                    if audioRes.deletedAudioFiles > 0 {
+                        app.showToast("Đã xóa \"\(name)\" cùng \(audioRes.deletedAudioFiles) file ghi âm (\(MeetingAttachmentManager.formattedByteSize(audioRes.freedBytes)))")
+                    } else {
+                        app.showToast("Đã xóa biên bản \"\(name)\"")
+                    }
                 }
             }
         } message: {
-            Text("Biên bản \"\(vm.deleteCandidate?.title ?? "")\" sẽ bị xóa khỏi máy.")
+            Text("Biên bản, file ghi âm (.wav) và tài liệu đính kèm của \"\(vm.deleteCandidate?.title ?? "")\" sẽ bị xóa hoàn toàn khỏi máy.")
         }
     }
 
@@ -307,6 +328,26 @@ struct MeetingsView: View {
                         .textFieldStyle(.plain)
                         .lineLimit(1)
                     Spacer(minLength: 8)
+
+                    Button {
+                        vm.showStoragePopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "internaldrive")
+                                .font(.caption2)
+                                .foregroundColor(Color(hex: "#C9853E"))
+                            Text("Lưu trữ")
+                                .font(.caption2.bold())
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.1), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cấu hình tự dọn file ghi âm (.wav) & tài liệu đính kèm")
+                    .popover(isPresented: $vm.showStoragePopover) {
+                        meetingStoragePopover
+                    }
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -834,6 +875,14 @@ struct MeetingsView: View {
                     .padding(16)
                     .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
                     .overlay(RoundedRectangle(cornerRadius: 14).stroke(recorder.isRecording ? Color.red.opacity(0.35) : Color.secondary.opacity(0.16)))
+
+                    // Built-in Mixed Audio Player (listen directly to mixed / mic / speaker recording!)
+                    if !recorder.isRecording,
+                       let draft = vm.draft,
+                       let audioPath = draft.audioFilePath,
+                       FileManager.default.fileExists(atPath: audioPath) {
+                        meetingAudioPlayerCard(meeting: draft, mainPath: audioPath)
+                    }
 
                     // Import Audio & STT Card
                     GroupBox("Chép lời từ file ghi âm (STT)") {
@@ -1922,6 +1971,292 @@ struct MeetingsView: View {
             rec.attachments.removeAll(where: { $0.id == att.id })
         }
         app.showToast("Đã xóa tài liệu \"\(att.name)\"")
+    }
+
+    // MARK: - Built-in Mixed Audio Player & Meet Storage Retention Popover
+
+    private func meetingAudioPlayerCard(meeting: MeetingRecord, mainPath: String) -> some View {
+        let channels = MeetingAudioPlayer.availableChannels(for: mainPath)
+        let isLoadedForThis = audioPlayer.loadedMeetingID == meeting.id
+        let shownDuration = isLoadedForThis && audioPlayer.duration > 0 ? audioPlayer.duration : max(0, meeting.durationSeconds)
+        let shownCurrent = isLoadedForThis ? audioPlayer.currentTime : 0
+        let daysLeft = meeting.audioDaysRemaining(retentionDays: app.config.meetingAudioRetentionDays)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("Nghe lại bản ghi âm", systemImage: "headphones.circle.fill")
+                    .font(.caption.bold())
+                    .foregroundColor(GodaTheme.navy)
+                Spacer()
+                if meeting.keepAudioForever {
+                    Label("Đã giữ audio", systemImage: "pin.fill")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.green)
+                } else if let d = daysLeft {
+                    Text(d == 0 ? "Audio sắp xóa" : "Audio còn \(d) ngày")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(d <= 2 ? .orange : .secondary)
+                } else if app.config.meetingAudioRetentionDays == 0 {
+                    Text("Lưu không giới hạn")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    audioPlayer.togglePlay(meetingID: meeting.id, mainPath: mainPath)
+                } label: {
+                    Image(systemName: (isLoadedForThis && audioPlayer.isPlaying) ? "pause.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            LinearGradient(colors: [Color(hex: "#1E40AF"), Color(hex: "#C9853E")], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .help((isLoadedForThis && audioPlayer.isPlaying) ? "Tạm dừng" : "Phát bản ghi đã mix")
+
+                Button {
+                    if !isLoadedForThis {
+                        audioPlayer.prepareIfNeeded(meetingID: meeting.id, mainPath: mainPath)
+                    }
+                    audioPlayer.skip(by: -10)
+                } label: {
+                    Image(systemName: "gobackward.10")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Lùi 10 giây")
+
+                VStack(spacing: 2) {
+                    Slider(
+                        value: Binding(
+                            get: { shownCurrent },
+                            set: { newVal in
+                                if !isLoadedForThis {
+                                    audioPlayer.prepareIfNeeded(meetingID: meeting.id, mainPath: mainPath)
+                                }
+                                audioPlayer.seek(to: newVal)
+                            }
+                        ),
+                        in: 0...max(1, shownDuration)
+                    )
+                    .controlSize(.mini)
+                    HStack {
+                        Text(MeetingAudioPlayer.formatTime(shownCurrent))
+                        Spacer()
+                        Text(MeetingAudioPlayer.formatTime(shownDuration))
+                    }
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(.secondary)
+                }
+
+                Button {
+                    if !isLoadedForThis {
+                        audioPlayer.prepareIfNeeded(meetingID: meeting.id, mainPath: mainPath)
+                    }
+                    audioPlayer.skip(by: 10)
+                } label: {
+                    Image(systemName: "goforward.10")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Tua tới 10 giây")
+
+                Button {
+                    audioPlayer.cycleRate()
+                } label: {
+                    Text(String(format: "%.2gx", audioPlayer.playbackRate))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Đổi tốc độ phát (1x / 1.25x / 1.5x / 2x)")
+            }
+
+            if channels.count > 1 {
+                HStack(spacing: 6) {
+                    Text("Kênh:")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    ForEach(channels) { ch in
+                        let selected = isLoadedForThis ? (audioPlayer.activeChannel == ch) : (ch == .mixed)
+                        Button {
+                            audioPlayer.switchChannel(ch, meetingID: meeting.id, mainPath: mainPath)
+                        } label: {
+                            Text(ch.rawValue)
+                                .font(.system(size: 10, weight: selected ? .bold : .medium))
+                                .foregroundColor(selected ? .white : .primary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(selected ? Color(hex: "#1E40AF") : Color.secondary.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if !audioPlayer.errorMessage.isEmpty && isLoadedForThis {
+                Text(audioPlayer.errorMessage)
+                    .font(.caption2)
+                    .foregroundColor(.red)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    toggleKeepAudio(meetingID: meeting.id)
+                } label: {
+                    Label(meeting.keepAudioForever ? "Bỏ giữ audio" : "Giữ audio", systemImage: meeting.keepAudioForever ? "pin.slash.fill" : "pin")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: mainPath)])
+                } label: {
+                    Label("Finder", systemImage: "folder")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    deleteAudioOnly(meeting: meeting)
+                } label: {
+                    Label("Xóa audio", systemImage: "trash")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Xóa các file .wav để giải phóng ổ đĩa — vẫn giữ nguyên Transcript & Biên bản")
+            }
+        }
+        .padding(12)
+        .background(Color(hex: "#EFF6FF").opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1E40AF").opacity(0.22), lineWidth: 1))
+    }
+
+    private func toggleKeepAudio(meetingID: UUID) {
+        var pinned = false
+        _ = vm.updateMeeting(id: meetingID) { rec in
+            rec.keepAudioForever.toggle()
+            pinned = rec.keepAudioForever
+        }
+        let d = app.config.meetingAudioRetentionDays
+        app.showToast(pinned ? "Đã ghim giữ file ghi âm vĩnh viễn" : (d > 0 ? "Đã bỏ giữ — file ghi âm tự xóa sau \(d) ngày" : "Đã bỏ giữ audio"))
+    }
+
+    private func deleteAudioOnly(meeting: MeetingRecord) {
+        if audioPlayer.loadedMeetingID == meeting.id {
+            audioPlayer.stop()
+        }
+        let res = MeetingAudioStorage.deleteAudioFiles(for: meeting)
+        _ = vm.updateMeeting(id: meeting.id) { rec in
+            rec.audioFilePath = nil
+            rec.keepAudioForever = false
+        }
+        app.showToast("Đã xóa \(res.deletedFiles) file ghi âm (\(MeetingAttachmentManager.formattedByteSize(res.freedBytes))) — vẫn giữ nguyên Transcript & Biên bản")
+    }
+
+    private var meetingStoragePopover: some View {
+        let recStats = MeetingAudioStorage.totalRecordingsStorage()
+        let attBytes = MeetingAttachmentManager.totalManagedStorageBytes()
+        return VStack(alignment: .leading, spacing: 12) {
+            Label("Lưu trữ & Tự động dọn file GODA MiT", systemImage: "internaldrive.fill")
+                .font(.headline)
+                .foregroundColor(GodaTheme.navy)
+
+            Text("Tự động dọn các file ghi âm (.wav) và tài liệu đính kèm quá hạn để máy luôn nhẹ — luôn giữ nguyên Transcript & Biên bản và KHÔNG xóa các mục bạn đã bấm \"Giữ lại\".")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            Divider()
+
+            HStack {
+                Text("Tự dọn file ghi âm (.wav) sau:")
+                    .font(.caption.bold())
+                Spacer()
+                Picker("", selection: $app.config.meetingAudioRetentionDays) {
+                    Text("3 ngày").tag(3)
+                    Text("7 ngày (Mặc định)").tag(7)
+                    Text("14 ngày").tag(14)
+                    Text("30 ngày").tag(30)
+                    Text("Không tự xóa").tag(0)
+                }
+                .labelsHidden()
+                .frame(width: 145)
+                .controlSize(.small)
+                .onChange(of: app.config.meetingAudioRetentionDays) { _, _ in app.saveConfig() }
+            }
+
+            HStack {
+                Text("Tự dọn slide/tài liệu đính kèm sau:")
+                    .font(.caption.bold())
+                Spacer()
+                Picker("", selection: $app.config.meetingAttachmentRetentionDays) {
+                    Text("3 ngày").tag(3)
+                    Text("7 ngày (Mặc định)").tag(7)
+                    Text("14 ngày").tag(14)
+                    Text("30 ngày").tag(30)
+                }
+                .labelsHidden()
+                .frame(width: 145)
+                .controlSize(.small)
+                .onChange(of: app.config.meetingAttachmentRetentionDays) { _, _ in app.saveConfig() }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("• Thư mục Ghi âm (Recordings):")
+                    Spacer()
+                    Text("\(recStats.fileCount) file • \(MeetingAttachmentManager.formattedByteSize(recStats.bytes))")
+                        .bold()
+                }
+                HStack {
+                    Text("• Thư mục Tài liệu đính kèm:")
+                    Spacer()
+                    Text(MeetingAttachmentManager.formattedByteSize(attBytes))
+                        .bold()
+                }
+            }
+            .font(.caption2)
+            .padding(8)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+
+            HStack(spacing: 8) {
+                Button("Mở thư mục Recordings") {
+                    NSWorkspace.shared.open(MeetingAudioStorage.defaultRecordingsRoot)
+                }
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("Dọn file quá hạn & thừa ngay") {
+                    let res = app.purgeAllExpiredMeetingStorage()
+                    vm.reload()
+                    if res.deletedFiles > 0 {
+                        app.showToast("Đã dọn gọn \(res.deletedFiles) file (\(MeetingAttachmentManager.formattedByteSize(res.freedBytes)))!")
+                    } else {
+                        app.showToast("Thư mục lưu trữ đã sạch — không có file thừa/quá hạn")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#C9853E"))
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 410)
     }
 
     private func importAndTranscribeAudio() {

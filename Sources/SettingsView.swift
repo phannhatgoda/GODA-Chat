@@ -585,7 +585,24 @@ struct SettingsView: View {
                     Divider()
 
                     HStack(spacing: 10) {
-                        Text("Lưu file tài liệu/slide đính kèm cuộc họp:")
+                        Text("Tự dọn file ghi âm (.wav) sau:")
+                            .font(.caption.bold())
+                        Picker("", selection: $app.config.meetingAudioRetentionDays) {
+                            Text("3 ngày").tag(3)
+                            Text("7 ngày (Mặc định)").tag(7)
+                            Text("14 ngày").tag(14)
+                            Text("30 ngày").tag(30)
+                            Text("Không tự xóa").tag(0)
+                        }
+                        .labelsHidden()
+                        .frame(width: 150)
+                        .controlSize(.small)
+                        .onChange(of: app.config.meetingAudioRetentionDays) { _, _ in app.saveConfig() }
+                        Spacer()
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("Tự dọn tài liệu/slide đính kèm sau:")
                             .font(.caption.bold())
                         Picker("", selection: $app.config.meetingAttachmentRetentionDays) {
                             Text("3 ngày").tag(3)
@@ -598,18 +615,19 @@ struct SettingsView: View {
                         .controlSize(.small)
                         .onChange(of: app.config.meetingAttachmentRetentionDays) { _, _ in app.saveConfig() }
                         Spacer()
-                        Button("Dọn file hết hạn") {
-                            let res = app.purgeExpiredMeetingAttachments()
-                            if res.removedCount > 0 {
-                                app.showToast("Đã dọn \(res.removedCount) tài liệu quá hạn (\(MeetingAttachmentManager.formattedByteSize(res.freedBytes)))")
+                        Button("Dọn file cũ & thừa") {
+                            let res = app.purgeAllExpiredMeetingStorage()
+                            if res.deletedFiles > 0 {
+                                app.showToast("Đã dọn \(res.deletedFiles) file (\(MeetingAttachmentManager.formattedByteSize(res.freedBytes)))")
                             } else {
-                                app.showToast("Không có tài liệu cuộc họp nào quá hạn")
+                                app.showToast("Không có file ghi âm hay tài liệu nào quá hạn/thừa")
                             }
                         }
                         .controlSize(.mini)
                     }
+                    let recInfo = MeetingAudioStorage.totalRecordingsStorage()
                     let usedBytes = MeetingAttachmentManager.totalManagedStorageBytes()
-                    Text("Tệp đính kèm lưu cục bộ tại máy (\(MeetingAttachmentManager.formattedByteSize(usedBytes))) và tự động xóa sau \(app.config.meetingAttachmentRetentionDays) ngày nếu bạn không bấm \"Giữ lại\".")
+                    Text("Đang lưu cục bộ: \(recInfo.fileCount) file ghi âm (\(MeetingAttachmentManager.formattedByteSize(recInfo.bytes))) • Tài liệu đính kèm: \(MeetingAttachmentManager.formattedByteSize(usedBytes)). Tự dọn chỉ xóa file nặng quá hạn, luôn giữ nguyên Transcript & Biên bản (trừ file đã bấm Giữ lại).")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
