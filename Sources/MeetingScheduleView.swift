@@ -4,6 +4,14 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class MeetingScheduleVM: ObservableObject {
+    enum ViewMode: String, CaseIterable {
+        case list = "Danh sách"
+        case month = "Lịch tháng"
+    }
+
+    @Published var viewMode: ViewMode = .list
+    @Published var displayedMonth: Date = Date()
+    @Published var selectedDay: Date = Calendar.current.startOfDay(for: Date())
     @Published var quickInputText: String = ""
     @Published var isParsing: Bool = false
     @Published var isDropTargeted: Bool = false
@@ -49,7 +57,11 @@ struct MeetingScheduleView: View {
                 if conflictMeetingCount > 0 {
                     conflictRadarCard
                 }
-                scheduleTimelineSection
+                if vm.viewMode == .month {
+                    monthCalendarSection
+                } else {
+                    scheduleTimelineSection
+                }
             }
             .padding(18)
         }
@@ -127,15 +139,51 @@ struct MeetingScheduleView: View {
                 if app.isSyncingCalendars {
                     ProgressView().scaleEffect(0.65).frame(width: 16, height: 16)
                 }
+
+                // View Mode Switcher: Danh sách | Lịch tháng
+                HStack(spacing: 4) {
+                    ForEach(MeetingScheduleVM.ViewMode.allCases, id: \.self) { mode in
+                        let selected = vm.viewMode == mode
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                vm.viewMode = mode
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode == .month ? "calendar" : "list.bullet")
+                                    .font(.caption2)
+                                Text(mode.rawValue)
+                                    .font(.caption.bold())
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(selected ? Color(hex: "#1E40AF") : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                            .foregroundColor(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             HStack(spacing: 8) {
+                Button {
+                    Task { _ = await app.syncOutlookWebCalendar() }
+                } label: {
+                    Label("Đọc Lịch Outlook (đã login)", systemImage: "envelope.badge.shield.half.filled")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#0078D4"))
+                .controlSize(.small)
+                .disabled(app.isSyncingCalendars)
+                .help("Đọc trực tiếp lịch họp từ tab Outlook công ty đang đăng nhập trong GODA Chat — KHÔNG cần link public hay quyền IT!")
+
                 Button {
                     app.config.enableAppleCalendarSync = true
                     app.saveConfig()
                     Task { await app.syncAllCalendars(includeApple: true) }
                 } label: {
-                    Label("Đồng bộ Lịch Mac (Google/Outlook)", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                    Label("Lịch Mac (Google/Outlook)", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                         .font(.caption.bold())
                 }
                 .buttonStyle(.borderedProminent)
@@ -147,7 +195,7 @@ struct MeetingScheduleView: View {
                 Button {
                     vm.showICSManagerPopover.toggle()
                 } label: {
-                    Label("Link ICS Outlook/Google (\(app.config.calendarFeeds.count))", systemImage: "link.circle")
+                    Label("Link ICS (\(app.config.calendarFeeds.count))", systemImage: "link.circle")
                         .font(.caption.bold())
                 }
                 .buttonStyle(.bordered)
@@ -159,12 +207,12 @@ struct MeetingScheduleView: View {
                 Button {
                     _ = app.scanChatForScheduledMeetings()
                 } label: {
-                    Label("Quét lịch từ Chat/Email", systemImage: "text.magnifyingglass")
+                    Label("Quét từ Chat/Email", systemImage: "text.magnifyingglass")
                         .font(.caption.bold())
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Tự động tìm lời mời họp / link Meet / Teams / Zoom trong tin nhắn Zalo, FPT Chat, Outlook gần đây")
+                .help("Tự động tìm lời mời họp có ngày/giờ rõ ràng trong tin nhắn Zalo, FPT Chat, Outlook gần đây")
 
                 Spacer()
 
@@ -336,6 +384,219 @@ struct MeetingScheduleView: View {
         .padding(12)
         .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.red.opacity(0.32), lineWidth: 1))
+    }
+
+    // MARK: - Monthly Calendar Grid View (Full Month Overview + Selected Day Detail)
+
+    private var monthCalendarSection: some View {
+        let cal = Calendar.current
+        let monthTitle = formatMonthTitle(vm.displayedMonth)
+        let days = buildMonthGridDays(for: vm.displayedMonth)
+        let monthMeetings = app.scheduledMeetings.filter {
+            cal.isDate($0.startAt, equalTo: vm.displayedMonth, toGranularity: .month)
+        }
+        let selectedDayMeetings = app.scheduledMeetings
+            .filter { cal.isDate($0.startAt, inSameDayAs: vm.selectedDay) }
+            .sorted { $0.startAt < $1.startAt }
+        let weekdays = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ Nhật"]
+
+        return VStack(alignment: .leading, spacing: 14) {
+            // Month navigation toolbar
+            HStack(spacing: 10) {
+                Button {
+                    if let prev = cal.date(byAdding: .month, value: -1, to: vm.displayedMonth) {
+                        vm.displayedMonth = prev
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.bold())
+                        .padding(6)
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                Text(monthTitle)
+                    .font(.headline)
+                    .foregroundColor(GodaTheme.navy)
+                    .frame(minWidth: 140)
+
+                Button {
+                    if let next = cal.date(byAdding: .month, value: 1, to: vm.displayedMonth) {
+                        vm.displayedMonth = next
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .padding(6)
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                Button("Hôm nay") {
+                    vm.displayedMonth = Date()
+                    vm.selectedDay = cal.startOfDay(for: Date())
+                }
+                .controlSize(.small)
+
+                Text("\(monthMeetings.count) cuộc họp trong tháng")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                Button {
+                    var comps = cal.dateComponents([.year, .month, .day], from: vm.selectedDay)
+                    comps.hour = 9; comps.minute = 0
+                    let s = cal.date(from: comps) ?? Date()
+                    vm.editingMeeting = ScheduledMeeting(
+                        title: "Cuộc họp mới",
+                        startAt: s,
+                        endAt: s.addingTimeInterval(3600),
+                        remindBeforeMinutes: app.config.defaultMeetingRemindMinutes
+                    )
+                } label: {
+                    Label("+ Thêm lịch ngày \(formatFullDay(vm.selectedDay))", systemImage: "plus.circle.fill")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#C9853E"))
+                .controlSize(.small)
+            }
+
+            // 7-column calendar grid
+            VStack(spacing: 0) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
+                    ForEach(weekdays, id: \.self) { wd in
+                        Text(wd)
+                            .font(.caption2.bold())
+                            .foregroundColor(wd == "Chủ Nhật" ? Color(hex: "#C9853E") : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(Color(NSColor.controlBackgroundColor).opacity(0.75))
+                            .overlay(Rectangle().stroke(Color.secondary.opacity(0.12), lineWidth: 0.5))
+                    }
+                }
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
+                    ForEach(days, id: \.self) { day in
+                        let inMonth = cal.isDate(day, equalTo: vm.displayedMonth, toGranularity: .month)
+                        let isToday = cal.isDateInToday(day)
+                        let isSelected = cal.isDate(day, inSameDayAs: vm.selectedDay)
+                        let dayEvents = app.scheduledMeetings
+                            .filter { cal.isDate($0.startAt, inSameDayAs: day) }
+                            .sorted { $0.startAt < $1.startAt }
+                        let hasDayConflict = dayEvents.contains { !(conflictsMap[$0.id] ?? []).isEmpty }
+
+                        Button {
+                            vm.selectedDay = day
+                            if !inMonth { vm.displayedMonth = day }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 4) {
+                                    Text("\(cal.component(.day, from: day))")
+                                        .font(.system(size: 11.5, weight: isToday || isSelected ? .bold : .medium))
+                                        .foregroundColor(isToday ? .white : (inMonth ? .primary : .secondary.opacity(0.45)))
+                                        .frame(width: 22, height: 22)
+                                        .background(isToday ? Color(hex: "#1E40AF") : Color.clear, in: Circle())
+                                    Spacer()
+                                    if hasDayConflict {
+                                        Circle().fill(Color.red).frame(width: 6, height: 6)
+                                    }
+                                }
+
+                                ForEach(dayEvents.prefix(3)) { ev in
+                                    let evConflict = !(conflictsMap[ev.id] ?? []).isEmpty
+                                    let pillTint: Color = evConflict
+                                        ? .red
+                                        : (ev.platform == .msTeams || ev.platform == .googleMeet ? Color(hex: "#1E40AF") : Color(hex: "#C9853E"))
+                                    HStack(spacing: 3) {
+                                        Text(formatTime(ev.startAt))
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        Text(ev.title)
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(pillTint)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(pillTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                                }
+
+                                if dayEvents.count > 3 {
+                                    Text("+\(dayEvents.count - 3) cuộc họp nữa")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(.secondary)
+                                }
+
+                                Spacer(minLength: 0)
+                            }
+                            .padding(5)
+                            .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
+                            .background(
+                                isSelected
+                                    ? Color(hex: "#EFF6FF").opacity(0.85)
+                                    : (inMonth ? Color(NSColor.windowBackgroundColor) : Color(NSColor.controlBackgroundColor).opacity(0.35))
+                            )
+                            .overlay(
+                                Rectangle().stroke(
+                                    isSelected ? Color(hex: "#1E40AF").opacity(0.75) : Color.secondary.opacity(0.14),
+                                    lineWidth: isSelected ? 1.5 : 0.5
+                                )
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
+
+            // Selected Day Details Panel
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("Chi tiết ngày \(formatFullDay(vm.selectedDay)) (\(selectedDayMeetings.count) cuộc họp)", systemImage: "list.bullet.rectangle")
+                        .font(.subheadline.bold())
+                        .foregroundColor(GodaTheme.navy)
+                    Spacer()
+                }
+                if selectedDayMeetings.isEmpty {
+                    Text("Ngày \(formatFullDay(vm.selectedDay)) hiện chưa có cuộc họp nào — khung giờ trống hoàn toàn.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(selectedDayMeetings) { item in
+                        scheduledMeetingRowCard(item, isPast: item.endAt < now.addingTimeInterval(-1800))
+                    }
+                }
+            }
+            .padding(12)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func buildMonthGridDays(for monthDate: Date) -> [Date] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2 // Monday-first Vietnamese calendar
+        let comps = cal.dateComponents([.year, .month], from: monthDate)
+        guard let firstOfMonth = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: firstOfMonth) else { return [] }
+        let weekday = cal.component(.weekday, from: firstOfMonth) // 1=Sun, 2=Mon...7=Sat
+        let leadingBlanks = (weekday + 5) % 7 // Mon=0, Tue=1 ... Sun=6
+        let totalCells = ((leadingBlanks + range.count + 6) / 7) * 7
+        guard let gridStart = cal.date(byAdding: .day, value: -leadingBlanks, to: firstOfMonth) else { return [] }
+        return (0..<totalCells).compactMap { cal.date(byAdding: .day, value: $0, to: gridStart) }
+    }
+
+    private func formatMonthTitle(_ d: Date) -> String {
+        let cal = Calendar.current
+        return "Tháng \(cal.component(.month, from: d)) / \(cal.component(.year, from: d))"
+    }
+
+    private func formatFullDay(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "dd/MM/yyyy"; return f.string(from: d)
     }
 
     // MARK: - Schedule Timeline

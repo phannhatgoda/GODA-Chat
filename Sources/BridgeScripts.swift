@@ -1143,4 +1143,96 @@ enum BridgeScripts {
         })();
         """
     }
+
+    /// Reads visible calendar events directly from the user's already-logged-in corporate Outlook Web (`/calendar/`) tab!
+    /// Uses BOTH full OWA `aria-label` attributes AND geometric day-cell matching (works even on absolute-positioned week overlays).
+    static func extractOutlookCalendarScript() -> String {
+        return """
+        (function() {
+          const href = (location.href || '').toLowerCase();
+          const isCalendarView = href.includes('/calendar');
+
+          // 1) Detect visible Month / Year heading (e.g. "Tháng Mười Hai 2026" or "December 2026")
+          let monthHeader = '';
+          const headingCandidates = document.querySelectorAll('button, h1, h2, span, div');
+          for (const el of headingCandidates) {
+            if (el.children.length > 2) continue;
+            const t = (el.textContent || '').trim();
+            if (t.length >= 6 && t.length <= 36 && /(?:tháng\\s+.+202\\d|(?:january|february|march|april|may|june|july|august|september|october|november|december)\\s+202\\d)/i.test(t)) {
+              const r = el.getBoundingClientRect();
+              if (r.width > 40 && r.top > 35 && r.top < 260 && r.left > 160) {
+                monthHeader = t;
+                break;
+              }
+            }
+          }
+
+          // 2) Index visible month-grid day cells with their bounding boxes so absolute-positioned event overlays still match exact day!
+          const dayCells = [];
+          document.querySelectorAll('[role="gridcell"], [data-date]').forEach(cell => {
+            const r = cell.getBoundingClientRect();
+            if (r.width < 45 || r.height < 40 || r.left < 160 || r.top < 95) return;
+            const label = cell.getAttribute('data-date') || cell.getAttribute('aria-label') || (cell.innerText || '').split('\\n')[0] || '';
+            if (label.trim()) {
+              dayCells.push({ rect: r, label: label.trim().slice(0, 80) });
+            }
+          });
+
+          const findCellDateByPoint = (x, y) => {
+            for (const c of dayCells) {
+              if (x >= c.rect.left - 4 && x <= c.rect.right + 4 && y >= c.rect.top - 4 && y <= c.rect.bottom + 4) {
+                return c.label;
+              }
+            }
+            return '';
+          };
+
+          // 3) Collect all visible calendar event pills & their full untruncated aria-labels
+          const events = [];
+          const seen = new Set();
+          const eventEls = document.querySelectorAll(
+            '[data-app-section="CalendarItem"], [role="button"][aria-label*="202"], [role="button"][aria-label*="SA"], [role="button"][aria-label*="CH"], [role="button"][aria-label*="AM"], [role="button"][aria-label*="PM"], [class*="calendar" i] [role="button"], [role="grid"] [role="button"]'
+          );
+
+          eventEls.forEach(el => {
+            const r = el.getBoundingClientRect();
+            if (r.width < 25 || r.height < 12 || r.left < 165 || r.top < 105) return;
+
+            const aria = (el.getAttribute('aria-label') || '').trim();
+            const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!text && !aria) return;
+
+            const lowText = text.toLowerCase();
+            if (text.length < 3 && aria.length < 10) return;
+            if (/^(hôm nay|today|tháng|tuần|ngày|sự kiện mới|new event|chia sẻ|share|in|print|thêm lịch|add calendar|hiển thị tất cả)/.test(lowText)) return;
+            if (/^\\d{1,2}(\\s*thg\\s*\\d{1,2})?$/i.test(text)) return;
+
+            let cellDateText = '';
+            const cell = el.closest('[role="gridcell"], [data-date]');
+            if (cell) {
+              cellDateText = cell.getAttribute('data-date') || cell.getAttribute('aria-label') || (cell.innerText || '').split('\\n')[0] || '';
+            }
+            if (!cellDateText) {
+              cellDateText = findCellDateByPoint(r.left + Math.min(20, r.width / 2), r.top + r.height / 2);
+            }
+
+            const looksLikeEvent = /(?:\\d{1,2}(?::\\d{2})?\\s*(?:SA|CH|AM|PM)|\\b[01]?\\d:[0-5]\\d\\b|đến|to\\s+\\d)/i.test(text + ' ' + aria);
+            if (!looksLikeEvent) return;
+
+            const key = (aria || text) + '|' + cellDateText;
+            if (seen.has(key)) return;
+            seen.add(key);
+
+            events.push({
+              title: text.slice(0, 240),
+              ariaLabel: aria.slice(0, 600),
+              cellDateText: cellDateText.trim().slice(0, 120),
+              timeText: ''
+            });
+          });
+
+          return JSON.stringify({ isCalendarView, monthHeader, events });
+        })();
+        """
+    }
 }

@@ -212,6 +212,42 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         return res
     }
 
+    /// Reads calendar events directly from this logged-in Outlook Web (`outlook.office.com` / `outlook.live.com`) session!
+    /// If currently on Mail, briefly opens `/calendar/view/month` to load the month grid.
+    func extractOutlookCalendarEvents() async -> (monthHeader: String, events: [MeetingScheduleEngine.OutlookWebRawEvent], navigatedToCalendar: Bool) {
+        wakeIfNeeded()
+        struct CalResp: Decodable {
+            let isCalendarView: Bool
+            let monthHeader: String
+            let events: [MeetingScheduleEngine.OutlookWebRawEvent]
+        }
+
+        func evalOnce() async -> CalResp? {
+            guard let raw = try? await webView.evaluateJavaScript(BridgeScripts.extractOutlookCalendarScript()) as? String,
+                  let data = raw.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode(CalResp.self, from: data)
+        }
+
+        var navigated = false
+        var current = await evalOnce()
+        if current?.isCalendarView != true {
+            if let curURL = webView.url, let host = curURL.host, host.lowercased().contains("outlook") {
+                if let calURL = URL(string: "https://\(host)/calendar/view/month") {
+                    navigated = true
+                    webView.load(URLRequest(url: calURL))
+                    for _ in 0..<14 {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        if let probe = await evalOnce(), probe.isCalendarView, (!probe.events.isEmpty || !probe.monthHeader.isEmpty) {
+                            current = probe
+                            if !probe.events.isEmpty { break }
+                        }
+                    }
+                }
+            }
+        }
+        return (current?.monthHeader ?? "", current?.events ?? [], navigated)
+    }
+
     func markAllReadInWeb(maxChannels: Int = 45, onProgress: @escaping (Int) -> Void) async -> Int {
         guard !isSleeping else { return 0 }
 

@@ -29,12 +29,18 @@ enum MeetingScheduleEngine {
 
     static func extractMeetingLink(from text: String) -> (url: String?, platform: MeetingPlatform) {
         let lower = text.lowercased()
-        let urlPattern = #"https?://[^\s<>"')\]}>]+"#
+        // Restrict URL characters to ASCII printable URL chars so glued Vietnamese text (e.g. `adhoc=1MeetCuộc`) never contaminates the URL!
+        let urlPattern = #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+"#
         var urls: [String] = []
         if let rx = try? NSRegularExpression(pattern: urlPattern, options: [.caseInsensitive]) {
             let ns = text as NSString
             urls = rx.matches(in: text, range: NSRange(location: 0, length: ns.length)).map {
-                ns.substring(with: $0.range).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?"))
+                var u = ns.substring(with: $0.range).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?"))
+                // Strip Zalo link-card glued suffix like `...adhoc=1MeetCuộc` where ASCII letters ("MeetCu") stick right after `adhoc=1`
+                if u.lowercased().contains("meet.google.com/") {
+                    u = u.replacingOccurrences(of: #"(adhoc=\d+)[A-Za-z]+$"#, with: "$1", options: .regularExpression)
+                }
+                return u
             }
         }
 
@@ -648,6 +654,42 @@ enum MeetingScheduleEngine {
         return merged.sorted { $0.startAt < $1.startAt }
     }
 
+    /// Strips common Google Meet / Zoom / Teams link-preview boilerplate sentences so they never become fake meeting titles or attendees.
+    static func stripLinkPreviewBoilerplate(_ text: String) -> String {
+        let boilerplatePatterns = [
+            #"(?:cuộc\s*)?gọi trong thời gian thực của google\.?"#,
+            #"chia sẻ video,\s*màn hình và bản trình bày với bạn cùng lớp và khách hàng bằng trình duyệt của bạn\.?"#,
+            #"real-time meetings by google\.?"#,
+            #"using your browser,\s*share your video,\s*desktop,\s*and presentations with teammates and customers\.?"#,
+            #"join zoom meeting"#,
+            #"microsoft teams need help\?"#,
+            #"join on your computer,\s*mobile app or room device"#,
+        ]
+        var out = text
+        for pat in boilerplatePatterns {
+            if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
+                out = rx.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..<out.endIndex, in: out), withTemplate: " ")
+            }
+        }
+        return out.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Checks whether a text contains an explicit time or scheduled date expression (so ad-hoc links with no time NEVER fabricate fake meetings!).
+    static func hasExplicitScheduleTimeOrDate(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let timeRx = try? NSRegularExpression(pattern: #"(?:^|[\s,(])(?:[01]?\d|2[0-3])\s*(?:h|g|:)\s*(?:[0-5]\d)?\s*(?:am|pm|sa|ch|sáng|chiều|tối)?(?=$|[\s,.)\-–])"#, options: [.caseInsensitive])
+        if timeRx?.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil {
+            return true
+        }
+        let dateRx = try? NSRegularExpression(pattern: #"(?:\b202\d-\d{1,2}-\d{1,2}\b|\b\d{1,2}/\d{1,2}(?:/202\d)?\b|ngày\s+\d{1,2}\s+tháng\s+\d{1,2})"#, options: [.caseInsensitive])
+        if dateRx?.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil {
+            return true
+        }
+        let relDays = ["ngày mai", "sáng mai", "chiều mai", "tối mai", "ngày kia", "ngày mốt", "tuần sau", "tuần tới", "thứ 2", "thứ 3", "thứ 4", "thứ 5", "thứ 6", "thứ 7", "chủ nhật", "thứ hai", "thứ ba", "thứ tư", "thứ năm", "thứ sáu", "thứ bảy"]
+        return relDays.contains(where: { lower.contains($0) })
+    }
+
     // MARK: - Scan Captured Messages in GODA Chat for Meeting Invites
 
     static func scanMeetingsFromMessages(
@@ -655,28 +697,31 @@ enum MeetingScheduleEngine {
         referenceDate: Date = Date(),
         defaultRemindMinutes: Int = 5
     ) -> [ScheduledMeeting] {
-        let cues = ["lịch họp", "mời họp", "link họp", "meet.google.com", "teams.microsoft.com", "zoom.us/j", "họp lúc", "họp vào", "meeting lúc"]
-        let timeRx = try? NSRegularExpression(pattern: #"\b\d{1,2}\s*(?:h|g|:)\s*\d{0,2}\b"#, options: [.caseInsensitive])
+        let cues = ["lịch họp", "mời họp", "link họp", "meet.google.com", "teams.microsoft.com", "zoom.us/j", "webex.com", "họp lúc", "họp vào", "meeting lúc"]
         var found: [ScheduledMeeting] = []
         var seenKeys = Set<String>()
 
         for msg in messages {
-            let text = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard text.count >= 12 else { continue }
-            let lower = text.lowercased()
-            let hasLink = lower.contains("meet.google.com") || lower.contains("teams.microsoft.com") || lower.contains("zoom.us/j")
+            let rawText = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard rawText.count >= 12 else { continue }
+            let cleanedText = stripLinkPreviewBoilerplate(rawText)
+            let lower = rawText.lowercased()
+
+            let hasLink = lower.contains("meet.google.com") || lower.contains("teams.microsoft.com") || lower.contains("zoom.us/j") || lower.contains("webex.com")
             let hasCue = cues.contains(where: { lower.contains($0) })
-            let hasTime = timeRx?.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
-            guard hasLink || (hasCue && hasTime) else { continue }
+            // STRICT GUARD: Require an explicit time or scheduled date!
+            // Prevents ad-hoc bare Meet links (e.g. `adhoc=1` + Google preview boilerplate) from fabricating fake "ĐANG DIỄN RA" meetings!
+            guard hasExplicitScheduleTimeOrDate(cleanedText) else { continue }
+            guard hasLink || hasCue else { continue }
 
             var parsed = parseInviteRuleBased(
-                text: text,
+                text: cleanedText,
                 referenceDate: msg.capturedAt,
                 source: .chatScan,
                 defaultRemindMinutes: defaultRemindMinutes
             )
-            // Keep only upcoming / today meetings
-            guard parsed.endAt >= referenceDate.addingTimeInterval(-3600) else { continue }
+            // Keep only upcoming / today meetings (never resurrect expired past links!)
+            guard parsed.endAt >= referenceDate.addingTimeInterval(-1800) else { continue }
             parsed.externalUID = "msg:\(msg.id)"
             parsed.calendarName = "\(msg.accountName) • \(msg.threadTitle)"
             if parsed.attendees.isEmpty && !msg.isMe {
@@ -688,6 +733,237 @@ enum MeetingScheduleEngine {
             }
         }
         return found.sorted { $0.startAt < $1.startAt }
+    }
+
+    // MARK: - Outlook Web (Authenticated OWA Tab) Direct Calendar Event Parser
+
+    struct OutlookWebRawEvent: Decodable, Equatable {
+        let title: String
+        let ariaLabel: String
+        let cellDateText: String
+        let timeText: String
+    }
+
+    /// Parses events scraped directly from the user's logged-in corporate Outlook Web (`/calendar/view/month`) tab!
+    /// Handles BOTH full Vietnamese/English OWA `aria-label` strings AND compact month-grid pills (`9 SA [MR] LỊCH HỌP ĐỊNH KỲ`).
+    static func parseOutlookWebEvents(
+        _ rawEvents: [OutlookWebRawEvent],
+        monthHeader: String,
+        calendarName: String = "Outlook Công ty",
+        referenceDate: Date = Date(),
+        defaultRemindMinutes: Int = 5
+    ) -> [ScheduledMeeting] {
+        let cal = Calendar.current
+        let baseMonthYear = parseVietnameseOrEnglishMonthYear(monthHeader, fallback: referenceDate)
+        var out: [ScheduledMeeting] = []
+        var seen = Set<String>()
+
+        for ev in rawEvents {
+            let aria = ev.ariaLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = ev.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combinedMeta = [aria, rawTitle, ev.timeText, ev.cellDateText].joined(separator: " ")
+
+            // 1) Resolve exact day
+            let eventDay = parseOutlookCellOrAriaDate(aria: aria, cellDateText: ev.cellDateText, baseMonth: baseMonthYear.month, baseYear: baseMonthYear.year)
+            guard let day = eventDay else { continue }
+
+            // 2) Resolve start & end time (handles "9 SA", "2:20 CH", "1:15 CH", "09:00 đến 10:30", "9:00 AM to 10:30 AM")
+            let times = parseOutlookTimeRange(aria: aria, pillText: "\(ev.timeText) \(rawTitle)")
+            var sComps = cal.dateComponents([.year, .month, .day], from: day)
+            sComps.hour = times.startHour
+            sComps.minute = times.startMin
+            sComps.second = 0
+            guard let startAt = cal.date(from: sComps) else { continue }
+            let endAt: Date = {
+                if let eh = times.endHour, let em = times.endMin {
+                    var eComps = sComps
+                    eComps.hour = eh
+                    eComps.minute = em
+                    if let cand = cal.date(from: eComps), cand > startAt { return cand }
+                }
+                return startAt.addingTimeInterval(3600)
+            }()
+
+            // 3) Clean title (strip leading "9 SA ", "2:20 CH ", "14:00 " prefix from month pill!)
+            let cleanTitle = cleanOutlookEventTitle(rawTitle: rawTitle, ariaLabel: aria)
+            guard cleanTitle.count >= 2 else { continue }
+
+            let linkInfo = extractMeetingLink(from: combinedMeta)
+            let uid = "owa:\(calendarName):\(Int(startAt.timeIntervalSince1970)):\(cleanTitle.lowercased().prefix(40))"
+            guard seen.insert(uid).inserted else { continue }
+
+            out.append(ScheduledMeeting(
+                externalUID: uid,
+                title: cleanTitle,
+                startAt: startAt,
+                endAt: endAt,
+                meetingURL: linkInfo.url,
+                platform: linkInfo.platform == .other && combinedMeta.lowercased().contains("teams") ? .msTeams : linkInfo.platform,
+                location: linkInfo.platform.rawValue,
+                attendees: "",
+                notes: aria.isEmpty ? rawTitle : String(aria.prefix(500)),
+                source: .icsFeed,
+                calendarName: calendarName,
+                remindBeforeMinutes: defaultRemindMinutes
+            ))
+        }
+        return out.sorted { $0.startAt < $1.startAt }
+    }
+
+    private static func parseVietnameseOrEnglishMonthYear(_ header: String, fallback: Date) -> (month: Int, year: Int) {
+        let cal = Calendar.current
+        let defMonth = cal.component(.month, from: fallback)
+        let defYear = cal.component(.year, from: fallback)
+        let lower = header.lowercased()
+
+        let year: Int = {
+            if let rx = try? NSRegularExpression(pattern: #"\b(202\d)\b"#),
+               let m = rx.firstMatch(in: lower, range: NSRange(lower.startIndex..<lower.endIndex, in: lower)),
+               let r = Range(m.range(at: 1), in: lower), let y = Int(lower[r]) {
+                return y
+            }
+            return defYear
+        }()
+
+        let vnMonths: [(String, Int)] = [
+            ("tháng mười hai", 12), ("tháng 12", 12), ("thg 12", 12), ("thg12", 12), ("december", 12), ("dec", 12),
+            ("tháng mười một", 11), ("tháng 11", 11), ("thg 11", 11), ("thg11", 11), ("november", 11), ("nov", 11),
+            ("tháng mười", 10), ("tháng 10", 10), ("thg 10", 10), ("thg10", 10), ("october", 10), ("oct", 10),
+            ("tháng chín", 9), ("tháng 9", 9), ("thg 9", 9), ("thg9", 9), ("september", 9), ("sep", 9),
+            ("tháng tám", 8), ("tháng 8", 8), ("thg 8", 8), ("thg8", 8), ("august", 8), ("aug", 8),
+            ("tháng bảy", 7), ("tháng 7", 7), ("thg 7", 7), ("thg7", 7), ("july", 7), ("jul", 7),
+            ("tháng sáu", 6), ("tháng 6", 6), ("thg 6", 6), ("thg6", 6), ("june", 6), ("jun", 6),
+            ("tháng năm", 5), ("tháng 5", 5), ("thg 5", 5), ("thg5", 5), ("may", 5),
+            ("tháng tư", 4), ("tháng 4", 4), ("thg 4", 4), ("thg4", 4), ("april", 4), ("apr", 4),
+            ("tháng ba", 3), ("tháng 3", 3), ("thg 3", 3), ("thg3", 3), ("march", 3), ("mar", 3),
+            ("tháng hai", 2), ("tháng 2", 2), ("thg 2", 2), ("thg2", 2), ("february", 2), ("feb", 2),
+            ("tháng giêng", 1), ("tháng một", 1), ("tháng 1", 1), ("thg 1", 1), ("thg1", 1), ("january", 1), ("jan", 1),
+        ]
+        for (tok, num) in vnMonths where lower.contains(tok) {
+            return (num, year)
+        }
+        return (defMonth, year)
+    }
+
+    private static func parseOutlookCellOrAriaDate(aria: String, cellDateText: String, baseMonth: Int, baseYear: Int) -> Date? {
+        let cal = Calendar.current
+        let combined = "\(aria) \(cellDateText)"
+
+        // 1) Explicit ISO YYYY-MM-DD (e.g. data-date or aria)
+        if let rx = try? NSRegularExpression(pattern: #"\b(202\d)-(\d{1,2})-(\d{1,2})\b"#),
+           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
+           let yr = Range(m.range(at: 1), in: combined).flatMap({ Int(combined[$0]) }),
+           let mo = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }),
+           let dy = Range(m.range(at: 3), in: combined).flatMap({ Int(combined[$0]) }) {
+            return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
+        }
+
+        // 2) Vietnamese full date: "ngày 28 tháng 12 năm 2026" or "28 tháng 12, 2026" or "28 Thg 12 2026"
+        if let rx = try? NSRegularExpression(pattern: #"(?:ngày\s*)?(\d{1,2})\s*(?:tháng|thg)\s*(\d{1,2})(?:[\s,]+(?:năm\s*)?(202\d))?"#, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
+           let dy = Range(m.range(at: 1), in: combined).flatMap({ Int(combined[$0]) }),
+           let mo = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }),
+           (1...31).contains(dy), (1...12).contains(mo) {
+            var yr = Range(m.range(at: 3), in: combined).flatMap { Int(combined[$0]) } ?? baseYear
+            if Range(m.range(at: 3), in: combined) == nil {
+                if baseMonth == 12 && mo == 1 { yr = baseYear + 1 }
+                else if baseMonth == 1 && mo == 12 { yr = baseYear - 1 }
+            }
+            return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
+        }
+
+        // 3) dd/MM/yyyy or dd/MM
+        if let rx = try? NSRegularExpression(pattern: #"\b(\d{1,2})/(\d{1,2})(?:/(202\d))?\b"#),
+           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
+           let dy = Range(m.range(at: 1), in: combined).flatMap({ Int(combined[$0]) }),
+           let mo = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }),
+           (1...31).contains(dy), (1...12).contains(mo) {
+            let yr = Range(m.range(at: 3), in: combined).flatMap { Int(combined[$0]) } ?? baseYear
+            return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
+        }
+
+        // 4) English: "December 28, 2026"
+        let enMonths = ["january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12]
+        if let rx = try? NSRegularExpression(pattern: #"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,\s*(202\d))?"#, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
+           let moStr = Range(m.range(at: 1), in: combined).map({ String(combined[$0]).lowercased() }),
+           let mo = enMonths[moStr],
+           let dy = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }) {
+            let yr = Range(m.range(at: 3), in: combined).flatMap { Int(combined[$0]) } ?? baseYear
+            return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
+        }
+
+        // 5) Bare day number inside month cell (e.g. "03", "28", "1 Thg1")
+        let cellTrim = cellDateText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let dy = Int(cellTrim), (1...31).contains(dy) {
+            return cal.date(from: DateComponents(year: baseYear, month: baseMonth, day: dy))
+        }
+        return nil
+    }
+
+    private static func parseOutlookTimeRange(aria: String, pillText: String) -> (startHour: Int, startMin: Int, endHour: Int?, endMin: Int?) {
+        let src = aria.isEmpty ? pillText : "\(aria) | \(pillText)"
+
+        // 1) Range: "09:00 đến 10:30" / "9:00 SA đến 10:30 SA" / "2:20 CH - 3:20 CH" / "9:00 AM to 10:00 AM"
+        let rangePat = #"(\d{1,2})(?::(\d{2}))?\s*(SA|CH|AM|PM)?\s*(?:đến|tới|to|-|–)\s*(\d{1,2})(?::(\d{2}))?\s*(SA|CH|AM|PM)?"#
+        if let rx = try? NSRegularExpression(pattern: rangePat, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: src, range: NSRange(src.startIndex..<src.endIndex, in: src)),
+           let h1 = Range(m.range(at: 1), in: src).flatMap({ Int(src[$0]) }),
+           let h2 = Range(m.range(at: 4), in: src).flatMap({ Int(src[$0]) }),
+           (0...23).contains(h1), (0...23).contains(h2) {
+            let m1 = Range(m.range(at: 2), in: src).flatMap { Int(src[$0]) } ?? 0
+            let m2 = Range(m.range(at: 5), in: src).flatMap { Int(src[$0]) } ?? 0
+            let p1 = Range(m.range(at: 3), in: src).map { String(src[$0]).uppercased() } ?? ""
+            let p2 = Range(m.range(at: 6), in: src).map { String(src[$0]).uppercased() } ?? ""
+            let sh = adjustOutlookHour(h1, meridiem: p1.isEmpty ? p2 : p1)
+            var eh = adjustOutlookHour(h2, meridiem: p2.isEmpty ? p1 : p2)
+            if eh < sh && eh <= 11 { eh += 12 }
+            return (sh, m1, eh, m2)
+        }
+
+        // 2) Single pill time: "9 SA", "2:20 CH", "1:15 CH", "14:00", "2 CH"
+        let singlePat = #"(?:^|[\s,(])(\d{1,2})(?::(\d{2}))?\s*(SA|CH|AM|PM)\b"#
+        if let rx = try? NSRegularExpression(pattern: singlePat, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: src, range: NSRange(src.startIndex..<src.endIndex, in: src)),
+           let h1 = Range(m.range(at: 1), in: src).flatMap({ Int(src[$0]) }),
+           (1...12).contains(h1) {
+            let m1 = Range(m.range(at: 2), in: src).flatMap { Int(src[$0]) } ?? 0
+            let p1 = Range(m.range(at: 3), in: src).map { String(src[$0]).uppercased() } ?? ""
+            return (adjustOutlookHour(h1, meridiem: p1), m1, nil, nil)
+        }
+        if let rx = try? NSRegularExpression(pattern: #"\b([01]?\d|2[0-3]):([0-5]\d)\b"#),
+           let m = rx.firstMatch(in: src, range: NSRange(src.startIndex..<src.endIndex, in: src)),
+           let h1 = Range(m.range(at: 1), in: src).flatMap({ Int(src[$0]) }),
+           let m1 = Range(m.range(at: 2), in: src).flatMap({ Int(src[$0]) }) {
+            return (h1, m1, nil, nil)
+        }
+        return (9, 0, 10, 0)
+    }
+
+    private static func adjustOutlookHour(_ hour: Int, meridiem: String) -> Int {
+        if (meridiem == "CH" || meridiem == "PM") && hour >= 1 && hour <= 11 { return hour + 12 }
+        if (meridiem == "SA" || meridiem == "AM") && hour == 12 { return 0 }
+        return hour
+    }
+
+    private static func cleanOutlookEventTitle(rawTitle: String, ariaLabel: String) -> String {
+        // In OWA aria-label, the FULL untruncated title comes BEFORE the first ", 9:00" or ", 09:00" or ", Thứ" or ", Monday"
+        if !ariaLabel.isEmpty {
+            let parts = ariaLabel.components(separatedBy: ",")
+            if let first = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+               first.count >= 3,
+               !first.lowercased().hasPrefix("sự kiện từ"),
+               !first.lowercased().hasPrefix("event from") {
+                let stripped = stripLeadingOutlookTime(first)
+                if stripped.count >= 3 { return String(stripped.prefix(120)) }
+            }
+        }
+        return String(stripLeadingOutlookTime(rawTitle).prefix(120))
+    }
+
+    private static func stripLeadingOutlookTime(_ s: String) -> String {
+        s.replacingOccurrences(of: #"^\s*\d{1,2}(?::\d{2})?\s*(?:SA|CH|AM|PM)?\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - Conflict Detection & Conflict-Free Slot Suggestions

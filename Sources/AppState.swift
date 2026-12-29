@@ -603,6 +603,44 @@ final class AppState: ObservableObject {
         return added
     }
 
+    /// Reads calendar events directly from the user's logged-in corporate Outlook Web tab inside GODA Chat
+    /// (zero public ICS link or IT admin permission required!).
+    func syncOutlookWebCalendar() async -> Int {
+        guard let outlookAcc = config.accounts.first(where: { $0.adapter == .outlook }) else {
+            showToast("Chưa có tài khoản Outlook nào trong GODA Chat")
+            return 0
+        }
+        guard !isSyncingCalendars else { return 0 }
+        isSyncingCalendars = true
+        defer { isSyncingCalendars = false }
+
+        showToast("Đang mở & đọc lịch từ tab \(outlookAcc.name)…")
+        let session = pool.session(for: outlookAcc)
+        let extracted = await session.extractOutlookCalendarEvents()
+        guard !extracted.events.isEmpty else {
+            showToast("Chưa thấy sự kiện trên tab \(outlookAcc.name) — hãy bấm sang tab Outlook › mục Lịch (Tháng) rồi bấm đồng bộ lại")
+            return 0
+        }
+
+        let parsed = MeetingScheduleEngine.parseOutlookWebEvents(
+            extracted.events,
+            monthHeader: extracted.monthHeader,
+            calendarName: outlookAcc.name,
+            referenceDate: Date(),
+            defaultRemindMinutes: config.defaultMeetingRemindMinutes
+        )
+        guard !parsed.isEmpty else {
+            showToast("Đã đọc \(extracted.events.count) mục trên Outlook nhưng chưa phân tích được ngày giờ")
+            return 0
+        }
+
+        let merged = MeetingScheduleEngine.mergeSyncedMeetings(existing: scheduledMeetings, incoming: parsed)
+        scheduledMeetings = merged
+        DatabaseStore.shared.saveScheduledMeetings(merged)
+        showToast("Đã đồng bộ \(parsed.count) lịch họp trực tiếp từ tab \(outlookAcc.name) (\(extracted.monthHeader.isEmpty ? "Tháng hiện tại" : extracted.monthHeader))!")
+        return parsed.count
+    }
+
     func joinAndRecordScheduledMeeting(_ item: ScheduledMeeting, absentMode: Bool = false) {
         activeUpcomingBanner = nil
         if let urlStr = item.meetingURL?.trimmingCharacters(in: .whitespacesAndNewlines),
