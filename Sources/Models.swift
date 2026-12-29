@@ -694,6 +694,10 @@ struct AppConfig: Codable {
     var calendarFeeds: [CalendarFeedSource] = [] // Outlook / Google Calendar .ics subscription URLs
     var enableAppleCalendarSync: Bool = false // Native macOS EventKit sync (Google/Outlook/iCloud calendars)
     var defaultMeetingRemindMinutes: Int = 5
+    var autoJoinBotDisplayName: String = "GODA MiT Assistant"
+    var autoJoinBotEmail: String = ""
+    var autoJoinUseBuiltInBot: Bool = true
+    var autoJoinKeepMacAwake: Bool = true
 
     // Resilient decoding so v1.0 config.json upgrades seamlessly to v1.1+
     init(
@@ -770,6 +774,10 @@ struct AppConfig: Codable {
         calendarFeeds = (try? c.decode([CalendarFeedSource].self, forKey: .calendarFeeds)) ?? []
         enableAppleCalendarSync = (try? c.decode(Bool.self, forKey: .enableAppleCalendarSync)) ?? false
         defaultMeetingRemindMinutes = (try? c.decode(Int.self, forKey: .defaultMeetingRemindMinutes)) ?? 5
+        autoJoinBotDisplayName = (try? c.decode(String.self, forKey: .autoJoinBotDisplayName)) ?? "GODA MiT Assistant"
+        autoJoinBotEmail = (try? c.decode(String.self, forKey: .autoJoinBotEmail)) ?? ""
+        autoJoinUseBuiltInBot = (try? c.decode(Bool.self, forKey: .autoJoinUseBuiltInBot)) ?? true
+        autoJoinKeepMacAwake = (try? c.decode(Bool.self, forKey: .autoJoinKeepMacAwake)) ?? true
     }
 }
 
@@ -799,6 +807,7 @@ enum MeetingPlatform: String, Codable, CaseIterable, Identifiable {
     case googleMeet = "Google Meet"
     case msTeams = "Microsoft Teams"
     case zoom = "Zoom"
+    case webex = "Webex"
     case zalo = "Zalo Call"
     case fptChat = "FPT / OnMeeting"
     case inPerson = "Họp trực tiếp"
@@ -811,6 +820,7 @@ enum MeetingPlatform: String, Codable, CaseIterable, Identifiable {
         case .googleMeet: return "video.fill"
         case .msTeams: return "person.3.fill"
         case .zoom: return "video.circle.fill"
+        case .webex: return "video.badge.checkmark"
         case .zalo: return "phone.bubble.left.fill"
         case .fptChat: return "building.2.fill"
         case .inPerson: return "person.2.fill"

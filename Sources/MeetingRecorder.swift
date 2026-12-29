@@ -924,6 +924,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
     func startRecording(enableLiveSpeech: Bool = true, allowCloud: Bool = false) {
         guard !isRecording else { return }
+        SystemSleepGuard.shared.setRecordingActive(true)
         self.allowCloudForCurrentRecording = allowCloud
         refreshInputDevices()
 
@@ -931,6 +932,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 guard granted else {
+                    SystemSleepGuard.shared.setRecordingActive(false)
                     self.statusText = "Chưa cấp quyền Micro (Cài đặt hệ thống › Quyền riêng tư › Micro)"
                     return
                 }
@@ -1418,6 +1420,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     func stopRecording() -> (audioURL: URL?, duration: Double, liveText: String) {
+        SystemSleepGuard.shared.setRecordingActive(false)
         guard isRecording || micCapture != nil || systemGrabber != nil || processTapCapture != nil else {
             return (lastAudioURL, elapsedSeconds, formattedTranscript())
         }
@@ -2058,6 +2061,103 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return t
     }
 
+    /// Splits a standard 44-byte-header 16 kHz / 16-bit mono PCM WAV into <= `maxChunkSeconds` slices
+    /// (default 540s = 9 min ~ 17.3 MB) so 1-hour to 3-hour+ meetings NEVER hit Groq Whisper's 25 MB upload limit!
+    nonisolated static func slicePCM16WavChunks(
+        wavData: Data,
+        maxChunkSeconds: Int = 540
+    ) -> [(offsetSeconds: Double, wavData: Data)] {
+        guard wavData.count > 44 else { return [] }
+        let sampleRate = 16_000
+        let bytesPerSample = 2
+        let bytesPerSecond = sampleRate * bytesPerSample // 32,000 B/s
+        let chunkBytes = max(bytesPerSecond * 10, maxChunkSeconds * bytesPerSecond)
+        let pcmTotal = wavData.count - 44
+
+        if pcmTotal <= chunkBytes {
+            return [(0.0, wavData)]
+        }
+
+        // Parse header fields from source WAV when valid; fallback to 16kHz mono PCM16
+        let srcChannels: UInt16 = wavData.withUnsafeBytes { raw in
+            UInt16(littleEndian: raw.load(fromByteOffset: 22, as: UInt16.self))
+        }
+        let srcRate: UInt32 = wavData.withUnsafeBytes { raw in
+            UInt32(littleEndian: raw.load(fromByteOffset: 24, as: UInt32.self))
+        }
+        let srcBits: UInt16 = wavData.withUnsafeBytes { raw in
+            UInt16(littleEndian: raw.load(fromByteOffset: 34, as: UInt16.self))
+        }
+        let channels = (srcChannels == 1 || srcChannels == 2) ? srcChannels : 1
+        let rate = (srcRate >= 8_000 && srcRate <= 96_000) ? srcRate : 16_000
+        let bits = (srcBits == 16 || srcBits == 24 || srcBits == 32) ? srcBits : 16
+        let frameAlign = Int(channels) * Int(bits / 8)
+        let actualBytesPerSec = Int(rate) * frameAlign
+        let actualChunkBytes = max(actualBytesPerSec * 10, (maxChunkSeconds * actualBytesPerSec / frameAlign) * frameAlign)
+
+        var chunks: [(Double, Data)] = []
+        var offset = 0
+        while offset < pcmTotal {
+            let len = min(actualChunkBytes, pcmTotal - offset)
+            let alignedLen = (len / frameAlign) * frameAlign
+            guard alignedLen > 0 else { break }
+
+            var out = Data(capacity: 44 + alignedLen)
+            let riffSize = UInt32(36 + alignedLen).littleEndian
+            let fmtSize = UInt32(16).littleEndian
+            let audioFmt = UInt16(1).littleEndian
+            let chLE = channels.littleEndian
+            let rateLE = rate.littleEndian
+            let byteRateLE = UInt32(actualBytesPerSec).littleEndian
+            let blockAlignLE = UInt16(frameAlign).littleEndian
+            let bitsLE = bits.littleEndian
+            let dataSizeLE = UInt32(alignedLen).littleEndian
+
+            out.append(contentsOf: "RIFF".utf8)
+            withUnsafeBytes(of: riffSize) { out.append(contentsOf: $0) }
+            out.append(contentsOf: "WAVEfmt ".utf8)
+            withUnsafeBytes(of: fmtSize) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: audioFmt) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: chLE) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: rateLE) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: byteRateLE) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: blockAlignLE) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: bitsLE) { out.append(contentsOf: $0) }
+            out.append(contentsOf: "data".utf8)
+            withUnsafeBytes(of: dataSizeLE) { out.append(contentsOf: $0) }
+            out.append(wavData.subdata(in: (44 + offset)..<(44 + offset + alignedLen)))
+
+            let offsetSec = Double(offset) / Double(actualBytesPerSec)
+            chunks.append((offsetSec, out))
+            offset += alignedLen
+        }
+        return chunks
+    }
+
+    private nonisolated static func isSilentWavChunkData(_ wavData: Data, threshold: Double = 0.0022) -> Bool {
+        guard wavData.count > 44 + 1600 else { return true }
+        let totalSamples = (wavData.count - 44) / 2
+        let strideStep = max(1, totalSamples / 16_000)
+        var sumSq: Double = 0
+        var peak: Double = 0
+        var count = 0
+        wavData.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress!.advanced(by: 44).assumingMemoryBound(to: Int16.self)
+            var i = 0
+            while i < totalSamples {
+                let v = Double(Int16(littleEndian: ptr[i])) / 32768.0
+                let av = abs(v)
+                if av > peak { peak = av }
+                sumSq += v * v
+                count += 1
+                i += strideStep
+            }
+        }
+        guard count > 0 else { return true }
+        let rms = sqrt(sumSq / Double(count))
+        return rms < threshold || peak < max(0.014, threshold * 5.0)
+    }
+
     private func fetchGroqVerboseSegments(
         audioURL: URL,
         apiKey: String,
@@ -2065,17 +2165,78 @@ final class MeetingRecorder: NSObject, ObservableObject {
         includeWords: Bool = false,
         glossary: String = ""
     ) async -> (segments: [WhisperSeg], words: [WhisperWord], errorMessage: String?) {
-        guard let audioData = try? Data(contentsOf: audioURL), audioData.count > 2048 else {
+        guard let audioData = try? Data(contentsOf: audioURL, options: .mappedIfSafe), audioData.count > 2048 else {
             return ([], [], nil)
         }
-        return await fetchGroqVerboseSegments(
-            audioData: audioData,
-            filename: audioURL.lastPathComponent,
-            apiKey: apiKey,
-            model: model,
-            includeWords: includeWords,
-            glossary: glossary
-        )
+        // Fast path for normal meetings <= 18 MB (~9.3 minutes @ 16kHz PCM16 mono)
+        if audioData.count <= 18_000_000 {
+            return await fetchGroqVerboseSegments(
+                audioData: audioData,
+                filename: audioURL.lastPathComponent,
+                apiKey: apiKey,
+                model: model,
+                includeWords: includeWords,
+                glossary: glossary
+            )
+        }
+
+        // Long meeting chunked path (supports 1-hour to 4-hour+ meetings cleanly under Groq's 25 MB limit!)
+        let chunks = Self.slicePCM16WavChunks(wavData: audioData, maxChunkSeconds: 540)
+        guard !chunks.isEmpty else { return ([], [], nil) }
+
+        var allSegments: [WhisperSeg] = []
+        var allWords: [WhisperWord] = []
+        var lastError: String? = nil
+
+        for (idx, chunk) in chunks.enumerated() {
+            // Skip completely silent 9-minute chunks (saves API quota & prevents silence hallucinations)
+            if Self.isSilentWavChunkData(chunk.wavData) { continue }
+
+            statusText = "Đang chép lời đoạn \(idx + 1)/\(chunks.count) (Groq Whisper)…"
+            var res = await fetchGroqVerboseSegments(
+                audioData: chunk.wavData,
+                filename: "chunk_\(idx + 1)_\(audioURL.lastPathComponent)",
+                apiKey: apiKey,
+                model: model,
+                includeWords: includeWords,
+                glossary: glossary
+            )
+            // Single polite retry on transient HTTP 429 rate-limit during long 3h transcription
+            if res.segments.isEmpty, let err = res.errorMessage, err.contains("429") {
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                res = await fetchGroqVerboseSegments(
+                    audioData: chunk.wavData,
+                    filename: "chunk_\(idx + 1)_\(audioURL.lastPathComponent)",
+                    apiKey: apiKey,
+                    model: model,
+                    includeWords: includeWords,
+                    glossary: glossary
+                )
+            }
+            if let err = res.errorMessage { lastError = err }
+            let offset = chunk.offsetSeconds
+            for s in res.segments {
+                allSegments.append(WhisperSeg(
+                    start: s.start + offset,
+                    end: s.end + offset,
+                    text: s.text,
+                    no_speech_prob: s.no_speech_prob,
+                    avg_logprob: s.avg_logprob,
+                    compression_ratio: s.compression_ratio
+                ))
+            }
+            for w in res.words {
+                allWords.append(WhisperWord(
+                    word: w.word,
+                    start: w.start + offset,
+                    end: w.end + offset
+                ))
+            }
+            if idx + 1 < chunks.count {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+        }
+        return (allSegments, allWords, allSegments.isEmpty ? lastError : nil)
     }
 
     private func fetchGroqVerboseSegments(

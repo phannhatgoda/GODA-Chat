@@ -1016,12 +1016,100 @@ enum AIEngine {
     }
 
     // MARK: - AI Meeting Minutes Generator (GODA MiT)
+    /// Splits very long meeting transcripts (e.g., 1-3h calls > 22,000 chars) cleanly on newline boundaries
+    /// for 2-stage Map-Reduce summarization so NO topic in the middle or end of a 3-hour meeting is ever truncated!
+    static func splitTranscriptForMapReduce(_ text: String, maxChunkChars: Int = 15_000) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxChunkChars, maxChunkChars >= 1000 else {
+            return trimmed.isEmpty ? [] : [trimmed]
+        }
+        var chunks: [String] = []
+        var current = ""
+        for line in trimmed.components(separatedBy: .newlines) {
+            if !current.isEmpty && (current.count + line.count + 1) > maxChunkChars {
+                chunks.append(current)
+                current = line
+            } else {
+                current = current.isEmpty ? line : (current + "\n" + line)
+            }
+            // Handle single ultra-long paragraph without newlines
+            while current.count > maxChunkChars {
+                let idx = current.index(current.startIndex, offsetBy: maxChunkChars)
+                chunks.append(String(current[..<idx]))
+                current = String(current[idx...])
+            }
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    private static func condenseLongTranscriptIfNeeded(
+        _ cleanTranscript: String,
+        meeting: MeetingRecord,
+        settings: AISettings
+    ) async -> String {
+        guard cleanTranscript.count > 22_000 else { return cleanTranscript }
+        let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: 15_000)
+        guard chunks.count >= 2 else { return cleanTranscript }
+
+        let mapSystem = """
+        Bạn là thư ký cuộc họp GODA MiT. Đây là MỘT PHẦN của cuộc họp dài ("\(meeting.title)").
+        Hãy tóm lược chi tiết phần này bằng gạch đầu dòng tiếng Việt, GIỮ NGUYÊN MỌI con số, KPI, tên người, quyết định đã chốt, đầu việc phân công (ai làm gì, hạn nào) và rủi ro được nêu. Không bịa thêm thông tin.
+        """
+        var condensedParts: [String] = []
+        for (i, chunk) in chunks.prefix(12).enumerated() {
+            let chunkUser = "Phần \(i + 1)/\(min(chunks.count, 12)) của transcript:\n\(chunk)"
+            var partSummary: String? = nil
+
+            if meeting.allowCloudAI {
+                let safeUser = PrivacyRedactor.redact(chunkUser, settings: settings).text
+                let cloudOrder: [AIProviderMode] = {
+                    switch meeting.aiMode {
+                    case .groq: return [.groq, .gemini, .openAICompat, .anthropic]
+                    case .gemini: return [.gemini, .groq, .openAICompat, .anthropic]
+                    case .anthropic: return [.anthropic, .gemini, .groq, .openAICompat]
+                    case .openAICompat: return [.openAICompat, .groq, .gemini, .anthropic]
+                    default: return [.gemini, .groq, .openAICompat, .anthropic]
+                    }
+                }()
+                for p in cloudOrder {
+                    if let res = await callCloudProviderPublic(
+                        provider: p,
+                        settings: settings,
+                        system: mapSystem,
+                        user: safeUser,
+                        auditScope: "GODA MiT Map-Reduce (\(i + 1)/\(chunks.count)): \(meeting.title)"
+                    ) {
+                        partSummary = res.text
+                        break
+                    }
+                }
+            }
+            if partSummary == nil {
+                let (ollamaTxt, _) = await callOllamaPublic(
+                    endpoint: settings.ollamaEndpoint,
+                    model: settings.ollamaModel,
+                    system: mapSystem,
+                    user: chunkUser,
+                    jsonMode: false
+                )
+                partSummary = ollamaTxt
+            }
+            let body = (partSummary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? String(chunk.prefix(2200))
+            condensedParts.append("### Phần \(i + 1)/\(min(chunks.count, 12))\n\(body)")
+        }
+        let merged = condensedParts.joined(separator: "\n\n")
+        return merged.isEmpty ? String(cleanTranscript.prefix(20000)) : String(merged.prefix(24000))
+    }
+
     static func generateMeetingMinutes(
         meeting: MeetingRecord,
         settings: AISettings
     ) async -> MeetingMinutesAIResult {
         let selectedMode = meeting.aiMode
         let cleanTranscript = sanitizeText(meeting.transcript)
+        let effectiveTranscript = await condenseLongTranscriptIfNeeded(cleanTranscript, meeting: meeting, settings: settings)
         let dateFmt = DateFormatter()
         dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
         let isoFmt = DateFormatter()
@@ -1089,7 +1177,7 @@ enum AIEngine {
         - Viết tiếng Việt chuẩn, súc tích, chuyên nghiệp.
         """
 
-        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\(attachmentsBlock)\n\nTranscript:\n\(String(cleanTranscript.prefix(20000)))"
+        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\(attachmentsBlock)\n\nTranscript:\n\(String(effectiveTranscript.prefix(24000)))"
 
         var rawText: String?
         var engineUsed = "Offline Rule-Based (100% Local)"

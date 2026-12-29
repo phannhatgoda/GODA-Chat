@@ -148,6 +148,7 @@ swiftc \
   -framework AuthenticationServices \
   -framework EventKit \
   -framework Network \
+  -framework IOKit \
   -framework PDFKit \
   -framework Vision \
   -lsqlite3 \

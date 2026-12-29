@@ -50,12 +50,16 @@ enum MeetingScheduleEngine {
             if lu.contains("meet.google.com/") { return (u, .googleMeet) }
             if lu.contains("teams.microsoft.com/") || lu.contains("teams.live.com/") { return (u, .msTeams) }
             if lu.contains("zoom.us/") || lu.contains("zoom.com/") { return (u, .zoom) }
+            if lu.contains("webex.com/") { return (u, .webex) }
             if lu.contains("onmeeting") || lu.contains("meet.fpt") || lu.contains("chat.fpt.com") { return (u, .fptChat) }
             if lu.contains("zalo.me/") || lu.contains("chat.zalo.me/") { return (u, .zalo) }
-            if lu.contains("webex.com/") || lu.contains("meet.jit.si/") || lu.contains("larksuite.com/vc") { return (u, .other) }
+            if lu.contains("meet.jit.si/") || lu.contains("larksuite.com/vc") { return (u, .other) }
         }
 
         // Fallback: platform keywords even without URL
+        if lower.contains("webex") {
+            return (urls.first, .webex)
+        }
         if lower.contains("google meet") || lower.contains("gg meet") || lower.contains("gmeet") {
             return (urls.first, .googleMeet)
         }

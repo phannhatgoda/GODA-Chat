@@ -44,6 +44,7 @@ final class AppState: ObservableObject {
 
     let pool = WebViewPool()
     let digest = DigestManager()
+    let autoJoinBot = MeetingAutoJoinController()
     let updateManager = UpdateManager.shared
 
     private let configURL: URL
@@ -103,9 +104,11 @@ final class AppState: ObservableObject {
         updateManager.autoInstallEnabled = { [weak self] in self?.config.autoInstallUpdates ?? false }
 
         wireCallbacks()
+        wireAutoJoinBot()
         startTimers()
         observeScreenSleep()
         startMeetingDetector()
+        refreshMeetingSleepStandby()
         _ = LicenseManager.shared
         DatabaseStore.shared.pruneOlderThan(days: config.aiSettings.retentionDays)
         _ = purgeExpiredMeetingAttachments()
@@ -388,12 +391,44 @@ final class AppState: ObservableObject {
             self.startDetectedMeeting(label: label)
         }
         meetingDetector.onAutoStopMeeting = { [weak self] in
-            self?.stopActiveMeetingRecording(autoStopped: true)
+            guard let self else { return }
+            // Never let generic call-end heuristic prematurely stop an active Auto-Join Bot meeting!
+            if self.autoJoinBot.isActive && !self.autoJoinBot.isSetupLoginMode { return }
+            self.stopActiveMeetingRecording(autoStopped: true)
         }
         meetingDetector.startMonitoring()
     }
 
+    private func wireAutoJoinBot() {
+        autoJoinBot.onAutoLeaveTriggered = { [weak self] reason in
+            guard let self else { return }
+            self.showToast(reason)
+            if self.meetingRecorder.isRecording {
+                self.stopActiveMeetingRecording(autoStopped: true)
+            }
+        }
+        autoJoinBot.onManualLeaveAndStop = { [weak self] in
+            guard let self else { return }
+            self.autoJoinBot.leaveAndClose(silent: false)
+            if self.meetingRecorder.isRecording {
+                self.stopActiveMeetingRecording(autoStopped: false)
+            } else {
+                self.showToast("Đã rời phòng họp tự động")
+            }
+        }
+    }
+
+    func refreshMeetingSleepStandby() {
+        SystemSleepGuard.shared.updateScheduledStandby(
+            meetings: scheduledMeetings,
+            enabled: config.autoJoinKeepMacAwake
+        )
+    }
+
     func stopActiveMeetingRecording(autoStopped: Bool = false) {
+        if autoJoinBot.isActive && !autoJoinBot.isSetupLoginMode {
+            autoJoinBot.leaveAndClose(silent: false)
+        }
         guard meetingRecorder.isRecording else { return }
         let targetID = activeRecordingMeetingID
         let shouldAutoBrief = (targetID != nil && targetID == activeAutoBriefMeetingID)
@@ -530,12 +565,14 @@ final class AppState: ObservableObject {
         }
         scheduledMeetings.sort { $0.startAt < $1.startAt }
         DatabaseStore.shared.saveScheduledMeeting(copy)
+        refreshMeetingSleepStandby()
     }
 
     func deleteScheduledMeeting(_ id: UUID) {
         if activeUpcomingBanner?.id == id { activeUpcomingBanner = nil }
         scheduledMeetings.removeAll(where: { $0.id == id })
         DatabaseStore.shared.deleteScheduledMeeting(id: id)
+        refreshMeetingSleepStandby()
     }
 
     func syncAllCalendars(includeApple: Bool? = nil, silent: Bool = false) async {
@@ -650,10 +687,22 @@ final class AppState: ObservableObject {
 
     func joinAndRecordScheduledMeeting(_ item: ScheduledMeeting, absentMode: Bool = false) {
         activeUpcomingBanner = nil
+        var startedBuiltInBot = false
         if let urlStr = item.meetingURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let url = URL(string: urlStr),
-           (url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https") {
-            NSWorkspace.shared.open(url)
+           !urlStr.isEmpty {
+            if config.autoJoinUseBuiltInBot {
+                startedBuiltInBot = autoJoinBot.startAutoJoin(
+                    meeting: item,
+                    absentMode: absentMode,
+                    displayName: config.autoJoinBotDisplayName,
+                    email: config.autoJoinBotEmail
+                )
+            }
+            if !startedBuiltInBot,
+               let url = URL(string: urlStr),
+               (url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https") {
+                NSWorkspace.shared.open(url)
+            }
         }
 
         let defaultAI = config.aiSettings.godaMitDefaultAIMode
@@ -691,13 +740,21 @@ final class AppState: ObservableObject {
             meetingDetector.notifyRecordingStarted(fromCall: item.meetingURL != nil)
         }
 
-        NSApp.activate(ignoringOtherApps: true)
-        if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
-            win.makeKeyAndOrderFront(nil)
+        if !startedBuiltInBot {
+            NSApp.activate(ignoringOtherApps: true)
+            if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                win.makeKeyAndOrderFront(nil)
+            }
         }
-        showToast(absentMode
-                  ? "Chế độ họp thay: đã mở link & bắt đầu ghi âm — sẽ tự viết biên bản khi hết giờ!"
-                  : "Đã mở cuộc họp \"\(item.title)\" & bật ghi âm GODA MiT!")
+        if startedBuiltInBot {
+            showToast(absentMode
+                      ? "Bot Họp thay: đã mở phòng, tắt Mic/Cam ảo & tự bấm Tham gia — sẽ tự dừng & viết biên bản khi hết giờ!"
+                      : "Bot Tự vào họp: đã mở phòng & tự bấm Tham gia cùng ghi âm GODA MiT!")
+        } else {
+            showToast(absentMode
+                      ? "Chế độ họp thay: đã mở link & bắt đầu ghi âm — sẽ tự viết biên bản khi hết giờ!"
+                      : "Đã mở cuộc họp \"\(item.title)\" & bật ghi âm GODA MiT!")
+        }
     }
 
     func checkScheduledMeetingsDue(now: Date = Date()) {
@@ -759,6 +816,7 @@ final class AppState: ObservableObject {
             }
         }
         if changed { objectWillChange.send() }
+        refreshMeetingSleepStandby()
 
         // 3) Periodic silent calendar sync every 15 minutes
         let hasCalendarSync = config.enableAppleCalendarSync || config.calendarFeeds.contains(where: { $0.enabled })
@@ -897,6 +955,7 @@ final class AppState: ObservableObject {
     func saveConfig() {
         pool.openFilesAfterDownload = config.openFilesAfterDownload
         pool.syncAccounts(config.accounts)
+        refreshMeetingSleepStandby()
         NotificationManager.shared.updateDockBadge(total: config.showDockBadge ? totalUnread : 0)
         NotificationCenter.default.post(name: .godaRefreshStatusBar, object: nil)
         let encoder = JSONEncoder()

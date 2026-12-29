@@ -18,6 +18,7 @@ final class MeetingScheduleVM: ObservableObject {
     @Published var isDropTargeted: Bool = false
     @Published var editingMeeting: ScheduledMeeting? = nil
     @Published var showICSManagerPopover: Bool = false
+    @Published var showAutoJoinPopover: Bool = false
     @Published var newFeedName: String = ""
     @Published var newFeedURL: String = ""
     @Published var showPastMeetings: Bool = false
@@ -27,6 +28,7 @@ final class MeetingScheduleVM: ObservableObject {
 struct MeetingScheduleView: View {
     @EnvironmentObject var app: AppState
     @StateObject private var vm = MeetingScheduleVM()
+    @ObservedObject private var sleepGuard = SystemSleepGuard.shared
 
     private var now: Date { Date() }
 
@@ -55,6 +57,7 @@ struct MeetingScheduleView: View {
             // Compact Top Header + Sync Bar + Collapsible Quick-Ingest
             VStack(alignment: .leading, spacing: 10) {
                 headerAndSyncBar
+                AutoJoinBotLiveBanner(bot: app.autoJoinBot)
                 quickIngestStrip
                 if conflictMeetingCount > 0 && vm.viewMode == .list {
                     conflictRadarCard
@@ -147,6 +150,16 @@ struct MeetingScheduleView: View {
                         .padding(.vertical, 3)
                         .background(Color.red, in: Capsule())
                 }
+                if sleepGuard.isPreventingSleep {
+                    Label(sleepGuard.activeReasonLabel, systemImage: "bolt.shield.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(GodaTheme.goldText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(GodaTheme.goldTint, in: Capsule())
+                        .overlay(Capsule().stroke(GodaTheme.goldHover.opacity(0.45), lineWidth: 0.7))
+                        .lineLimit(1)
+                }
                 if app.isSyncingCalendars || vm.isParsing {
                     HStack(spacing: 5) {
                         ProgressView().scaleEffect(0.55).frame(width: 13, height: 13)
@@ -230,6 +243,20 @@ struct MeetingScheduleView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                Button {
+                    vm.showAutoJoinPopover.toggle()
+                } label: {
+                    Label("Bot Tự Vào Họp", systemImage: "person.wave.2.fill")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.bordered)
+                .tint(Color(hex: "#C9853E"))
+                .controlSize(.small)
+                .popover(isPresented: $vm.showAutoJoinPopover) {
+                    autoJoinSettingsPopover
+                }
+                .help("Cấu hình Bot tự bấm Join, tắt Mic/Cam ảo, chống ngủ máy và đăng nhập sẵn Webex / Meet / Teams")
 
                 Spacer()
 
@@ -1515,6 +1542,113 @@ struct MeetingScheduleView: View {
     private func formatDayTimeRange(_ start: Date, _ end: Date) -> String {
         "\(formatShortDay(start)) \(formatTime(start))–\(formatTime(end))"
     }
+
+    private var detectedWebexPortalURL: String {
+        for m in app.scheduledMeetings {
+            if let raw = m.meetingURL,
+               let url = URL(string: raw),
+               let host = url.host?.lowercased(),
+               host.contains("webex.com") {
+                return "https://\(host)"
+            }
+        }
+        return "https://web.webex.com"
+    }
+
+    private var autoJoinSettingsPopover: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label("Bot Tự Vào Họp (Chạy local trên Mac)", systemImage: "person.wave.2.fill")
+                    .font(.headline)
+                    .foregroundColor(GodaTheme.navy)
+                Spacer()
+                if sleepGuard.isPreventingSleep {
+                    Text("CHỐNG NGỦ BẬT")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: "#C9853E"), in: Capsule())
+                }
+            }
+
+            Text("Tự mở phòng họp trong trình duyệt tích hợp, chặn popup mở app ngoài, tắt Mic/Cam ảo (khi họp thay), tự bấm Tham gia, giữ máy không ngủ và tự rời phòng + viết biên bản khi xong.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+
+            Toggle("Dùng trình duyệt Bot tích hợp (tự bấm Join & rời phòng)", isOn: $app.config.autoJoinUseBuiltInBot)
+                .font(.caption)
+                .onChange(of: app.config.autoJoinUseBuiltInBot) { _, _ in app.saveConfig() }
+
+            Toggle("Giữ máy Mac không ngủ khi có lịch tự vào họp (IOKit)", isOn: $app.config.autoJoinKeepMacAwake)
+                .font(.caption)
+                .onChange(of: app.config.autoJoinKeepMacAwake) { _, _ in app.saveConfig() }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Thông tin khách (nếu phòng họp yêu cầu nhập tên/email):")
+                    .font(.caption2.bold())
+                    .foregroundColor(.secondary)
+                TextField("Tên hiển thị (vd: Nhật - GODA MiT)", text: $app.config.autoJoinBotDisplayName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .onChange(of: app.config.autoJoinBotDisplayName) { _, _ in app.saveConfig() }
+                TextField("Email công ty (tùy chọn — Webex đôi khi yêu cầu)", text: $app.config.autoJoinBotEmail)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .onChange(of: app.config.autoJoinBotEmail) { _, _ in app.saveConfig() }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Đăng nhập sẵn 1 lần (lưu cookie SSO vĩnh viễn cho Bot):")
+                    .font(.caption2.bold())
+                    .foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    Button {
+                        vm.showAutoJoinPopover = false
+                        app.autoJoinBot.openSetupBrowser(urlString: detectedWebexPortalURL, title: "Webex (\(URL(string: detectedWebexPortalURL)?.host ?? "webex.com"))")
+                    } label: {
+                        Label("Webex", systemImage: "video.badge.checkmark").font(.caption2.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(hex: "#0078D4"))
+                    .controlSize(.small)
+
+                    Button {
+                        vm.showAutoJoinPopover = false
+                        app.autoJoinBot.openSetupBrowser(urlString: "https://meet.google.com", title: "Google Meet")
+                    } label: {
+                        Label("Google Meet", systemImage: "video.fill").font(.caption2.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        vm.showAutoJoinPopover = false
+                        app.autoJoinBot.openSetupBrowser(urlString: "https://teams.microsoft.com", title: "Microsoft Teams")
+                    } label: {
+                        Label("Teams", systemImage: "person.3.fill").font(.caption2.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        vm.showAutoJoinPopover = false
+                        app.autoJoinBot.openSetupBrowser(urlString: "https://zoom.us/signin", title: "Zoom")
+                    } label: {
+                        Label("Zoom", systemImage: "video.circle").font(.caption2.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 450)
+    }
 }
 
 // MARK: - Confirm / Edit Scheduled Meeting Sheet
@@ -1636,5 +1770,66 @@ struct ScheduledMeetingEditorSheet: View {
         }
         .padding(18)
         .frame(width: 520, height: 500)
+    }
+}
+
+// MARK: - Active Auto-Join Bot Live Banner
+
+private struct AutoJoinBotLiveBanner: View {
+    @ObservedObject var bot: MeetingAutoJoinController
+
+    var body: some View {
+        if bot.isActive && !bot.isSetupLoginMode {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(bot.phase == .inMeeting ? Color.green : Color(hex: "#C9853E"))
+                    .frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(bot.isAbsentMode ? "Bot Họp thay đang hoạt động:" : "Bot Tự vào họp đang chạy:")
+                            .font(.caption.bold())
+                            .foregroundColor(GodaTheme.navy)
+                        Text(bot.currentMeetingTitle)
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                        Text(bot.phase.rawValue)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(bot.phase == .inMeeting ? .green : Color(hex: "#1E40AF"))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((bot.phase == .inMeeting ? Color.green : Color(hex: "#1E40AF")).opacity(0.12), in: Capsule())
+                    }
+                    if !bot.statusDetail.isEmpty {
+                        Text(bot.statusDetail)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button {
+                    bot.focusWindow()
+                } label: {
+                    Label("Xem phòng họp", systemImage: "macwindow")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    bot.onManualLeaveAndStop?()
+                } label: {
+                    Label("Rời phòng & Dừng", systemImage: "phone.down.fill")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(GodaTheme.goldTint, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(GodaTheme.goldHover.opacity(0.55), lineWidth: 1))
+        }
     }
 }
