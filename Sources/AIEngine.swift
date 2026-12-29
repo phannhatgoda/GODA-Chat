@@ -1337,7 +1337,7 @@ enum AIEngine {
         var out: [MeetingRecorder.DiarizedUtterance] = []
         for (idx, item) in list.enumerated() {
             let txt = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard txt.count >= 2 else { continue }
+            guard txt.count >= 2, !MeetingRecorder.isWhisperHallucinationText(txt) else { continue }
             var spk = (item.speaker ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if spk.isEmpty || spk.lowercased() == "unknown" || spk.lowercased() == "không rõ" {
                 spk = "Speaker 1"

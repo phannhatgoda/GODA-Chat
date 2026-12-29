@@ -1636,41 +1636,84 @@ final class MeetingRecorder: NSObject, ObservableObject {
         var text: String
     }
 
-    /// Computes RMS energy (0.0...1.0) of a 16-bit PCM WAV track safely without loading huge arrays.
-    nonisolated static func wavTrackRMS(url: URL) -> Double {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count > 44 else { return 0 }
+    /// Computes RMS energy and Peak amplitude (0.0...1.0) of a 16-bit PCM WAV track safely.
+    nonisolated static func wavTrackStats(url: URL) -> (rms: Double, peak: Double) {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count > 44 else { return (0, 0) }
         let sampleCount = (data.count - 44) / 2
-        guard sampleCount > 0 else { return 0 }
+        guard sampleCount > 0 else { return (0, 0) }
         let strideStep = max(1, sampleCount / 40_000)
         var sumSq: Double = 0
+        var peak: Double = 0
         var count: Int = 0
         data.withUnsafeBytes { raw in
             let ptr = raw.baseAddress!.advanced(by: 44).assumingMemoryBound(to: Int16.self)
             var idx = 0
             while idx < sampleCount {
                 let v = Double(Int16(littleEndian: ptr[idx])) / 32768.0
+                let av = abs(v)
+                if av > peak { peak = av }
                 sumSq += v * v
                 count += 1
                 idx += strideStep
             }
         }
-        return count > 0 ? sqrt(sumSq / Double(count)) : 0
+        let rms = count > 0 ? sqrt(sumSq / Double(count)) : 0
+        return (rms, peak)
     }
 
-    /// Returns true when `-sys.wav` is missing or completely silent (indicates an offline shared-mic meeting!).
+    /// Computes RMS energy (0.0...1.0) of a 16-bit PCM WAV track safely without loading huge arrays.
+    nonisolated static func wavTrackRMS(url: URL) -> Double {
+        wavTrackStats(url: url).rms
+    }
+
+    /// Returns true when a WAV track is missing or effectively silent (both low RMS and low peak).
     nonisolated static func isSilentAudioTrack(url: URL, threshold: Double = 0.0025) -> Bool {
-        wavTrackRMS(url: url) < threshold
+        let stats = wavTrackStats(url: url)
+        return stats.rms < threshold && stats.peak < max(0.025, threshold * 8.0)
+    }
+
+    /// Detects classic Whisper silence hallucinations (e.g. Vietnamese YouTube outro "Hãy subscribe cho kênh La La School...").
+    nonisolated static func isWhisperHallucinationText(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.count >= 2 else { return true }
+        let hallucinations = [
+            "hãy subscribe", "subscribe cho kênh", "đăng ký kênh",
+            "để không bỏ lỡ những video hấp dẫn", "những video hấp dẫn",
+            "cảm ơn các bạn đã theo dõi", "cảm ơn đã xem", "hẹn gặp lại các bạn",
+            "hẹn gặp lại ở video", "nhấn chuông thông báo",
+            "amara.org", "subtitle by", "subtitles by",
+            "ghiền mì gõ", "la la school",
+            "thanks for watching", "thank you for watching", "thank you yeah"
+        ]
+        return hallucinations.contains(where: { lower.contains($0) })
     }
 
     /// Splits word-level Whisper timestamps into fine-grained utterances at natural speaker pauses
-    /// so offline shared-mic conversations NEVER collapse into 30-second single-speaker walls of text!
+    /// while strictly rejecting silence hallucinations & segments rejected by `cleanWhisperSegment`!
     nonisolated static func splitWordsIntoTurns(
         words: [WhisperWord],
         segments: [WhisperSeg],
         pauseThreshold: Double = 0.65,
         sentencePauseThreshold: Double = 0.32
     ) -> [DiarizedUtterance] {
-        let cleanedWords = words.filter { !$0.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // 1) Respect segment-level quality & hallucination filtering first!
+        var validRanges: [(Double, Double)] = []
+        if !segments.isEmpty {
+            validRanges = segments.compactMap { seg -> (Double, Double)? in
+                guard cleanWhisperSegment(seg) != nil else { return nil }
+                return (seg.start - 0.15, seg.end + 0.15)
+            }
+            // If Whisper returned segments and EVERY single one was rejected as silence/hallucination, stop immediately!
+            if validRanges.isEmpty { return [] }
+        }
+
+        let cleanedWords = words.filter { w in
+            guard !w.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            if validRanges.isEmpty { return true }
+            let mid = (w.start + w.end) * 0.5
+            return validRanges.contains { mid >= $0.0 && mid <= $0.1 }
+        }
+
         if !cleanedWords.isEmpty {
             var turns: [DiarizedUtterance] = []
             var bufWords: [String] = []
@@ -1684,7 +1727,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     .replacingOccurrences(of: " ?", with: "?")
                     .replacingOccurrences(of: " !", with: "!")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.count >= 2 {
+                if text.count >= 2 && !isWhisperHallucinationText(text) {
                     turns.append(DiarizedUtterance(start: curStart, end: max(curStart, curEnd), speaker: "Speaker 1", text: text))
                 }
                 bufWords.removeAll(keepingCapacity: true)
@@ -1712,7 +1755,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             if !turns.isEmpty { return turns }
         }
 
-        // Fallback: split Whisper segments by sentence punctuation so turns remain atomic
+        // Fallback: split clean Whisper segments by sentence punctuation so turns remain atomic
         var fallback: [DiarizedUtterance] = []
         for s in segments {
             guard let cleaned = cleanWhisperSegment(s) else { continue }
@@ -1721,6 +1764,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             let totalChars = max(1, sentences.reduce(0) { $0 + $1.count })
             var cursor = s.start
             for sent in sentences {
+                guard !isWhisperHallucinationText(sent) else { continue }
                 let frac = Double(sent.count) / Double(totalChars)
                 let sliceDur = max(0.4, dur * frac)
                 fallback.append(DiarizedUtterance(
@@ -1892,6 +1936,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
     /// 2) Gemini Audio Multimodal Diarize (if Gemini key available & Gemini selected or no Groq key)
     /// 3) Groq `whisper-large-v3` (word-level pause segmentation + RMS/ZCR acoustic voice cues) + AI LLM Diarization & Vietnamese Context Polish!
     func transcribeOfflineSharedMic(audioURL: URL, allowCloud: Bool, settings: AISettings) async -> String? {
+        // Guard against sending silent / room-hum-only recordings to Whisper (prevents YouTube outro hallucinations!)
+        if Self.isSilentAudioTrack(url: audioURL, threshold: 0.0025) {
+            statusText = "Không phát hiện giọng nói trong bản ghi âm (âm thanh im lặng)."
+            return nil
+        }
+
         guard allowCloud else {
             statusText = "Họp trực tiếp (Local) — bật 'Cloud OK' để AI tự tách nhiều người nói chuẩn hơn."
             return nil
@@ -1964,11 +2014,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
         let atomicTurns = Self.splitWordsIntoTurns(words: wOut.words, segments: wOut.segments)
         guard !atomicTurns.isEmpty else {
-            statusText = "Không nhận dạng được lời thoại rõ ràng trong file ghi âm."
+            statusText = "Không phát hiện lời thoại rõ ràng trong bản ghi âm."
             return nil
         }
 
         let acousticCues = Self.enrichTurnsWithAcousticCues(atomicTurns, wavURL: audioURL)
+            .filter { $0.rms >= 0.0025 && !Self.isWhisperHallucinationText($0.text) }
+        guard !acousticCues.isEmpty else {
+            statusText = "Không phát hiện giọng nói rõ ràng trong bản ghi âm (đã lọc tiếng im lặng/nhiễu nền)."
+            return nil
+        }
         statusText = "Đang tách lượt người nói & chuẩn hóa tiếng Việt theo ngữ cảnh (\(acousticCues.count) câu)…"
 
         if let aiResult = await AIEngine.diarizeAndPolishOfflineTranscript(
@@ -1994,14 +2049,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
         if let cr = seg.compression_ratio, cr > 2.6 { return nil }
         let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 2 else { return nil }
+        if isWhisperHallucinationText(t) { return nil }
         let lower = t.lowercased()
-        let hallucinations = [
-            "hãy subscribe", "đăng ký kênh", "cảm ơn các bạn đã theo dõi",
-            "cảm ơn đã xem", "hẹn gặp lại các bạn", "amara.org", "subtitle by",
-            "subtitles by", "ghiền mì gõ", "la la school",
-            "thanks for watching", "thank you for watching", "thank you yeah"
-        ]
-        if hallucinations.contains(where: { lower.contains($0) }) { return nil }
         if (lower == "thank you" || lower == "thank you." || lower == "you" || lower == "yeah"),
            (seg.no_speech_prob ?? 0) > 0.35 {
             return nil
