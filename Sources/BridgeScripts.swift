@@ -246,6 +246,11 @@ enum BridgeScripts {
 
             const best = Math.max(titleCount, domCount, rowUnread);
             if (best > 0) return best;
+            // Messenger dynamically swaps `<link rel="icon">` away from its clean static icon (`qa11ER6rke_.ico`) to a red-dot icon when unread > 0!
+            const iconHref = (document.querySelector('link[rel*="icon" i]')?.href || '').toLowerCase();
+            if (iconHref && iconHref.includes('fbcdn.net') && !iconHref.includes('qa11er6rke_.ico')) {
+              return Math.max(1, stableBadge);
+            }
             if (isFlashingMsg) return Math.max(1, stableBadge);
             return 0;
           };
@@ -253,9 +258,16 @@ enum BridgeScripts {
           const isRedBadgeColor = (bg) => {
             if (!bg) return false;
             const m = bg.match(/rgba?\\((\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i);
-            if (!m) return false;
-            const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
-            return r >= 165 && g <= 95 && b <= 95;
+            if (m) {
+              const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
+              return r >= 165 && g <= 95 && b <= 95;
+            }
+            const srgb = bg.match(/color\\(srgb\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)/i);
+            if (srgb) {
+              const r = parseFloat(srgb[1]), g = parseFloat(srgb[2]), b = parseFloat(srgb[3]);
+              return r >= 0.65 && g <= 0.38 && b <= 0.38;
+            }
+            return false;
           };
 
           const hasRedBg = (el) => {
@@ -316,6 +328,10 @@ enum BridgeScripts {
                 }
               });
               if (convSum > count) count = convSum;
+            }
+            // 3) Fallback: Zalo Web replaces `#favico` with a `data:image/` canvas badge ONLY when unread > 0
+            if (count === 0 && favHref.startsWith('data:image/')) {
+              count = Math.max(1, stableBadge);
             }
             return count;
           };
@@ -479,56 +495,64 @@ enum BridgeScripts {
             }
           };
 
-          setInterval(() => { parseBadge(); }, 3500);
-          let headObserverAttached = false;
-          const attachTitleObserver = () => {
-            if (headObserverAttached) return;
-            const head = document.head || document.documentElement;
-            if (!head) return;
-            headObserverAttached = true;
-            new MutationObserver(() => { checkBadge(); }).observe(head, {
-              childList: true,
-              subtree: true,
-              characterData: true,
-              attributes: true,
-              attributeFilter: ['href']
+          // CRITICAL: ONLY run badge & favicon observers in the top-level main frame!
+          // Hidden/auth/analytics iframes MUST NEVER report `count: 0` or wipe main-frame badges.
+          if (window === window.top) {
+            setInterval(() => { parseBadge(); }, 3500);
+            let headObserverAttached = false;
+            const attachTitleObserver = () => {
+              if (headObserverAttached) return;
+              const head = document.head || document.documentElement;
+              if (!head) return;
+              headObserverAttached = true;
+              new MutationObserver(() => { checkBadge(); }).observe(head, {
+                childList: true,
+                subtree: true,
+                characterData: true,
+                attributes: true,
+                attributeFilter: ['href']
+              });
+            };
+            document.addEventListener('DOMContentLoaded', () => {
+              attachTitleObserver();
+              setTimeout(parseBadge, 1200);
             });
-          };
-          document.addEventListener('DOMContentLoaded', () => {
             attachTitleObserver();
-            setTimeout(parseBadge, 1200);
-          });
-          attachTitleObserver();
-          window.addEventListener('load', () => {
-            attachTitleObserver();
-            setTimeout(parseBadge, 1500);
-          });
+            window.addEventListener('load', () => {
+              attachTitleObserver();
+              setTimeout(parseBadge, 1500);
+            });
 
-          // 4) Clean static favicon lookup (NEVER use dynamic canvas data: URLs or badged favicons with baked giant numbers!)
-          const reportFavicon = () => {
-            if (window.__GODA_ADAPTER__ === 'zalo') {
-              post('godaFavicon', { url: 'https://chat.zalo.me/favicon-96x96.v1.png' });
-              return;
-            }
-            const links = Array.from(document.querySelectorAll('link[rel*="icon" i]'));
-            for (const link of links) {
-              const href = (link.href || '').trim();
-              if (!href || href.startsWith('data:') || href.startsWith('blob:')) continue;
-              if (/(?:favicon|noti|icon)[_-]\\d{1,2}\\.(?:png|ico|svg)(?:$|[?#])|unread|badge/i.test(href)) continue;
-              post('godaFavicon', { url: href });
-              return;
-            }
-          };
-          window.addEventListener('load', () => setTimeout(reportFavicon, 1500));
+            // 4) Clean static favicon lookup (NEVER use dynamic canvas data: URLs, Zalo giant red numbers, or Messenger red-dot icon!)
+            const reportFavicon = () => {
+              if (window.__GODA_ADAPTER__ === 'zalo') {
+                post('godaFavicon', { url: 'https://chat.zalo.me/favicon-96x96.v1.png' });
+                return;
+              }
+              if (window.__GODA_ADAPTER__ === 'messenger') {
+                post('godaFavicon', { url: 'https://static.xx.fbcdn.net/rsrc.php/yO/r/qa11ER6rke_.ico' });
+                return;
+              }
+              const links = Array.from(document.querySelectorAll('link[rel*="icon" i]'));
+              for (const link of links) {
+                const href = (link.href || '').trim();
+                if (!href || href.startsWith('data:') || href.startsWith('blob:')) continue;
+                if (/(?:favicon|noti|icon)[_-]\\d{1,2}\\.(?:png|ico|svg)(?:$|[?#])|unread|badge/i.test(href)) continue;
+                post('godaFavicon', { url: href });
+                return;
+              }
+            };
+            window.addEventListener('load', () => setTimeout(reportFavicon, 1500));
 
-          window.__GODA_CHECK_BADGE__ = () => { parseBadge(); };
+            window.__GODA_CHECK_BADGE__ = () => { parseBadge(); };
 
-          window.__GODA_RESET_BADGE__ = () => {
-            stableBadge = 0;
-            zeroStreak = 0;
-            lastReportedCount = 0;
-            post('godaBadge', { count: 0, title: document.title || '' });
-          };
+            window.__GODA_RESET_BADGE__ = () => {
+              stableBadge = 0;
+              zeroStreak = 0;
+              lastReportedCount = 0;
+              post('godaBadge', { count: 0, title: document.title || '' });
+            };
+          }
 
           // Keep track of text insertion target for Quick Replies
           window.__GODA_INSERT_TEXT__ = (text) => {

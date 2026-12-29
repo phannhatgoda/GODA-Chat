@@ -38,6 +38,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     @Published var favicon: NSImage?
     @Published var lastActiveAt: Date = Date()
     @Published var lastExtractedThreadTitle: String = ""
+    var lastWokeAt: Date = Date()
 
     var onNotification: ((ChatAccount, String, String) -> Void)?
     var onBadgeChanged: ((UUID, Int) -> Void)?
@@ -47,6 +48,8 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     var openFilesAfterDownload: Bool = false
 
     private var popupWindow: NSWindow?
+    private weak var activePopupWebView: WKWebView?
+    private var activePopupShown: Bool = false
     private var activeDownloads: [ObjectIdentifier: (UUID, URL)] = [:]
     private var lastFaviconURL: String = ""
 
@@ -118,6 +121,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     func loadHome() {
         isSleeping = false
         lastActiveAt = Date()
+        lastWokeAt = Date()
         guard let url = URL(string: account.urlString) else { return }
         webView.load(URLRequest(url: url))
     }
@@ -263,13 +267,14 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         return openedCount
     }
 
-    /// Rejects dynamic canvas `data:` / `blob:` favicons and badged favicon URLs (e.g. Zalo's `favicon_1.ico` with giant red numbers baked in!).
+    /// Rejects dynamic canvas `data:` / `blob:` favicons and badged favicon URLs
+    /// (e.g. Zalo's giant red numbers or Messenger's red-dot unread icon!).
     static func isCleanStaticFaviconURL(_ urlString: String, adapter: AdapterKind) -> Bool {
         let lower = urlString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else { return false }
         if lower.contains("unread") || lower.contains("badge") { return false }
         if adapter == .zalo {
-            // Allow standard static Zalo favicon paths (favicon-96x96.png, favicon.ico), reject badged variants like favicon_1.ico / noti_2.png
+            // Allow standard static Zalo favicon paths (favicon-96x96.v1.png, favicon.ico), reject badged variants like favicon_1.ico / noti_2.png
             if let regex = try? NSRegularExpression(pattern: #"(favicon|noti|icon)[_-]\d{1,2}\.(png|ico|svg)"#, options: .caseInsensitive) {
                 let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
                 if regex.firstMatch(in: lower, range: range) != nil {
@@ -277,7 +282,36 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
                 }
             }
         }
+        if adapter == .messenger {
+            // Messenger dynamically swaps `<link rel="icon">` to a hashed fbcdn `.ico` with a red dot baked onto the logo!
+            // Keep ONLY the verified clean dot-free static Messenger icon (`qa11ER6rke_.ico`).
+            return lower.contains("qa11er6rke_.ico")
+        }
         return true
+    }
+
+    /// Detects chat-app outbound link redirectors (e.g. Zalo `l.zalo.me`, Facebook `l.facebook.com`, Outlook SafeLinks)
+    /// that MUST always open in the user's default macOS browser rather than inside an unauthenticated in-app popup!
+    static func isExternalLinkRedirector(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        let redirectorHosts: Set<String> = [
+            "l.zalo.me", "l.facebook.com", "lm.facebook.com", "l.messenger.com",
+            "t.co", "bit.ly", "tinyurl.com"
+        ]
+        if redirectorHosts.contains(host) { return true }
+        if host.hasSuffix(".safelinks.protection.outlook.com") || host == "safelinks.protection.outlook.com" { return true }
+        return false
+    }
+
+    /// Pure unit-testable routing check: returns true if a clicked link / popup destination should open in the user's
+    /// default browser (Chrome/Safari) instead of inside GODA Chat's isolated WebView / SSO popup!
+    static func shouldOpenExternally(_ url: URL, for account: ChatAccount) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else { return false }
+        if isExternalLinkRedirector(url) { return true }
+        guard let host = url.host?.lowercased() else { return false }
+        let allowed = ServiceCatalog.allowedHosts(for: account)
+        return !allowed.contains { h in host == h || host.hasSuffix(".\(h)") }
     }
 
     // MARK: - WKScriptMessageHandler
@@ -292,6 +326,8 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
             webView.evaluateJavaScript("setTimeout(() => { window.__GODA_CHECK_BADGE__?.(); }, 350); setTimeout(() => { window.__GODA_CHECK_BADGE__?.(); }, 1800);")
 
         case "godaBadge":
+            // CRITICAL: ignore hidden/third-party iframes so they NEVER overwrite main-frame unread count back to 0!
+            guard message.frameInfo.isMainFrame else { return }
             guard let dict = message.body as? [String: Any] else { return }
             let count = (dict["count"] as? Int) ?? 0
             let title = (dict["title"] as? String) ?? ""
@@ -302,6 +338,7 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
             }
 
         case "godaFavicon":
+            guard message.frameInfo.isMainFrame else { return }
             guard let dict = message.body as? [String: Any],
                   let urlStr = dict["url"] as? String,
                   Self.isCleanStaticFaviconURL(urlStr, adapter: account.adapter),
@@ -337,6 +374,13 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         isLoading = false
     }
 
+    private func closePopupWindow() {
+        popupWindow?.close()
+        popupWindow = nil
+        activePopupWebView = nil
+        activePopupShown = false
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if navigationAction.shouldPerformDownload {
             decisionHandler(.download)
@@ -353,15 +397,35 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         }
         if scheme == "mailto" || scheme == "tel" {
             NSWorkspace.shared.open(url)
+            if webView === activePopupWebView { closePopupWindow() }
             decisionHandler(.cancel)
             return
         }
-        // Keep SSO / auth domains & same-service navigation inside the isolated WebView
-        if navigationAction.targetFrame == nil {
-            if isAllowedInApp(url) {
-                webView.load(URLRequest(url: url))
-            } else {
+
+        // Intercept popups created via `window.open('about:blank')` -> `popup.location = externalURL` (Zalo Web / Messenger!)
+        if webView === activePopupWebView {
+            if Self.shouldOpenExternally(url, for: account) {
                 NSWorkspace.shared.open(url)
+                closePopupWindow()
+                decisionHandler(.cancel)
+                return
+            }
+            // Genuine in-app SSO/auth popup (e.g., login.microsoftonline.com, accounts.google.com, id.zalo.me) -> show window!
+            if !activePopupShown {
+                activePopupShown = true
+                popupWindow?.center()
+                popupWindow?.makeKeyAndOrderFront(nil)
+            }
+            decisionHandler(.allow)
+            return
+        }
+
+        // Keep SSO / auth domains & same-service navigation inside the isolated WebView; open external links in default browser!
+        if navigationAction.targetFrame == nil {
+            if Self.shouldOpenExternally(url, for: account) {
+                NSWorkspace.shared.open(url)
+            } else {
+                webView.load(URLRequest(url: url))
             }
             decisionHandler(.cancel)
             return
@@ -387,12 +451,18 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
 
     // MARK: - WKUIDelegate (SSO Popups + Camera/Mic + Alerts)
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        guard let url = navigationAction.request.url else { return nil }
-        if !isAllowedInApp(url) {
+        let reqURL = navigationAction.request.url
+        let scheme = reqURL?.scheme?.lowercased() ?? ""
+        if let url = reqURL, (scheme == "http" || scheme == "https"), Self.shouldOpenExternally(url, for: account) {
             NSWorkspace.shared.open(url)
             return nil
         }
-        // Popup sheet sharing the EXACT same isolated WKWebsiteDataStore (critical for Microsoft/FPT SSO & Zalo OA!)
+
+        // For `about:blank` or empty `window.open()` (Zalo Web opens clicked Google Sheets/Docs/external links via
+        // `const w = window.open('about:blank'); w.location = url;`), create the popup HIDDEN first!
+        // `decidePolicyFor` will either bounce external URLs straight to the default browser with zero popup flash,
+        // or show `popupWindow` cleanly if it navigates to a genuine in-app SSO/auth domain.
+        closePopupWindow()
         let popupWV = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
         popupWV.uiDelegate = self
         popupWV.navigationDelegate = self
@@ -405,17 +475,24 @@ final class AccountWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         )
         win.title = "Đăng nhập — \(account.name)"
         win.contentView = popupWV
-        win.center()
-        win.makeKeyAndOrderFront(nil)
         win.isReleasedWhenClosed = false
         popupWindow = win
+        activePopupWebView = popupWV
+
+        let isImmediateAllowedHTTP = (scheme == "http" || scheme == "https") && reqURL != nil
+        if isImmediateAllowedHTTP {
+            activePopupShown = true
+            win.center()
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            activePopupShown = false
+        }
         return popupWV
     }
 
     func webViewDidClose(_ webView: WKWebView) {
         if popupWindow?.contentView === webView {
-            popupWindow?.close()
-            popupWindow = nil
+            closePopupWindow()
         }
     }
 

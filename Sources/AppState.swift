@@ -47,6 +47,7 @@ final class AppState: ObservableObject {
     private var scheduleTimer: Timer?
     private var autoCaptureTimer: Timer?
     private var badgePollTimer: Timer?
+    private var lastDirectNotifyAt: [UUID: Date] = [:]
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -264,6 +265,8 @@ final class AppState: ObservableObject {
                 DatabaseStore.shared.saveMessages([msg])
             }
 
+            self.lastDirectNotifyAt[account.id] = Date()
+
             if !self.isFocusQuietNow {
                 let allowPreview = self.config.showNotificationPreviewGlobally && !(self.isLocked && self.config.hidePreviewWhenLocked)
                 NotificationManager.shared.postChatNotification(
@@ -279,12 +282,52 @@ final class AppState: ObservableObject {
 
         pool.onBadgeChanged = { [weak self] accID, count in
             guard let self else { return }
+            let previous = self.pool.lastBadges[accID] ?? 0
             self.pool.lastBadges[accID] = count
             let total = self.pool.totalUnread()
             NotificationCenter.default.post(name: .godaRefreshStatusBar, object: nil)
             self.totalUnread = total
             self.objectWillChange.send()
             NotificationManager.shared.updateDockBadge(total: self.config.showDockBadge ? total : 0)
+
+            // Fallback live notification when web apps (Zalo / Messenger / Outlook in WKWebView)
+            // increase unread count WITHOUT calling `window.Notification`!
+            // Ignore initial 12s after tab wake/launch so pre-existing unread counts don't spam startup alerts.
+            let awakeSeconds = self.pool.existingSession(for: accID).map { Date().timeIntervalSince($0.lastWokeAt) } ?? 0
+            if awakeSeconds >= 12.0, count > previous,
+               let account = self.config.accounts.first(where: { $0.id == accID }),
+               account.notificationsEnabled {
+                let isActivelyViewing = NSApp.isActive && self.activeAccount?.id == accID
+                let recentDirectNotif = self.lastDirectNotifyAt[accID].map { Date().timeIntervalSince($0) < 6.0 } ?? false
+                if !isActivelyViewing && !recentDirectNotif {
+                    let delta = count - previous
+                    let title = delta == 1 ? "Có tin nhắn mới" : "Có \(delta) tin nhắn mới"
+                    let body = "Tổng \(count) mục chưa đọc trong \(account.name) — bấm để mở xem."
+                    let item = NotificationItem(
+                        accountID: account.id,
+                        accountName: account.name,
+                        threadID: nil,
+                        title: title,
+                        body: body,
+                        receivedAt: Date(),
+                        isRead: false
+                    )
+                    self.notifications.insert(item, at: 0)
+                    if self.notifications.count > 200 { self.notifications.removeLast() }
+                    DatabaseStore.shared.saveNotification(item)
+                    if !self.isFocusQuietNow {
+                        let allowPreview = self.config.showNotificationPreviewGlobally && !(self.isLocked && self.config.hidePreviewWhenLocked)
+                        NotificationManager.shared.postChatNotification(
+                            account: account,
+                            title: title,
+                            body: body,
+                            showPreviewGlobally: allowPreview,
+                            soundEnabled: self.config.notificationSoundEnabled,
+                            autoDismissSeconds: self.config.notificationAutoDismissSeconds
+                        )
+                    }
+                }
+            }
         }
 
         pool.onFaviconChanged = { [weak self] _ in
