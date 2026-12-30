@@ -1015,9 +1015,36 @@ enum AIEngine {
         return (offline, offline.isEmpty ? (engineUsed.isEmpty ? "Offline" : engineUsed) : "Offline Heuristic", note)
     }
 
-    // MARK: - AI Meeting Minutes Generator (GODA MiT)
-    /// Splits very long meeting transcripts (e.g., 1-3h calls > 22,000 chars) cleanly on newline boundaries
-    /// for 2-stage Map-Reduce summarization so NO topic in the middle or end of a 3-hour meeting is ever truncated!
+    // MARK: - AI Meeting Minutes Generator (GODA MiT — Executive Boardroom Engine)
+
+    /// Pre-synthesis transcript noise scrubber: strips Whisper hallucination / prompt-echo / foreign-script lines
+    /// even on recordings made with older versions before sending to AI for meeting minutes!
+    static func scrubTranscriptNoiseBeforeMinutes(_ raw: String) -> (cleaned: String, removedLines: Int) {
+        let lines = raw.components(separatedBy: .newlines)
+        var kept: [String] = []
+        var removed = 0
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            // Extract spoken body after `[MM:SS] Speaker:` prefix when present
+            var body = trimmed
+            if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
+                let afterBracket = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
+                if let colon = afterBracket.firstIndex(of: ":") {
+                    body = String(afterBracket[afterBracket.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            if MeetingRecorder.isWhisperHallucinationText(body) {
+                removed += 1
+                continue
+            }
+            kept.append(trimmed)
+        }
+        return (kept.joined(separator: "\n"), removed)
+    }
+
+    /// Splits very long meeting transcripts cleanly on newline boundaries for 2-stage Map-Reduce summarization
+    /// when exceeding single-pass context budget (e.g., local Ollama >16k chars or Cloud summits >110k chars).
     static func splitTranscriptForMapReduce(_ text: String, maxChunkChars: Int = 15_000) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > maxChunkChars, maxChunkChars >= 1000 else {
@@ -1048,20 +1075,33 @@ enum AIEngine {
         meeting: MeetingRecord,
         settings: AISettings
     ) async -> String {
-        guard cleanTranscript.count > 22_000 else { return cleanTranscript }
-        let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: 15_000)
+        // Cloud LLMs (Gemini 2.5 Flash 1M ctx, Groq/OpenAI/Claude 128k-200k ctx) read 1-3h meetings
+        // in ONE single full-context pass (up to 110,000 chars) so ZERO nuance, figures or cross-topic threads are lost!
+        let willUseCloud = meeting.allowCloudAI && (
+            meeting.aiMode.isCloud
+            || (meeting.aiMode == .localFirst && settings.allowFallbackToCloud)
+        )
+        let directLimit = willUseCloud ? 110_000 : 18_000
+        guard cleanTranscript.count > directLimit else { return cleanTranscript }
+
+        let chunkLimit = willUseCloud ? 26_000 : 13_000
+        let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: chunkLimit)
         guard chunks.count >= 2 else { return cleanTranscript }
 
         let mapSystem = """
-        Bạn là thư ký cuộc họp GODA MiT. Đây là MỘT PHẦN của cuộc họp dài ("\(meeting.title)").
-        Hãy tóm lược chi tiết phần này bằng gạch đầu dòng tiếng Việt, GIỮ NGUYÊN MỌI con số, KPI, tên người, quyết định đã chốt, đầu việc phân công (ai làm gì, hạn nào) và rủi ro được nêu. Không bịa thêm thông tin.
+        Bạn là thư ký điều hành cao cấp của GODA MiT. Đây là MỘT PHẦN của cuộc họp dài ("\(meeting.title)").
+        Hãy trích xuất ĐẦY ĐỦ & CHI TIẾT mọi nội dung quan trọng của phần này bằng gạch đầu dòng tiếng Việt:
+        - GIỮ NGUYÊN 100% mọi con số, tỷ lệ %, hệ số, mốc ngày tháng, định mức, KPI, ngân sách.
+        - GIỮ NGUYÊN ĐÚNG tên riêng nhân sự (Anh/Chị...), chi nhánh, bộ phận và bài toán/nỗi đau/giải pháp cụ thể họ nêu.
+        - Phân biệt rõ cái gì ĐÃ CHỐT và cái gì mới ĐỀ XUẤT / ĐỊNH HƯỚNG.
+        - Tự bỏ qua mọi đoạn nhiễu âm thanh hoặc lỗi nhận dạng giọng nói vô nghĩa. Không bịa thêm thông tin.
         """
         var condensedParts: [String] = []
         for (i, chunk) in chunks.prefix(12).enumerated() {
             let chunkUser = "Phần \(i + 1)/\(min(chunks.count, 12)) của transcript:\n\(chunk)"
             var partSummary: String? = nil
 
-            if meeting.allowCloudAI {
+            if willUseCloud {
                 let safeUser = PrivacyRedactor.redact(chunkUser, settings: settings).text
                 let cloudOrder: [AIProviderMode] = {
                     switch meeting.aiMode {
@@ -1078,7 +1118,9 @@ enum AIEngine {
                         settings: settings,
                         system: mapSystem,
                         user: safeUser,
-                        auditScope: "GODA MiT Map-Reduce (\(i + 1)/\(chunks.count)): \(meeting.title)"
+                        auditScope: "GODA MiT Map-Reduce (\(i + 1)/\(chunks.count)): \(meeting.title)",
+                        jsonMode: false,
+                        maxTokens: 3500
                     ) {
                         partSummary = res.text
                         break
@@ -1096,11 +1138,199 @@ enum AIEngine {
                 partSummary = ollamaTxt
             }
             let body = (partSummary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? String(chunk.prefix(2200))
+                ?? String(chunk.prefix(3500))
             condensedParts.append("### Phần \(i + 1)/\(min(chunks.count, 12))\n\(body)")
         }
         let merged = condensedParts.joined(separator: "\n\n")
-        return merged.isEmpty ? String(cleanTranscript.prefix(20000)) : String(merged.prefix(24000))
+        let finalCap = willUseCloud ? 60_000 : 22_000
+        return merged.isEmpty ? String(cleanTranscript.prefix(finalCap)) : String(merged.prefix(finalCap))
+    }
+
+    struct ExecutiveMinutesPayload: Codable {
+        var executiveSubject: String?
+        var mentionedParticipants: [String]?
+        var summary: String?
+        var topics: [MinutesTopic]?
+        var discussions: [String]? // Backwards-compatible fallback for smaller local models
+        var decisions: [String]?
+        var orientations: [String]?
+        var actionItems: [MinutesAction]?
+        var risks: [String]?
+        var pendingConfirmations: [String]?
+        var nextSteps: [String]?
+        var qualityNote: String?
+
+        struct MinutesTopic: Codable {
+            var title: String?
+            var points: [MinutesPoint]?
+        }
+        struct MinutesPoint: Codable {
+            var heading: String?
+            var detail: String?
+            var subPoints: [String]?
+        }
+        struct MinutesAction: Codable {
+            var task: String?
+            var owner: String?
+            var dueDate: String?
+            var priority: String?
+        }
+    }
+
+    /// Pure, unit-testable Executive Boardroom Markdown renderer combining deep topic hierarchy (File 1)
+    /// with corporate structured tables & pending-confirmation audit (File 2).
+    static func renderExecutiveMinutesMarkdown(
+        meeting: MeetingRecord,
+        payload: ExecutiveMinutesPayload,
+        actions: [MeetingActionItem],
+        removedNoiseLines: Int
+    ) -> String {
+        let dateFmt = DateFormatter()
+        dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
+
+        let mentionedList = (payload.mentionedParticipants ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let rawMetaAttendees = meeting.attendees.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Prefer real people/units extracted from the transcript over generic schedule descriptions
+        let participantsLine: String = {
+            if !mentionedList.isEmpty {
+                return mentionedList.joined(separator: ", ")
+            }
+            if !rawMetaAttendees.isEmpty { return rawMetaAttendees }
+            return "(chưa ghi nhận)"
+        }()
+
+        let subjectLine = payload.executiveSubject?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentNames = meeting.attachments.map { "[\($0.kind.rawValue)] \($0.name)" }
+
+        var lines: [String] = []
+        lines.append("# BIÊN BẢN CUỘC HỌP: \(meeting.title)")
+        lines.append("")
+        lines.append("## I. Thông tin chung")
+        lines.append("- **Thời gian:** \(dateFmt.string(from: meeting.meetingDate))")
+        lines.append("- **Địa điểm / Kênh:** \(meeting.location)")
+        if let subj = subjectLine, !subj.isEmpty {
+            lines.append("- **Chủ đề trọng tâm:** \(subj)")
+        }
+        lines.append("- **Thành phần tham dự / Được nhắc đến:** \(participantsLine)")
+        lines.append("- **Mẫu biên bản:** \(meeting.template.rawValue)")
+        if !attachmentNames.isEmpty {
+            lines.append("- **Tài liệu / Link đối chiếu:** \(attachmentNames.joined(separator: "; "))")
+        }
+
+        lines.append("")
+        lines.append("## II. Tóm tắt điều hành")
+        lines.append(payload.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                     ? payload.summary!.trimmingCharacters(in: .whitespacesAndNewlines)
+                     : "(Chưa có tóm tắt)")
+
+        lines.append("")
+        lines.append("## III. Nội dung thảo luận theo chuyên đề")
+        let topics = (payload.topics ?? []).filter { !($0.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !topics.isEmpty {
+            for (idx, topic) in topics.enumerated() {
+                let tTitle = (topic.title ?? "Chuyên đề \(idx + 1)").trimmingCharacters(in: .whitespacesAndNewlines)
+                lines.append("")
+                lines.append("### \(idx + 1). \(tTitle)")
+                let pts = topic.points ?? []
+                for pt in pts {
+                    let h = (pt.heading ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let d = (pt.detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !h.isEmpty && !d.isEmpty {
+                        lines.append("- **\(h):** \(d)")
+                    } else if !d.isEmpty {
+                        lines.append("- \(d)")
+                    } else if !h.isEmpty {
+                        lines.append("- **\(h)**")
+                    }
+                    for sub in (pt.subPoints ?? []) {
+                        let st = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !st.isEmpty {
+                            lines.append("  - \(st)")
+                        }
+                    }
+                }
+            }
+        } else if let d = payload.discussions, !d.isEmpty {
+            for item in d { lines.append("- \(item)") }
+        } else {
+            lines.append("- (Không ghi nhận)")
+        }
+
+        lines.append("")
+        lines.append("## IV. Kết luận, Quyết định & Định hướng triển khai")
+        let decs = (payload.decisions ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let oris = (payload.orientations ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !decs.isEmpty {
+            lines.append("### Quyết định đã chốt")
+            for item in decs { lines.append("- \(item)") }
+        }
+        if !oris.isEmpty {
+            if !decs.isEmpty { lines.append("") }
+            lines.append("### Định hướng & Chỉ đạo triển khai")
+            for item in oris { lines.append("- \(item)") }
+        }
+        if decs.isEmpty && oris.isEmpty {
+            lines.append("- (Chưa có quyết định cụ thể được chốt)")
+        }
+
+        lines.append("")
+        lines.append("## V. Kế hoạch hành động (Action Items)")
+        if actions.isEmpty {
+            lines.append("- (Không có đầu việc mới)")
+        } else {
+            lines.append("| STT | Hạng mục công việc | Người / Đơn vị phụ trách | Thời hạn | Mức độ |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for (idx, a) in actions.enumerated() {
+                let cleanTask = a.task.replacingOccurrences(of: "|", with: "/").replacingOccurrences(of: "\n", with: " ")
+                let cleanOwner = a.owner.replacingOccurrences(of: "|", with: "/").replacingOccurrences(of: "\n", with: " ")
+                let due = (a.dueDate?.isEmpty == false) ? a.dueDate! : "Cần thống nhất"
+                let prioLabel: String = {
+                    switch a.priority.lowercased() {
+                    case "high": return "Cao"
+                    case "low": return "Thấp"
+                    default: return "Trung bình"
+                    }
+                }()
+                lines.append("| \(idx + 1) | \(cleanTask) | \(cleanOwner) | \(due) | \(prioLabel) |")
+            }
+        }
+
+        let risks = (payload.risks ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let pending = (payload.pendingConfirmations ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let nextSteps = (payload.nextSteps ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+
+        if !risks.isEmpty || !pending.isEmpty {
+            lines.append("")
+            lines.append("## VI. Rủi ro & Các nội dung cần xác nhận bổ sung")
+            if !risks.isEmpty {
+                lines.append("### Rủi ro & Lưu ý vận hành")
+                for item in risks { lines.append("- \(item)") }
+            }
+            if !pending.isEmpty {
+                if !risks.isEmpty { lines.append("") }
+                lines.append("### Các nội dung cần xác nhận lại trước khi ban hành")
+                for item in pending { lines.append("- \(item)") }
+            }
+        }
+
+        if !nextSteps.isEmpty {
+            lines.append("")
+            lines.append("## VII. Bước tiếp theo")
+            for item in nextSteps { lines.append("- \(item)") }
+        }
+
+        let qNote = payload.qualityNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !qNote.isEmpty {
+            lines.append("")
+            lines.append("_Ghi chú: \(qNote)_")
+        } else if removedNoiseLines > 0 {
+            lines.append("")
+            lines.append("_Ghi chú: Một số đoạn nhiễu âm thanh hoặc lỗi nhận dạng giọng nói (\(removedNoiseLines) đoạn) đã được tự động lược bỏ để đảm bảo tính chính xác của biên bản._")
+        }
+
+        return lines.joined(separator: "\n")
     }
 
     static func generateMeetingMinutes(
@@ -1108,7 +1338,8 @@ enum AIEngine {
         settings: AISettings
     ) async -> MeetingMinutesAIResult {
         let selectedMode = meeting.aiMode
-        let cleanTranscript = sanitizeText(meeting.transcript)
+        let scrubbed = scrubTranscriptNoiseBeforeMinutes(sanitizeText(meeting.transcript))
+        let cleanTranscript = scrubbed.cleaned.isEmpty ? sanitizeText(meeting.transcript) : scrubbed.cleaned
         let effectiveTranscript = await condenseLongTranscriptIfNeeded(cleanTranscript, meeting: meeting, settings: settings)
         let dateFmt = DateFormatter()
         dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
@@ -1154,30 +1385,53 @@ enum AIEngine {
         """
 
         let systemPrompt = """
-        Bạn là thư ký điều hành chuyên nghiệp (phong cách GODA MiT & Granola).
+        Bạn là Thư ký Ban Điều hành cấp cao (chuẩn văn bản doanh nghiệp & phân tích quản trị chuyên sâu).
         Ngày diễn ra cuộc họp là **\(isoMeetingDate)** (\(dateFmt.string(from: meeting.meetingDate))).
-        Hãy đọc TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối\(userNotesTrimmed.isEmpty ? "" : " VÀ kết hợp chặt chẽ với ghi chú tay nhanh của người dùng")\(attachmentsContext.isEmpty ? "" : " VÀ đối chiếu đầy đủ với tài liệu/slide/link đính kèm") để soạn **Biên bản cuộc họp hoàn chỉnh, đầy đủ MỌI chủ đề chính** (không bỏ sót chủ đề ở đầu hay giữa cuộc gọi).
-        Lưu ý chuẩn hóa lỗi chính tả phổ biến của nhận dạng giọng nói theo ngữ cảnh (vd: "con Asian" -> "con Agent", "bộ sô/bộ sụt" -> "bộ source/mã nguồn", "bill" -> "build", "tích kịch" -> "ticket", "cấp quân bẩn quyền" -> "cấp phân quyền / bản quyền", "2 không 17" / "2.027" -> "2027").\(glossaryNote)\(crossRefRule)\(memorySection)
+        Hãy đọc KỸ TOÀN BỘ transcript cuộc họp tiếng Việt dưới đây từ đầu đến cuối\(userNotesTrimmed.isEmpty ? "" : " VÀ kết hợp chặt chẽ với ghi chú tay nhanh của người dùng")\(attachmentsContext.isEmpty ? "" : " VÀ đối chiếu đầy đủ với tài liệu/slide/link đính kèm") để lập **Biên bản cuộc họp chuyên sâu, chi tiết, giữ trọn mọi chuyên đề, con số, tên nhân sự và lập luận cốt lõi**.
+
+        NGUYÊN TẮC VÀNG ĐỂ BIÊN BẢN ĐẠT CHẤT LƯỢNG CAO NHẤT:
+        1. **Tự nhận diện & bỏ qua đoạn nhiễu ASR**: Nếu đầu/giữa/cuối transcript có câu vô nghĩa, tiếng nước ngoài lạc quẻ, hoặc lỗi nhận dạng nhại từ (vd: "tạm ứng, thanh toán" xuất hiện vô lý khi phòng chưa họp), hãy BỎ QUA hoàn toàn khỏi nội dung biên bản và ghi 1 câu ngắn vào `qualityNote`.
+        2. **Phân nhóm theo Chuyên đề sâu (`topics`)**: Chia nội dung cuộc họp thành 3–8 chuyên đề lớn rõ ràng (vd: "1. Báo cáo kế hoạch chi nhánh", "2. Định hướng Bài toán lớn 2027", "3. Chính sách Lương, Thưởng & Đánh giá"...). Mỗi chuyên đề gồm các điểm cha–con (`heading`, `detail`, `subPoints`) **GIỮ NGUYÊN MỌI CON SỐ, TỶ LỆ %, HỆ SỐ, MỐC NGÀY, ĐỊNH MỨC, VÍ DỤ CỤ THỂ & TÊN NGƯỜI ĐƯỢC NHẮC** (không nén thành 1 câu chung chung!).
+        3. **Trích xuất đúng tên người thật (`mentionedParticipants` & `owner`)**: Gom toàn bộ tên nhân sự/chức danh/đơn vị thực sự xuất hiện trong cuộc họp (vd: Anh Hưng, Anh Khánh, Anh Quang, Anh Thắng, Chị Hằng, Anh Tuấn, Anh Linh...). Trong `actionItems`, ghi ĐÚNG tên người/đơn vị được nhắc giao việc — TUYỆT ĐỐI KHÔNG tự bịa phòng ban chung chung (như "Phòng Marketing", "Bạn") nếu transcript không giao cho họ!
+        4. **Phân tách rạch ròi Quyết định vs Định hướng**: Chỉ đưa vào `decisions` những gì ĐÃ CHỐT rõ ràng; các chỉ đạo/đề xuất đang cân nhắc hoặc cần hoàn thiện thêm đưa vào `orientations`; các số liệu/mốc thời gian/người phụ trách còn thiếu hoặc chưa chốt rõ đưa vào `pendingConfirmations`.
+        5. **Chuẩn hóa lỗi chính tả ASR theo ngữ cảnh**: tự hiểu các từ nghe nhầm phổ biến trong công việc tiếng Việt (vd: "con Asian" -> "Agent", "bill" -> "build", "tích kịch" -> "ticket", "2 không 27" -> "2027").\(glossaryNote)\(crossRefRule)\(memorySection)
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
         {
-          "summary": "Tóm tắt điều hành 2-4 câu súc tích bao quát tất cả chủ đề chính",
-          "discussions": ["Chủ đề/nội dung thảo luận chính 1 (đủ chi tiết & số liệu)", "Chủ đề 2", "Chủ đề 3"],
-          "decisions": ["Quyết định đã chốt 1 (để mảng rỗng [] nếu chỉ trao đổi/chưa chốt)"],
-          "actionItems": [
-            { "task": "Việc cần làm cụ thể bắt đầu bằng động từ", "owner": "Tên người phụ trách", "dueDate": "YYYY-MM-DD hoặc null", "priority": "high|medium|low" }
+          "executiveSubject": "Chủ đề trọng tâm ngắn gọn, chuẩn hành chính",
+          "mentionedParticipants": ["Ban điều hành", "Anh A (Chi nhánh X)", "Chị B"],
+          "summary": "Tóm tắt điều hành 3-5 câu sắc nét bao quát tất cả chuyên đề lớn, con số cốt lõi và kết luận quan trọng nhất",
+          "topics": [
+            {
+              "title": "Tên chuyên đề lớn (không cần đánh số ở đầu)",
+              "points": [
+                {
+                  "heading": "Tiểu mục ngắn gọn (vd: Nguyên tắc lựa chọn / Giải pháp kỹ thuật / Tăng giá cước từ 01/02)",
+                  "detail": "Trình bày đầy đủ, rõ ràng, giữ nguyên mọi con số, tỷ lệ, tên người và bối cảnh thảo luận",
+                  "subPoints": ["Ý triển khai chi tiết hoặc ví dụ cụ thể 1 (có thể để mảng rỗng [])"]
+                }
+              ]
+            }
           ],
-          "risks": ["Rủi ro hoặc điểm cần lưu ý thực sự được nhắc tới"],
-          "nextSteps": ["Bước tiếp theo cụ thể nếu có"]
+          "decisions": ["Quyết định ĐÃ CHỐT cụ thể trong họp"],
+          "orientations": ["Định hướng chỉ đạo / đề xuất trọng tâm cần triển khai"],
+          "actionItems": [
+            { "task": "Hạng mục công việc cụ thể bắt đầu bằng động từ", "owner": "Đúng tên người hoặc đơn vị phụ trách trong họp", "dueDate": "YYYY-MM-DD hoặc mốc cụ thể như 'Trước 01/02' hoặc null", "priority": "high|medium|low" }
+          ],
+          "risks": ["Rủi ro, vướng mắc thực tế được nêu trong họp"],
+          "pendingConfirmations": ["Số liệu, mốc thời gian hoặc chi tiết chưa chốt rõ cần xác nhận lại trước khi ban hành"],
+          "nextSteps": ["Bước tiếp theo cụ thể nếu có"],
+          "qualityNote": "Ghi chú nếu đã lược bỏ đoạn nhiễu âm thanh / lỗi nhận dạng, hoặc chuỗi rỗng"
         }
         QUY TẮC NGHIÊM NGẶT:
-        - CHỈ dùng thông tin thực sự có trong transcript\(userNotesTrimmed.isEmpty ? "" : ", ghi chú tay")\(attachmentsContext.isEmpty ? "" : " và tài liệu đính kèm"), TUYỆT ĐỐI KHÔNG tự bịa thêm đầu việc hay chi tiết không có căn cứ.
-        - TUYỆT ĐỐI KHÔNG đặt `dueDate` trước ngày họp (\(isoMeetingDate)). Nếu cuộc họp không nói rõ ngày hạn của một đầu việc cụ thể thì ĐỂ `dueDate: null` (không tự đoán ngày!).
-        - Viết tiếng Việt chuẩn, súc tích, chuyên nghiệp.
+        - CHỈ dùng thông tin thực sự có trong transcript\(userNotesTrimmed.isEmpty ? "" : ", ghi chú tay")\(attachmentsContext.isEmpty ? "" : " và tài liệu đính kèm"), TUYỆT ĐỐI KHÔNG tự bịa chi tiết không có căn cứ.
+        - TUYỆT ĐỐI KHÔNG đặt `dueDate` là ngày trước ngày họp (\(isoMeetingDate)).
+        - Viết tiếng Việt hành chính doanh nghiệp chuẩn mực, sắc nét, chi tiết và giàu thông tin cho lãnh đạo ra quyết định.
         """
 
-        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\(attachmentsBlock)\n\nTranscript:\n\(String(effectiveTranscript.prefix(24000)))"
+        let promptCap = meeting.allowCloudAI ? 115_000 : 24_000
+        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\(attachmentsBlock)\n\nTranscript:\n\(String(effectiveTranscript.prefix(promptCap)))"
 
         var rawText: String?
         var engineUsed = "Offline Rule-Based (100% Local)"
@@ -1220,28 +1474,28 @@ enum AIEngine {
                 case .gemini:
                     let key = KeychainStore.load(.geminiAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Gemini API key"; continue }
-                    if let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser) {
+                    if let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 8192) {
                         rawText = txt; engineUsed = "Google Gemini (\(settings.geminiModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
                     } else { reason = "Lỗi gọi Gemini API" }
                 case .groq:
                     let key = KeychainStore.load(.groqAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Groq API key"; continue }
-                    if let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser) {
+                    if let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 8192) {
                         rawText = txt; engineUsed = "Groq (\(settings.groqModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
                     } else { reason = "Lỗi gọi Groq API" }
                 case .anthropic:
                     let key = KeychainStore.load(.anthropicAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Claude API key"; continue }
-                    if let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser) {
+                    if let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser, maxTokens: 8192) {
                         rawText = txt; engineUsed = "Claude (\(settings.anthropicModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
                     } else { reason = "Lỗi gọi Claude API" }
                 case .openAICompat:
                     let key = KeychainStore.load(.openAIAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập OpenAI API key"; continue }
-                    if let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser) {
+                    if let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 8192) {
                         rawText = txt; engineUsed = "OpenAI (\(settings.openAIModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
                     } else { reason = "Lỗi gọi OpenAI API" }
@@ -1278,73 +1532,32 @@ enum AIEngine {
             engineUsed = "Offline Rule-Based (\(reason))"
         }
 
-        struct MinutesPayload: Codable {
-            var summary: String?
-            var discussions: [String]?
-            var decisions: [String]?
-            var actionItems: [MinutesAction]?
-            var risks: [String]?
-            var nextSteps: [String]?
-            struct MinutesAction: Codable {
-                var task: String?
-                var owner: String?
-                var dueDate: String?
-                var priority: String?
-            }
-        }
-
-        if let rawText, let parsed = decodeJSONFlexible(MinutesPayload.self, from: rawText) {
+        if let rawText, let parsed = decodeJSONFlexible(ExecutiveMinutesPayload.self, from: rawText) {
             let actions = (parsed.actionItems ?? []).compactMap { a -> MeetingActionItem? in
                 guard let task = a.task?.trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty else { return nil }
+                let rawDue = a.dueDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+                // Validate ISO dates against meetingDate; preserve clear non-ISO milestones like "Trước 01/02"
+                let resolvedDue: String? = {
+                    guard let d = rawDue, !d.isEmpty, d.lowercased() != "null" else { return nil }
+                    if d.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                        return validateDueDate(d, notBefore: meeting.meetingDate)
+                    }
+                    return d
+                }()
                 return MeetingActionItem(
                     task: task,
-                    owner: a.owner ?? "Chưa phân công",
-                    dueDate: validateDueDate(a.dueDate, notBefore: meeting.meetingDate),
+                    owner: (a.owner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? a.owner!.trimmingCharacters(in: .whitespacesAndNewlines) : "Chưa phân công",
+                    dueDate: resolvedDue,
                     priority: (a.priority ?? "medium").lowercased()
                 )
             }
-            var lines: [String] = []
-            lines.append("# BIÊN BẢN CUỘC HỌP: \(meeting.title)")
-            lines.append(headerMeta)
-            lines.append("")
-            lines.append("## 1. Tóm tắt điều hành")
-            lines.append(parsed.summary ?? "(Chưa có tóm tắt)")
-            lines.append("")
-            lines.append("## 2. Nội dung thảo luận chính")
-            if let d = parsed.discussions, !d.isEmpty {
-                for item in d { lines.append("- \(item)") }
-            } else {
-                lines.append("- (Không ghi nhận)")
-            }
-            lines.append("")
-            lines.append("## 3. Quyết định đã chốt")
-            if let dec = parsed.decisions, !dec.isEmpty {
-                for item in dec { lines.append("- \(item)") }
-            } else {
-                lines.append("- (Chưa có quyết định cụ thể)")
-            }
-            lines.append("")
-            lines.append("## 4. Phân công đầu việc (Action Items)")
-            if actions.isEmpty {
-                lines.append("- (Không có đầu việc mới)")
-            } else {
-                for a in actions {
-                    let due = a.dueDate.map { " | Hạn: \($0)" } ?? ""
-                    let p = a.priority == "high" ? " [Ưu tiên cao]" : ""
-                    lines.append("- [ ] \(a.task) — **Phụ trách:** \(a.owner)\(due)\(p)")
-                }
-            }
-            if let r = parsed.risks, !r.isEmpty {
-                lines.append("")
-                lines.append("## 5. Rủi ro & Lưu ý")
-                for item in r { lines.append("- \(item)") }
-            }
-            if let ns = parsed.nextSteps, !ns.isEmpty {
-                lines.append("")
-                lines.append("## 6. Bước tiếp theo")
-                for item in ns { lines.append("- \(item)") }
-            }
-            return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: lines.joined(separator: "\n"), actionItems: actions)
+            let markdown = renderExecutiveMinutesMarkdown(
+                meeting: meeting,
+                payload: parsed,
+                actions: actions,
+                removedNoiseLines: scrubbed.removedLines
+            )
+            return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: markdown, actionItems: actions)
         }
 
         // Clean Offline fallback for meetings
@@ -1628,27 +1841,29 @@ enum AIEngine {
         settings: AISettings,
         system: String,
         user: String,
-        auditScope: String
+        auditScope: String,
+        jsonMode: Bool = true,
+        maxTokens: Int = 6000
     ) async -> (text: String, engineUsed: String)? {
         switch provider {
         case .gemini:
             let key = KeychainStore.load(.geminiAPIKey)
-            guard !key.isEmpty, let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: system, user: user) else { return nil }
+            guard !key.isEmpty, let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: system, user: user, jsonMode: jsonMode, maxTokens: maxTokens) else { return nil }
             DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
             return (txt, "Google Gemini (\(settings.geminiModel))")
         case .groq:
             let key = KeychainStore.load(.groqAPIKey)
-            guard !key.isEmpty, let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: system, user: user) else { return nil }
+            guard !key.isEmpty, let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: system, user: user, jsonMode: jsonMode, maxTokens: maxTokens) else { return nil }
             DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
             return (txt, "Groq (\(settings.groqModel))")
         case .anthropic:
             let key = KeychainStore.load(.anthropicAPIKey)
-            guard !key.isEmpty, let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: system, user: user) else { return nil }
+            guard !key.isEmpty, let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: system, user: user, maxTokens: maxTokens) else { return nil }
             DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
             return (txt, "Claude (\(settings.anthropicModel))")
         case .openAICompat:
             let key = KeychainStore.load(.openAIAPIKey)
-            guard !key.isEmpty, let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: system, user: user) else { return nil }
+            guard !key.isEmpty, let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: system, user: user, jsonMode: jsonMode, maxTokens: maxTokens) else { return nil }
             DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: auditScope, charCount: user.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
             return (txt, "OpenAI (\(settings.openAIModel))")
         default:
@@ -1661,7 +1876,7 @@ enum AIEngine {
         guard let url = URL(string: "\(base)/api/chat") else { return (nil, "URL Ollama lỗi") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 150
+        req.timeoutInterval = 180
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body: [String: Any] = [
             "model": model,
@@ -1669,7 +1884,7 @@ enum AIEngine {
             "keep_alive": "10m",
             "options": [
                 "temperature": 0.15,
-                "num_ctx": 8192,
+                "num_ctx": 16384,
             ],
             "messages": [
                 ["role": "system", "content": system],
@@ -1691,16 +1906,18 @@ enum AIEngine {
         }
     }
 
-    private static func callGemini(apiKey: String, model: String, system: String, user: String) async -> String? {
+    private static func callGemini(apiKey: String, model: String, system: String, user: String, jsonMode: Bool = true, maxTokens: Int = 6000) async -> String? {
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 75
+        req.timeoutInterval = 120
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var genCfg: [String: Any] = ["temperature": 0.2, "maxOutputTokens": maxTokens]
+        if jsonMode { genCfg["responseMimeType"] = "application/json" }
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": system]]],
             "contents": [["parts": [["text": user]]]],
-            "generationConfig": ["responseMimeType": "application/json", "temperature": 0.2],
+            "generationConfig": genCfg,
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -1713,23 +1930,26 @@ enum AIEngine {
         return text
     }
 
-    private static func callOpenAICompat(baseURL: String, apiKey: String, model: String, system: String, user: String) async -> String? {
+    private static func callOpenAICompat(baseURL: String, apiKey: String, model: String, system: String, user: String, jsonMode: Bool = true, maxTokens: Int = 6000) async -> String? {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)/chat/completions") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 75
+        req.timeoutInterval = 120
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": model,
             "temperature": 0.2,
-            "response_format": ["type": "json_object"],
+            "max_tokens": maxTokens,
             "messages": [
                 ["role": "system", "content": system],
                 ["role": "user", "content": user],
             ],
         ]
+        if jsonMode {
+            body["response_format"] = ["type": "json_object"]
+        }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
@@ -1740,17 +1960,17 @@ enum AIEngine {
         return content
     }
 
-    private static func callAnthropic(apiKey: String, model: String, system: String, user: String) async -> String? {
+    private static func callAnthropic(apiKey: String, model: String, system: String, user: String, maxTokens: Int = 6000) async -> String? {
         guard let url = URL(string: "https://api.anthropic.com/v1/messages") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 75
+        req.timeoutInterval = 120
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         let body: [String: Any] = [
             "model": model,
-            "max_tokens": 2500,
+            "max_tokens": maxTokens,
             "system": system,
             "messages": [["role": "user", "content": user]],
         ]

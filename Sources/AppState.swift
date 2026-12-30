@@ -378,6 +378,7 @@ final class AppState: ObservableObject {
 
     @Published var pendingAutoStartMeetingLabel: String? = nil
     @Published var activeRecordingMeetingID: UUID? = nil
+    @Published var autoGeneratingMinutesMeetingID: UUID? = nil
     @Published var lastSegmentsMeetingID: UUID? = nil
     @Published var meetingsRevision: Int = 0
     let meetingDetector = MeetingDetector.shared
@@ -508,6 +509,8 @@ final class AppState: ObservableObject {
                   ? "Cuộc gọi đã kết thúc — đã tự dừng & lưu bản ghi 2 kênh!"
                   : "Đã dừng & lưu bản ghi 2 kênh (Mic + Loa)")
 
+        let shouldAutoWriteMinutes = shouldAutoBrief || config.aiSettings.godaMitAutoWriteMinutesOnStop
+
         if meetingRecorder.autoRefineDualTrack,
            let audioURL = res.audioURL,
            let pair = MeetingRecorder.dualTrackURLs(for: audioURL),
@@ -526,9 +529,12 @@ final class AppState: ObservableObject {
                         settings: aiSettingsSnapshot
                     ) {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
+                    }
+                    if shouldAutoWriteMinutes {
+                        await self.autoGenerateReportAfterMeeting(meetingID: targetID, wasAbsentMode: shouldAutoBrief)
+                    } else {
                         self.showToast("Đã tách đa người nói họp trực tiếp (chung mic) — bấm 'Gán tên' hoặc 'AI Viết biên bản'!")
                     }
-                    if shouldAutoBrief { await self.autoGenerateReportAfterMeeting(meetingID: targetID) }
                 }
             } else if sttMode == .deepgramDiarize && !KeychainStore.load(.deepgramAPIKey).isEmpty {
                 Task { [weak self] in
@@ -540,9 +546,12 @@ final class AppState: ObservableObject {
                         glossary: aiSettingsSnapshot.godaMitGlossary
                     ) {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
+                    }
+                    if shouldAutoWriteMinutes {
+                        await self.autoGenerateReportAfterMeeting(meetingID: targetID, wasAbsentMode: shouldAutoBrief)
+                    } else {
                         self.showToast("Đã tách đa người nói — bấm 'Gán tên' để đặt tên thật!")
                     }
-                    if shouldAutoBrief { await self.autoGenerateReportAfterMeeting(meetingID: targetID) }
                 }
             } else if !KeychainStore.load(.groqAPIKey).isEmpty {
                 Task { [weak self] in
@@ -553,25 +562,48 @@ final class AppState: ObservableObject {
                         settings: aiSettingsSnapshot
                     ) {
                         self.updateSavedMeetingTranscript(id: targetID, transcript: text)
+                    }
+                    if shouldAutoWriteMinutes {
+                        await self.autoGenerateReportAfterMeeting(meetingID: targetID, wasAbsentMode: shouldAutoBrief)
+                    } else {
                         self.showToast("Đã tinh chỉnh transcript chuẩn 2 kênh (Bạn & Người bên kia)!")
                     }
-                    if shouldAutoBrief { await self.autoGenerateReportAfterMeeting(meetingID: targetID) }
                 }
-            } else if shouldAutoBrief {
+            } else if shouldAutoWriteMinutes {
                 Task { [weak self] in
-                    await self?.autoGenerateReportAfterMeeting(meetingID: targetID)
+                    await self?.autoGenerateReportAfterMeeting(meetingID: targetID, wasAbsentMode: shouldAutoBrief)
                 }
             }
-        } else if shouldAutoBrief, let targetID {
+        } else if shouldAutoWriteMinutes, let targetID {
             Task { [weak self] in
-                await self?.autoGenerateReportAfterMeeting(meetingID: targetID)
+                await self?.autoGenerateReportAfterMeeting(meetingID: targetID, wasAbsentMode: shouldAutoBrief)
             }
         }
     }
 
-    private func autoGenerateReportAfterMeeting(meetingID: UUID) async {
+    /// Pure guard preventing accidental 2-second mic clicks from spamming AI minutes while guaranteeing
+    /// every real meeting automatically gets an executive AI report right after stopping!
+    nonisolated static func shouldAutoWriteMinutesAfterStop(durationSeconds: Double, transcript: String) -> Bool {
+        let scrubbed = AIEngine.scrubTranscriptNoiseBeforeMinutes(transcript).cleaned
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard scrubbed.count >= 25 else { return false }
+        return durationSeconds >= 8.0 || scrubbed.count >= 60
+    }
+
+    private func autoGenerateReportAfterMeeting(meetingID: UUID, wasAbsentMode: Bool = false) async {
         guard var rec = DatabaseStore.shared.fetchMeetings().first(where: { $0.id == meetingID }),
-              !rec.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+              Self.shouldAutoWriteMinutesAfterStop(durationSeconds: rec.durationSeconds, transcript: rec.transcript) else {
+            return
+        }
+        guard autoGeneratingMinutesMeetingID != meetingID else { return }
+        autoGeneratingMinutesMeetingID = meetingID
+        defer {
+            if autoGeneratingMinutesMeetingID == meetingID {
+                autoGeneratingMinutesMeetingID = nil
+            }
+        }
+
+        showToast("AI đang tự động viết biên bản: \(rec.title)…")
         let res = await AIEngine.generateMeetingMinutes(meeting: rec, settings: config.aiSettings)
         rec.minutesMarkdown = res.markdown
         rec.actionItems = res.actionItems
@@ -579,11 +611,13 @@ final class AppState: ObservableObject {
         rec.updatedAt = Date()
         DatabaseStore.shared.saveMeeting(rec)
         meetingsRevision += 1
-        NotificationManager.shared.postMeetingNotification(
-            title: "GODA MiT đã soạn xong biên bản họp thay",
-            body: "\(rec.title) — bấm mở GODA MiT để xem & gửi biên bản báo cáo."
-        )
-        showToast("Đã tự động viết xong biên bản báo cáo: \(rec.title)")
+
+        let notifTitle = wasAbsentMode
+            ? "GODA MiT đã soạn xong biên bản họp thay"
+            : "GODA MiT đã tự động viết xong biên bản"
+        let notifBody = "\(rec.title) — bấm mở GODA MiT để xem, chỉnh sửa hoặc xuất file Docs."
+        notifySystemAlert(title: notifTitle, body: notifBody, isMeeting: true)
+        showToast("Đã tự động viết xong biên bản: \(rec.title)!")
     }
 
     // MARK: - GODA MiT Smart Meeting Scheduler, Calendar Sync & Auto-Join/Record

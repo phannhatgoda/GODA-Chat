@@ -421,22 +421,24 @@ struct MeetingsView: View {
                     .controlSize(.mini)
                     .onChange(of: vm.draft?.allowCloudAI) { _, _ in vm.saveDraft() }
 
+                    let isAutoWritingCurrent = (vm.draft?.id != nil && app.autoGeneratingMinutesMeetingID == vm.draft?.id)
+                    let isWritingNow = vm.isGenerating || isAutoWritingCurrent
                     Button {
                         Task { await runGenerateMinutes() }
                     } label: {
                         HStack(spacing: 4) {
-                            if vm.isGenerating {
+                            if isWritingNow {
                                 ProgressView().scaleEffect(0.55).frame(width: 12, height: 12)
                             } else {
                                 Image(systemName: "sparkles")
                             }
-                            Text(vm.isGenerating ? "Đang viết…" : "AI Viết biên bản")
+                            Text(isAutoWritingCurrent ? "Đang tự viết…" : (vm.isGenerating ? "Đang viết…" : "AI Viết biên bản"))
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(hex: "#1E40AF"))
                     .controlSize(.small)
-                    .disabled(vm.isGenerating)
+                    .disabled(isWritingNow)
 
                     Button {
                         vm.showSendPicker = true
@@ -782,6 +784,13 @@ struct MeetingsView: View {
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
                                 .help("Tự động dừng & lưu biên bản sau 8 giây khi bạn tắt cuộc gọi Zalo/Zoom/Teams/Meet (không ảnh hưởng họp trực tiếp).")
+
+                            Toggle("Tự động viết biên bản bằng AI khi dừng họp", isOn: $app.config.aiSettings.godaMitAutoWriteMinutesOnStop)
+                                .font(.caption)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .onChange(of: app.config.aiSettings.godaMitAutoWriteMinutesOnStop) { _, _ in app.saveConfig() }
+                                .help("Ngay khi cuộc họp kết thúc (hoặc bấm dừng ghi), AI sẽ tự tinh chỉnh transcript và soạn xong biên bản mà không cần bấm nút.")
 
                             Toggle("Hiện thanh ghi âm nổi trên cùng (Floating Bar)", isOn: $recorder.showFloatingMiniBar)
                                 .font(.caption)

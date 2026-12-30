@@ -386,6 +386,7 @@ struct AISettings: Codable, Hashable {
     var godaMitDefaultSTTMode: MeetingSTTMode = .appleSpeechLocal
     var godaMitWhisperModelPath: String = ""
     var godaMitAutoDetectMode: CallDetectMode = .suggest
+    var godaMitAutoWriteMinutesOnStop: Bool = true
     var godaMitGlossary: String = ""
     var godaOpsBaseURL: String = ""
 
@@ -416,6 +417,7 @@ struct AISettings: Codable, Hashable {
         godaMitDefaultSTTMode = (try? c.decode(MeetingSTTMode.self, forKey: .godaMitDefaultSTTMode)) ?? .appleSpeechLocal
         godaMitWhisperModelPath = (try? c.decode(String.self, forKey: .godaMitWhisperModelPath)) ?? ""
         godaMitAutoDetectMode = (try? c.decode(CallDetectMode.self, forKey: .godaMitAutoDetectMode)) ?? .suggest
+        godaMitAutoWriteMinutesOnStop = (try? c.decode(Bool.self, forKey: .godaMitAutoWriteMinutesOnStop)) ?? true
         godaMitGlossary = (try? c.decode(String.self, forKey: .godaMitGlossary)) ?? ""
         godaOpsBaseURL = (try? c.decode(String.self, forKey: .godaOpsBaseURL)) ?? ""
     }
