@@ -17,6 +17,35 @@ enum CallDetectMode: String, Codable, CaseIterable, Identifiable {
 ///    even when mic and speaker are different devices.
 /// 2) Matches native call apps (Zalo, Zoom, Teams, Webex, Messenger, FaceTime, FPT Chat, Slack, Discord, Telegram...).
 /// 3) For browsers, checks visible window titles for meeting keywords and strictly blocks media apps (YouTube, Netflix, Spotify...).
+/// Thread-safe serial debouncer for CoreAudio HAL property callbacks.
+/// Guarantees `pendingWork` is NEVER read/mutated concurrently across background threads
+/// (eliminating `EXC_BAD_ACCESS` / `swift_deallocClassInstance` double-free races when CoreAudio fires bursts).
+final class SerialAudioDebouncer: @unchecked Sendable {
+    let queue: DispatchQueue
+    private var pendingWork: DispatchWorkItem?
+
+    init(label: String, qos: DispatchQoS = .utility) {
+        self.queue = DispatchQueue(label: label, qos: qos)
+    }
+
+    func schedule(delay: TimeInterval, action: @escaping @Sendable () -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pendingWork?.cancel()
+            let work = DispatchWorkItem(block: action)
+            self.pendingWork = work
+            self.queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    func cancel() {
+        queue.async { [weak self] in
+            self?.pendingWork?.cancel()
+            self?.pendingWork = nil
+        }
+    }
+}
+
 @MainActor
 final class MeetingDetector: ObservableObject {
     static let shared = MeetingDetector()
@@ -28,9 +57,9 @@ final class MeetingDetector: ObservableObject {
 
     private var timer: Timer?
     private var recordingWatchTimer: Timer?
+    private let audioDebouncer = SerialAudioDebouncer(label: "com.goda.chat.meetingdetector.audio", qos: .utility)
     private var processListenerBlock: AudioObjectPropertyListenerBlock?
     private var perProcessListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
-    private var pendingEventWork: DispatchWorkItem?
     private var lastSuggestedAt: Date = .distantPast
     private var missedPollStreak: Int = 0
     private var sawCallDuringRecording: Bool = false
@@ -161,15 +190,14 @@ final class MeetingDetector: ObservableObject {
         timer = nil
         recordingWatchTimer?.invalidate()
         recordingWatchTimer = nil
-        pendingEventWork?.cancel()
-        pendingEventWork = nil
+        audioDebouncer.cancel()
         if let block = processListenerBlock {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .utility), block)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, audioDebouncer.queue, block)
             processListenerBlock = nil
         }
         for (objID, block) in perProcessListeners {
@@ -178,13 +206,14 @@ final class MeetingDetector: ObservableObject {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, DispatchQueue.global(qos: .utility), block)
+            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, audioDebouncer.queue, block)
         }
         perProcessListeners.removeAll()
     }
 
     /// Event-driven CoreAudio listener (inspired by Fireflies AudioMonitorMacOS):
     /// reacts instantly whenever ZaloCall / Zoom / Teams / Meet starts or stops using audio.
+    /// Runs strictly on a SERIAL queue (`audioDebouncer.queue`) so rapid CoreAudio bursts can NEVER race.
     private func installCoreAudioProcessListener() {
         guard processListenerBlock == nil else { return }
         var addr = AudioObjectPropertyAddress(
@@ -192,20 +221,19 @@ final class MeetingDetector: ObservableObject {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
+        let debouncer = audioDebouncer
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.pendingEventWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
+            debouncer.schedule(delay: 0.35) { [weak self] in
                 Task { @MainActor in
+                    self?.syncPerProcessInputListeners()
                     self?.checkNow()
                 }
             }
-            self?.pendingEventWork = work
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35, execute: work)
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &addr,
-            DispatchQueue.global(qos: .utility),
+            audioDebouncer.queue,
             block
         )
         if status == noErr {
@@ -238,11 +266,12 @@ final class MeetingDetector: ObservableObject {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, DispatchQueue.global(qos: .utility), block)
+            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, audioDebouncer.queue, block)
             perProcessListeners.removeValue(forKey: objID)
         }
 
         // Attach listener to new audio processes (skip our own PID so self-recording never triggers loops)
+        let debouncer = audioDebouncer
         for objID in currentSet where perProcessListeners[objID] == nil {
             var pidAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioProcessPropertyPID,
@@ -260,24 +289,17 @@ final class MeetingDetector: ObservableObject {
                 mElement: kAudioObjectPropertyElementMain
             )
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.scheduleDebouncedCheck()
+                debouncer.schedule(delay: 0.15) { [weak self] in
+                    Task { @MainActor in
+                        self?.syncPerProcessInputListeners()
+                        self?.checkNow()
+                    }
+                }
             }
-            if AudioObjectAddPropertyListenerBlock(objID, &inAddr, DispatchQueue.global(qos: .utility), block) == noErr {
+            if AudioObjectAddPropertyListenerBlock(objID, &inAddr, audioDebouncer.queue, block) == noErr {
                 perProcessListeners[objID] = block
             }
         }
-    }
-
-    private func scheduleDebouncedCheck() {
-        pendingEventWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                self?.syncPerProcessInputListeners()
-                self?.checkNow()
-            }
-        }
-        pendingEventWork = work
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     func dismissBanner() {

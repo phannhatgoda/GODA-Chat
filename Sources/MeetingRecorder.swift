@@ -346,19 +346,21 @@ final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     private func installRouteListeners() {
-        removeRouteListeners()
-        var outAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let outBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.scheduleRateCheck()
+        queue.sync {
+            removeRouteListenersOnQueue()
+            var outAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let outBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.scheduleRateCheck()
+            }
+            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &outAddr, queue, outBlock) == noErr {
+                defaultOutListener = outBlock
+            }
+            attachSampleRateListener(to: Self.defaultDeviceID(input: false))
         }
-        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &outAddr, queue, outBlock) == noErr {
-            defaultOutListener = outBlock
-        }
-        attachSampleRateListener(to: Self.defaultDeviceID(input: false))
     }
 
     private func attachSampleRateListener(to dev: AudioDeviceID) {
@@ -387,6 +389,12 @@ final class SystemAudioGrabber: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     private func removeRouteListeners() {
+        queue.sync {
+            removeRouteListenersOnQueue()
+        }
+    }
+
+    private func removeRouteListenersOnQueue() {
         pendingRestartWork?.cancel()
         pendingRestartWork = nil
         if let block = defaultOutListener {
@@ -546,6 +554,7 @@ private final class MicEngineCapture: @unchecked Sendable {
     private var configObserver: NSObjectProtocol?
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
     private var restartWorkItem: DispatchWorkItem?
+    private let listenerQueue = DispatchQueue(label: "com.goda.chat.syncmic.listener", qos: .userInitiated)
     private var wantRunning: Bool = false
     private var lastFrameAt: Date = .distantPast
     private let mixer: MeetingWavMixer
@@ -747,7 +756,7 @@ private final class MicEngineCapture: @unchecked Sendable {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.scheduleRestart(delay: 0.5)
         }
-        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .userInitiated), block) == noErr {
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, listenerQueue, block) == noErr {
             lock.lock()
             defaultInputListener = block
             lock.unlock()
@@ -765,7 +774,7 @@ private final class MicEngineCapture: @unchecked Sendable {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .userInitiated), block)
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, listenerQueue, block)
     }
 
     private func stopEngineOnly() {
