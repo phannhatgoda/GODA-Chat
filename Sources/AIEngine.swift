@@ -1776,6 +1776,7 @@ enum AIEngine {
         5. **Chuẩn hóa lỗi chính tả ASR theo ngữ cảnh**: tự hiểu các từ nghe nhầm phổ biến trong công việc tiếng Việt (vd: "con Asian" -> "Agent", "bill" -> "build", "tích kịch" -> "ticket", "2 không 27" -> "2027").\(glossaryNote)\(learnedCorrectionsNote)\(crossRefRule)\(memorySection)
         6. **TUYỆT ĐỐI KHÔNG TỰ BỊA NGÀY HẠN (`dueDate`)**: CHỈ ghi định dạng `YYYY-MM-DD` nếu trong họp nói rõ chính xác ngày đó (vd: "trước 01/02"). Nếu họp chỉ nói "Tháng 1/2027" hoặc "Quý I/2027" thì ghi ĐÚNG "Tháng 1/2027" / "Quý I/2027". Nếu KHÔNG nêu hạn thì ĐỂ `null` (tuyệt đối không tự bịa `2027-01-15`, `2027-06-30`...).
         7. **Luôn điền mục `risks` và `pendingConfirmations`**: Liệt kê ít nhất 2–4 rủi ro/vướng mắc và các số liệu/mốc thời gian/người phụ trách còn chưa chốt rõ trong cuộc họp để lãnh đạo rà soát trước khi ban hành.
+        8. **KHÔNG lặp lại ý giữa các chuyên đề**: Mỗi chủ đề/con số chỉ phân tích sâu ở MỘT chuyên đề phù hợp nhất trong `topics`, không copy lặp lại nguyên câu sang chuyên đề khác.
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
