@@ -810,6 +810,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var isRecording: Bool = false
     @Published var isTranscribing: Bool = false
     @Published var elapsedSeconds: Double = 0
+    @Published var continuousSilentSeconds: Double = 0
     @Published var liveTranscript: String = ""
     @Published var segments: [TranscriptSegment] = []
     @Published var audioLevel: Float = 0
@@ -1009,6 +1010,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
         // Mark recording BEFORE launching Speech task so early errors are NEVER swallowed!
         self.elapsedSeconds = 0
+        self.continuousSilentSeconds = 0
         self.liveTranscript = ""
         self.segments = []
         self.committedPrefixLength = 0
@@ -1086,6 +1088,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 guard let self, self.isRecording else { return }
                 self.elapsedSeconds += 0.25
                 self.audioLevel = self.wavMixer.consumePeakLevel()
+                if self.audioLevel > 0.035 {
+                    self.continuousSilentSeconds = 0
+                } else {
+                    self.continuousSilentSeconds += 0.25
+                }
                 self.hfpPollTick += 1
                 if self.hfpPollTick % 4 == 0 {
                     self.micCapture?.checkHealthAndRecoverIfNeeded()
@@ -1438,6 +1445,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let savedURL = lastAudioURL
         isRecording = false
         audioLevel = 0
+        continuousSilentSeconds = 0
         stopSyncCapture()
         speakerReader.stopTracking()
         if #available(macOS 14.2, *), let tap = processTapCapture as? CoreAudioProcessTapCapture {
@@ -1646,6 +1654,23 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let end: Double
         let speaker: String
         var text: String
+    }
+
+    /// Pure unit-testable silence watchdog preventing runaway 3-5h recordings after a meeting ends quietly.
+    /// - Never fires if `autoStopEnabled` is false or during the first 3 minutes (`elapsedSeconds < 180`).
+    /// - Fires after **5 continuous minutes of silence** once past a scheduled meeting's end time.
+    /// - Fires after **15 continuous minutes of total silence** on both Mic + Speaker during any scheduled/Bot meeting.
+    nonisolated static func shouldAutoStopForProlongedSilence(
+        elapsedSeconds: Double,
+        silentSeconds: Double,
+        autoStopEnabled: Bool,
+        pastScheduledEnd: Bool,
+        isScheduledOrBotMeeting: Bool
+    ) -> Bool {
+        guard autoStopEnabled, elapsedSeconds >= 180 else { return false }
+        if pastScheduledEnd && silentSeconds >= 300 { return true }
+        if isScheduledOrBotMeeting && silentSeconds >= 900 { return true }
+        return false
     }
 
     /// Computes RMS energy and Peak amplitude (0.0...1.0) of a 16-bit PCM WAV track safely.

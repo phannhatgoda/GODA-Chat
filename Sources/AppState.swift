@@ -56,6 +56,8 @@ final class AppState: ObservableObject {
     private var lastCalendarSyncAt: Date = .distantPast
     private var activeAutoBriefMeetingID: UUID? = nil
     private var activeAutoBriefEndAt: Date? = nil
+    private var activeScheduledEndAt: Date? = nil
+    private var activeRecordingIsScheduledOrBot: Bool = false
     private var lastDirectNotifyAt: [UUID: Date] = [:]
 
     init() {
@@ -419,11 +421,18 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.showToast(reason)
             self.notifySystemAlert(
-                title: "GODA MiT — Đã rời phòng họp",
+                title: "GODA MiT — Đã kết thúc phòng họp",
                 body: reason,
                 isMeeting: true
             )
-            if self.meetingRecorder.isRecording {
+            if self.meetingRecorder.isRecording && (self.activeAutoBriefMeetingID != nil || self.meetingRecorder.autoStopWhenCallEnds) {
+                self.stopActiveMeetingRecording(autoStopped: true)
+            }
+        }
+        autoJoinBot.onWindowClosedByUser = { [weak self] in
+            guard let self else { return }
+            if self.meetingRecorder.isRecording && self.meetingRecorder.autoStopWhenCallEnds {
+                self.showToast("Đã đóng cửa sổ phòng họp — tự dừng & lưu bản ghi âm!")
                 self.stopActiveMeetingRecording(autoStopped: true)
             }
         }
@@ -467,6 +476,8 @@ final class AppState: ObservableObject {
             activeAutoBriefMeetingID = nil
             activeAutoBriefEndAt = nil
         }
+        activeScheduledEndAt = nil
+        activeRecordingIsScheduledOrBot = false
         let res = meetingRecorder.stopRecording()
         meetingDetector.notifyRecordingStopped()
         activeRecordingMeetingID = nil
@@ -763,6 +774,8 @@ final class AppState: ObservableObject {
         if !meetingRecorder.isRecording {
             activeRecordingMeetingID = rec.id
             lastSegmentsMeetingID = rec.id
+            activeScheduledEndAt = item.endAt
+            activeRecordingIsScheduledOrBot = true
             if absentMode {
                 activeAutoBriefMeetingID = rec.id
                 activeAutoBriefEndAt = max(item.endAt.addingTimeInterval(60), Date().addingTimeInterval(180))
@@ -808,6 +821,24 @@ final class AppState: ObservableObject {
            activeRecordingMeetingID == targetID,
            now >= endDeadline {
             stopActiveMeetingRecording(autoStopped: true)
+        } else if meetingRecorder.isRecording {
+            // 1b) Prolonged silence safety net: never allow runaway 3-5h dead-air recordings after meeting ends!
+            let pastEnd = activeScheduledEndAt.map { now >= $0 } ?? false
+            let isSchedOrBot = activeRecordingIsScheduledOrBot || (autoJoinBot.isActive && !autoJoinBot.isSetupLoginMode)
+            if MeetingRecorder.shouldAutoStopForProlongedSilence(
+                elapsedSeconds: meetingRecorder.elapsedSeconds,
+                silentSeconds: meetingRecorder.continuousSilentSeconds,
+                autoStopEnabled: meetingRecorder.autoStopWhenCallEnds,
+                pastScheduledEnd: pastEnd,
+                isScheduledOrBotMeeting: isSchedOrBot
+            ) {
+                let reason = pastEnd
+                    ? "Đã quá giờ họp & im lặng liên tục 5 phút — tự dừng ghi âm để tránh ghi thừa!"
+                    : "Không có âm thanh liên tục 15 phút — tự dừng ghi âm cuộc họp!"
+                showToast(reason)
+                notifySystemAlert(title: "GODA MiT — Tự dừng ghi âm", body: reason, isMeeting: true)
+                stopActiveMeetingRecording(autoStopped: true)
+            }
         }
 
         // 2) Check pre-meeting reminders & auto-start triggers

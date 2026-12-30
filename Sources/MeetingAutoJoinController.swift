@@ -493,23 +493,43 @@ enum MeetingAutoJoinEngine {
           const clickables = queryAllDeep('button, a, [role="button"], input[type="submit"], md-button, mdc-button')
             .filter(el => isVisible(el) && !isDisabled(el));
 
-          // 0) Detect meeting ended banners FIRST
+          // 0) Detect meeting ended banners / feedback / post-meeting redirect URLs FIRST
           const endedPhrases = [
             'the meeting has ended',
             'meeting has ended',
+            'this meeting has ended',
             'this meeting has been ended',
+            'the host has ended',
             'host has ended this meeting',
+            'host has ended the meeting',
             'you left the meeting',
             'you have left the meeting',
+            "you've left",
+            'you have been disconnected',
+            "you've been disconnected",
             'removed from the meeting',
             'thank you for attending',
+            'rate your meeting',
+            'rate the meeting',
+            'how was the audio',
+            'how was your meeting',
+            'join another meeting',
+            'return to home',
+            'back to home',
             'cuộc họp đã kết thúc',
+            'cuộc họp này đã kết thúc',
             'bạn đã rời khỏi cuộc họp',
-            'chủ trì đã kết thúc cuộc họp',
+            'chủ trì đã kết thúc',
             'cuộc gọi đã kết thúc',
-            'bạn đã bị xóa khỏi cuộc họp'
+            'bạn đã bị xóa khỏi cuộc họp',
+            'đánh giá cuộc họp',
+            'chất lượng cuộc họp',
+            'tham gia cuộc họp khác',
+            'quay lại trang chủ'
           ];
-          const hasEndedBanner = endedPhrases.some(p => bodyText.includes(p));
+          const curHrefLower = (window.location && window.location.href ? window.location.href : '').toLowerCase();
+          const hasEndedURL = /\\/(postmeeting|post-meeting|feedback|survey|meeting-ended|call-ended|bye)(\\/|\\?|$)/.test(curHrefLower);
+          const hasEndedBanner = hasEndedURL || endedPhrases.some(p => bodyText.includes(p));
 
           // 1) Detect if already IN MEETING (visible Leave / End / Hang-up control)
           const leaveBtn = clickables.find(el => {
@@ -951,10 +971,12 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
 
     /// Fires once when the bot confirms it has entered the live meeting room.
     var onEnteredMeeting: ((String) -> Void)?
-    /// Fires when the bot detects that the meeting ended or the room became empty during absent mode.
+    /// Fires when the bot detects that the meeting ended, room disappeared, or room became empty.
     var onAutoLeaveTriggered: ((String) -> Void)?
     /// Fires when the user manually clicks "Rời phòng & Dừng ghi" inside the Bot window toolbar.
     var onManualLeaveAndStop: (() -> Void)?
+    /// Fires when the user closes the Bot meeting window via the red close button.
+    var onWindowClosedByUser: (() -> Void)?
 
     private var window: NSWindow?
     private var webView: WKWebView?
@@ -963,10 +985,12 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     private var activeBotEmail: String = ""
     private var activeURL: URL?
     private var enteredMeetingAt: Date? = nil
+    private var lastInMeetingSeenAt: Date? = nil
     private var notifiedEntered: Bool = false
     private var aloneSince: Date? = nil
     private var endedConfirmCount: Int = 0
     private var stepRunning: Bool = false
+    private var isClosingProgrammatically: Bool = false
 
     private let dataStore: WKWebsiteDataStore
 
@@ -1018,9 +1042,11 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         activeBotEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         activeURL = url
         enteredMeetingAt = nil
+        lastInMeetingSeenAt = nil
         notifiedEntered = false
         aloneSince = nil
         endedConfirmCount = 0
+        isClosingProgrammatically = false
         phase = .loading
         statusDetail = absentMode
             ? "Chế độ họp thay: tắt Mic/Cam ảo & đang tự bấm Tham gia…"
@@ -1077,8 +1103,10 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         statusDetail = ""
         participantCount = nil
         enteredMeetingAt = nil
+        lastInMeetingSeenAt = nil
         aloneSince = nil
         endedConfirmCount = 0
+        isClosingProgrammatically = true
         SystemSleepGuard.shared.setBotMeetingActive(false)
 
         if let wv, !silent {
@@ -1214,6 +1242,23 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     }
 
     private func applyStepResult(_ res: AutoJoinStepResult, fromSubframe: Bool) {
+        let now = Date()
+
+        // If we WERE inside the meeting room for >=30s and NO frame (main or subframe) has seen in-meeting UI
+        // for >=20 consecutive seconds (and we're not in waiting lobby), the room has closed/redirected away!
+        if !res.inMeeting,
+           !res.ended,
+           res.phase != "waiting_lobby",
+           let entered = enteredMeetingAt,
+           let lastSeen = lastInMeetingSeenAt,
+           now.timeIntervalSince(entered) >= 30,
+           now.timeIntervalSince(lastSeen) >= 20 {
+            let reason = "Phòng họp \(currentPlatform.rawValue) đã đóng — đã tự dừng ghi âm!"
+            leaveAndClose(silent: true)
+            onAutoLeaveTriggered?(reason)
+            return
+        }
+
         // Never let an empty outer/wrapper frame's generic `loading` result overwrite an active `inMeeting` or `joining` state!
         if res.phase == "loading" && (phase == .inMeeting || phase == .waitingLobby || (fromSubframe && phase != .loading)) {
             return
@@ -1227,9 +1272,9 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         if res.ended {
             phase = .ended
             endedConfirmCount += 1
-            // Confirm 2 consecutive ticks (~5s) to avoid transient page transitions
-            if isAbsentMode && endedConfirmCount >= 2 {
-                let reason = "Cuộc họp đã kết thúc trên \(currentPlatform.rawValue)"
+            // Confirm 2 consecutive ticks (~5s) to avoid transient page transitions — fires for BOTH normal & absent mode!
+            if endedConfirmCount >= 2 {
+                let reason = "Cuộc họp đã kết thúc trên \(currentPlatform.rawValue) — đã tự dừng ghi âm!"
                 leaveAndClose(silent: true)
                 onAutoLeaveTriggered?(reason)
             }
@@ -1239,22 +1284,22 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
 
         if res.inMeeting {
             phase = .inMeeting
+            lastInMeetingSeenAt = now
             if enteredMeetingAt == nil {
-                enteredMeetingAt = Date()
+                enteredMeetingAt = now
             }
             if !notifiedEntered {
                 notifiedEntered = true
                 onEnteredMeeting?(currentMeetingTitle)
             }
-            // Empty-room guard in absent mode: after being in meeting >= 90s, if <= 1 participant for 3 full minutes -> auto-leave!
-            if isAbsentMode,
-               let entered = enteredMeetingAt,
-               Date().timeIntervalSince(entered) >= 90,
+            // Empty-room guard: after being in meeting >= 90s, if <= 1 participant for 3 full minutes -> auto-leave & stop!
+            if let entered = enteredMeetingAt,
+               now.timeIntervalSince(entered) >= 90,
                let count = res.participantCount, count <= 1 {
                 if aloneSince == nil {
-                    aloneSince = Date()
-                } else if let since = aloneSince, Date().timeIntervalSince(since) >= 180 {
-                    let reason = "Phòng họp đã trống quá 3 phút — tự rời phòng & viết biên bản"
+                    aloneSince = now
+                } else if let since = aloneSince, now.timeIntervalSince(since) >= 180 {
+                    let reason = "Phòng họp đã trống quá 3 phút — tự rời phòng & dừng ghi âm"
                     leaveAndClose(silent: false)
                     onAutoLeaveTriggered?(reason)
                 }
@@ -1360,6 +1405,8 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     // MARK: - NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
+        let wasManualMeetingClose = isActive && !isSetupLoginMode && !isClosingProgrammatically
+        isClosingProgrammatically = false
         stopStepTimer()
         webView?.stopLoading()
         webView?.loadHTMLString("", baseURL: nil)
@@ -1368,7 +1415,12 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         isSetupLoginMode = false
         phase = .idle
         statusDetail = ""
+        enteredMeetingAt = nil
+        lastInMeetingSeenAt = nil
         SystemSleepGuard.shared.setBotMeetingActive(false)
+        if wasManualMeetingClose {
+            onWindowClosedByUser?()
+        }
     }
 }
 
