@@ -1015,6 +1015,205 @@ enum AIEngine {
         return (offline, offline.isEmpty ? (engineUsed.isEmpty ? "Offline" : engineUsed) : "Offline Heuristic", note)
     }
 
+    // MARK: - Self-Learning Transcript Correction Engine (Click-to-Edit -> Log -> Auto-Infer)
+
+    /// Extracts concise `(wrong, right)` word/phrase replacements when a user edits a transcript bubble.
+    /// Example: "Vị Thanh và FCM sẽ tổ chức" -> "Chị Thanh và FTC sẽ tổ chức" yields `[("Vị Thanh", "Chị Thanh"), ("FCM", "FTC")]`
+    /// or single span `("Vị Thanh", "Chị Thanh")`.
+    static func extractTranscriptCorrections(before: String, after: String) -> [(wrong: String, right: String)] {
+        let oldTokens = before.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let newTokens = after.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard oldTokens != newTokens, !oldTokens.isEmpty, !newTokens.isEmpty else { return [] }
+
+        let trimPunct = CharacterSet(charactersIn: ".,;:!?\"'()[]{}“”‘’")
+        func norm(_ s: String) -> String { s.trimmingCharacters(in: trimPunct).lowercased() }
+        let honorifics: Set<String> = ["anh", "chị", "chi", "vị", "vi", "cô", "chú", "em", "ông", "bà", "bác", "sếp", "bạn"]
+        func isProperToken(_ s: String) -> Bool {
+            let clean = s.trimmingCharacters(in: trimPunct)
+            guard let first = clean.first else { return false }
+            return first.isUppercase && clean.count >= 2
+        }
+
+        // Trim matching prefix & suffix first
+        var p = 0
+        while p < oldTokens.count && p < newTokens.count && norm(oldTokens[p]) == norm(newTokens[p]) {
+            p += 1
+        }
+        var oEnd = oldTokens.count - 1
+        var nEnd = newTokens.count - 1
+        while oEnd >= p && nEnd >= p && norm(oldTokens[oEnd]) == norm(newTokens[nEnd]) {
+            oEnd -= 1
+            nEnd -= 1
+        }
+        guard oEnd >= p && nEnd >= p else { return [] }
+
+        // Expand 1-word honorific/proper-noun edits to include the adjacent proper noun so
+        // "Vị Thanh" -> "Chị Thanh" NEVER degrades into dangerous bare "Vị" -> "Chị" (which would corrupt "đơn vị"!)
+        if oEnd == p && nEnd == p {
+            let wNorm = norm(oldTokens[p])
+            let rNorm = norm(newTokens[p])
+            if (honorifics.contains(wNorm) || honorifics.contains(rNorm)),
+               oEnd + 1 < oldTokens.count, nEnd + 1 < newTokens.count,
+               isProperToken(oldTokens[oEnd + 1]) {
+                oEnd += 1
+                nEnd += 1
+            } else if p > 0, (honorifics.contains(norm(oldTokens[p - 1])) || isProperToken(oldTokens[p - 1])),
+                      (isProperToken(oldTokens[p]) || isProperToken(newTokens[p])) {
+                p -= 1
+            }
+        }
+
+        let oldSpan = Array(oldTokens[p...oEnd])
+        let newSpan = Array(newTokens[p...nEnd])
+
+        // If the edit contains matching anchor words in between, split into separate atomic pairs,
+        // keeping honorific + following Proper Noun bonded as one atomic phrase!
+        var pairs: [(String, String)] = []
+        if oldSpan.count == newSpan.count {
+            var curOld: [String] = []
+            var curNew: [String] = []
+            func flush() {
+                let w = curOld.joined(separator: " ").trimmingCharacters(in: trimPunct)
+                let r = curNew.joined(separator: " ").trimmingCharacters(in: trimPunct)
+                let isUnsafeBareHonorific = curOld.count == 1 && (honorifics.contains(w.lowercased()) || honorifics.contains(r.lowercased()))
+                if !isUnsafeBareHonorific, w.count >= 2, r.count >= 2, w.lowercased() != r.lowercased(), curOld.count <= 4, curNew.count <= 4 {
+                    pairs.append((w, r))
+                }
+                curOld.removeAll(); curNew.removeAll()
+            }
+            var i = 0
+            while i < oldSpan.count {
+                if norm(oldSpan[i]) == norm(newSpan[i]) {
+                    // Keep following proper noun attached to a pending honorific ("Vị" + "Thanh" -> "Chị" + "Thanh")
+                    if curOld.count == 1,
+                       (honorifics.contains(norm(curOld[0])) || honorifics.contains(norm(curNew[0]))),
+                       isProperToken(oldSpan[i]) {
+                        curOld.append(oldSpan[i])
+                        curNew.append(newSpan[i])
+                        flush()
+                    } else {
+                        flush()
+                    }
+                } else {
+                    curOld.append(oldSpan[i])
+                    curNew.append(newSpan[i])
+                }
+                i += 1
+            }
+            flush()
+        } else if oldSpan.count <= 4 && newSpan.count <= 4 {
+            let w = oldSpan.joined(separator: " ").trimmingCharacters(in: trimPunct)
+            let r = newSpan.joined(separator: " ").trimmingCharacters(in: trimPunct)
+            if w.count >= 2, r.count >= 2, w.lowercased() != r.lowercased() {
+                pairs.append((w, r))
+            }
+        }
+        return pairs
+    }
+
+    static func mergeTranscriptCorrections(
+        _ pairs: [(wrong: String, right: String)],
+        into existing: [TranscriptCorrectionEntry],
+        now: Date = Date()
+    ) -> [TranscriptCorrectionEntry] {
+        var result = existing
+        for pair in pairs {
+            let w = pair.wrong.trimmingCharacters(in: .whitespacesAndNewlines)
+            let r = pair.right.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard w.count >= 2, r.count >= 2, w.lowercased() != r.lowercased() else { continue }
+            if let idx = result.firstIndex(where: { $0.wrongText.caseInsensitiveCompare(w) == .orderedSame }) {
+                result[idx].rightText = r
+                result[idx].count += 1
+                result[idx].lastUsedAt = now
+            } else {
+                result.insert(TranscriptCorrectionEntry(wrongText: w, rightText: r, count: 1, lastUsedAt: now), at: 0)
+            }
+        }
+        return Array(result.sorted {
+            if $0.count != $1.count { return $0.count > $1.count }
+            return $0.lastUsedAt > $1.lastUsedAt
+        }.prefix(150))
+    }
+
+    /// Applies learned `(wrongText -> rightText)` replacements cleanly on word boundaries (longest-first).
+    static func applyLearnedCorrections(
+        to text: String,
+        entries: [TranscriptCorrectionEntry]
+    ) -> (text: String, appliedCount: Int) {
+        let valid = entries
+            .filter { $0.wrongText.count >= 2 && $0.rightText.count >= 2 && $0.wrongText.lowercased() != $0.rightText.lowercased() }
+            .sorted { $0.wrongText.count > $1.wrongText.count }
+        guard !valid.isEmpty, !text.isEmpty else { return (text, 0) }
+
+        var current = text
+        var totalReplaced = 0
+        for entry in valid {
+            let escaped = NSRegularExpression.escapedPattern(for: entry.wrongText)
+            let pattern = "(?<!\\p{L})\(escaped)(?!\\p{L})"
+            guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            let ns = current as NSString
+            let matches = rx.matches(in: current, range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { continue }
+            totalReplaced += matches.count
+            let mutable = NSMutableString(string: current)
+            for m in matches.reversed() {
+                mutable.replaceCharacters(in: m.range, with: entry.rightText)
+            }
+            current = mutable as String
+        }
+        return (current, totalReplaced)
+    }
+
+    static func buildLearnedCorrectionsPromptBlock(_ entries: [TranscriptCorrectionEntry]) -> String {
+        let top = entries.prefix(40)
+        guard !top.isEmpty else { return "" }
+        let items = top.map { "\"\($0.wrongText)\" → \"\($0.rightText)\"" }.joined(separator: "; ")
+        return "\nNhật ký từ người dùng đã sửa (HỌC & SUY LUẬN ĐỂ SỬA CẢ CÁC TỪ NGHE NHẦM TƯƠNG TỰ TRONG TOÀN BỘ BIÊN BẢN): \(items).\n"
+    }
+
+    /// Prevents AI from fabricating exact `YYYY-MM-DD` due dates (e.g. `2027-01-15` or `2027-06-30`)
+    /// when the meeting only mentioned a month/quarter or didn't state a specific day!
+    static func sanitizeExecutiveDueDate(
+        _ rawDue: String?,
+        meetingDate: Date,
+        sourceCorpus: String
+    ) -> String? {
+        guard let raw = rawDue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.lowercased() != "null",
+              raw.lowercased() != "chưa rõ",
+              raw.lowercased() != "không có" else { return nil }
+
+        // If AI returned an exact ISO date YYYY-MM-DD, verify the day number actually exists in the source text!
+        if let rx = try? NSRegularExpression(pattern: #"^(\d{4})-(\d{2})-(\d{2})$"#),
+           let m = rx.firstMatch(in: raw, range: NSRange(raw.startIndex..<raw.endIndex, in: raw)),
+           let yrR = Range(m.range(at: 1), in: raw),
+           let moR = Range(m.range(at: 2), in: raw),
+           let dyR = Range(m.range(at: 3), in: raw) {
+            guard let validated = validateDueDate(raw, notBefore: meetingDate) else { return nil }
+            let yr = Int(raw[yrR]) ?? 2027
+            let mo = Int(raw[moR]) ?? 1
+            let dy = Int(raw[dyR]) ?? 1
+            let dd = String(format: "%02d", dy)
+            let mm = String(format: "%02d", mo)
+            let corpusLower = sourceCorpus.lowercased()
+            // Check explicit day evidence in Vietnamese/ISO formats: "15/01", "15/1", "ngày 15", "mùng 1", "01/02", "2027-01-15"
+            let dayPatterns = [
+                "\(dy)/\(mo)", "\(dd)/\(mm)", "\(dy)/\(mm)", "\(dd)/\(mo)",
+                "\(dy)-\(mo)", "\(dd)-\(mm)", "ngày \(dy)", "ngày \(dd)",
+                "mùng \(dy)", "mồng \(dy)", "\(dy) tháng \(mo)", "\(dd) tháng \(mo)",
+                validated
+            ]
+            if dayPatterns.contains(where: { corpusLower.contains($0) }) {
+                return validated
+            }
+            // No specific day mentioned in transcript -> check if month was mentioned ("tháng 1", "tháng 01")
+            let monthMentioned = corpusLower.contains("tháng \(mo)") || corpusLower.contains("tháng \(mm)") || corpusLower.contains("t\(mo)/\(yr)")
+            return monthMentioned ? "Tháng \(mo)/\(yr)" : nil
+        }
+        return raw
+    }
+
     // MARK: - AI Meeting Minutes Generator (GODA MiT — Executive Boardroom Engine)
 
     /// Pre-synthesis transcript noise scrubber: preserves line boundaries (`\n`!) while sanitizing each line
@@ -1147,16 +1346,19 @@ enum AIEngine {
         let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: budget.mapChunkChars)
         guard chunks.count >= 2 else { return cleanTranscript }
 
+        let totalChunks = min(chunks.count, 14)
+        // Distribute final context budget EVENLY across ALL chunks so minute 00:00 (chunk 1) through minute 180:00 (last chunk)
+        // are ALL preserved in the final synthesis with ZERO head/tail truncation!
+        let perChunkTargetChars = max(900, (budget.finalMergedCapChars - 700) / max(1, totalChunks))
         let mapSystem = """
         Bạn là thư ký điều hành cao cấp của GODA MiT. Đây là MỘT PHẦN của cuộc họp dài ("\(meeting.title)").
-        Hãy trích xuất ĐẦY ĐỦ & CHI TIẾT mọi nội dung quan trọng của phần này bằng gạch đầu dòng tiếng Việt:
-        - GIỮ NGUYÊN 100% mọi con số, tỷ lệ %, hệ số, mốc ngày tháng, định mức, KPI, ngân sách.
+        Hãy trích xuất ĐẦY ĐỦ & CÔ ĐỌNG nội dung phần này trong TỐI ĐA \(perChunkTargetChars) ký tự bằng gạch đầu dòng tiếng Việt:
+        - GIỮ NGUYÊN 100% mọi con số, tỷ lệ %, hệ số, mốc ngày/tháng, định mức, KPI, ngân sách.
         - GIỮ NGUYÊN ĐÚNG tên riêng nhân sự (Anh/Chị...), chi nhánh, bộ phận và bài toán/nỗi đau/giải pháp cụ thể họ nêu.
-        - Phân biệt rõ cái gì ĐÃ CHỐT và cái gì mới ĐỀ XUẤT / ĐỊNH HƯỚNG.
+        - Phân biệt rõ cái gì ĐÃ CHỐT và cái gì mới ĐỀ XUẤT / ĐỊNH HƯỚNG; ghi rõ mốc thời gian CHÍNH XÁC như người nói (không tự bịa ngày).
         - Tự bỏ qua mọi đoạn nhiễu âm thanh hoặc lỗi nhận dạng giọng nói vô nghĩa. Không bịa thêm thông tin.
         """
         var condensedParts: [String] = []
-        let totalChunks = min(chunks.count, 14)
         for (i, chunk) in chunks.prefix(totalChunks).enumerated() {
             let chunkUser = "Phần \(i + 1)/\(totalChunks) của transcript:\n\(chunk)"
             var partSummary: String? = nil
@@ -1197,9 +1399,10 @@ enum AIEngine {
                 )
                 partSummary = ollamaTxt
             }
-            let body = (partSummary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? String(chunk.prefix(max(1200, budget.finalMergedCapChars / max(1, totalChunks))))
-            condensedParts.append("### Phần \(i + 1)/\(totalChunks)\n\(body)")
+            let rawBody = (partSummary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? String(chunk.prefix(perChunkTargetChars))
+            let cappedBody = String(rawBody.prefix(perChunkTargetChars))
+            condensedParts.append("### Phần \(i + 1)/\(totalChunks)\n\(cappedBody)")
         }
         let merged = condensedParts.joined(separator: "\n\n")
         return merged.isEmpty ? String(cleanTranscript.prefix(budget.finalMergedCapChars)) : String(merged.prefix(budget.finalMergedCapChars))
@@ -1510,9 +1713,10 @@ enum AIEngine {
         settings: AISettings
     ) async -> MeetingMinutesAIResult {
         let selectedMode = meeting.aiMode
-        // CRITICAL: scrub line-by-line BEFORE flattening whitespace so `\n` boundaries are preserved!
-        let scrubbed = scrubTranscriptNoiseBeforeMinutes(meeting.transcript)
-        let cleanTranscript = scrubbed.cleaned.isEmpty ? sanitizeText(meeting.transcript) : scrubbed.cleaned
+        // 1) Apply user's learned transcript corrections first, then scrub noise line-by-line preserving `\n`!
+        let correctedInput = applyLearnedCorrections(to: meeting.transcript, entries: settings.transcriptCorrections).text
+        let scrubbed = scrubTranscriptNoiseBeforeMinutes(correctedInput)
+        let cleanTranscript = scrubbed.cleaned.isEmpty ? sanitizeText(correctedInput) : scrubbed.cleaned
         let budget = minutesContextBudget(mode: selectedMode, allowCloud: meeting.allowCloudAI, settings: settings)
         let effectiveTranscript = await condenseLongTranscriptIfNeeded(cleanTranscript, meeting: meeting, settings: settings, budget: budget)
         let dateFmt = DateFormatter()
@@ -1534,6 +1738,7 @@ enum AIEngine {
         let glossaryNote = glossaryTerms.isEmpty
             ? ""
             : "\nTừ điển tên riêng / nhân sự / dự án cần giữ ĐÚNG chính tả: \(glossaryTerms.joined(separator: ", ")).\n"
+        let learnedCorrectionsNote = buildLearnedCorrectionsPromptBlock(settings.transcriptCorrections)
 
         let userNotesTrimmed = meeting.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         let hybridNotesBlock = userNotesTrimmed.isEmpty
@@ -1568,7 +1773,9 @@ enum AIEngine {
         2. **Phân nhóm theo Chuyên đề sâu (`topics`)**: Chia nội dung cuộc họp thành 3–8 chuyên đề lớn rõ ràng (vd: "1. Báo cáo kế hoạch chi nhánh", "2. Định hướng Bài toán lớn 2027", "3. Chính sách Lương, Thưởng & Đánh giá"...). Mỗi chuyên đề gồm các điểm cha–con (`heading`, `detail`, `subPoints`) **GIỮ NGUYÊN MỌI CON SỐ, TỶ LỆ %, HỆ SỐ, MỐC NGÀY, ĐỊNH MỨC, VÍ DỤ CỤ THỂ & TÊN NGƯỜI ĐƯỢC NHẮC** (không nén thành 1 câu chung chung!).
         3. **Trích xuất đúng tên người thật (`mentionedParticipants` & `owner`)**: Gom toàn bộ tên nhân sự/chức danh/đơn vị thực sự xuất hiện trong cuộc họp (vd: Anh Hưng, Anh Khánh, Anh Quang, Anh Thắng, Chị Hằng, Anh Tuấn, Anh Linh...). Trong `actionItems`, ghi ĐÚNG tên người/đơn vị được nhắc giao việc — TUYỆT ĐỐI KHÔNG tự bịa phòng ban chung chung (như "Phòng Marketing", "Bạn") nếu transcript không giao cho họ!
         4. **Phân tách rạch ròi Quyết định vs Định hướng**: Chỉ đưa vào `decisions` những gì ĐÃ CHỐT rõ ràng; các chỉ đạo/đề xuất đang cân nhắc hoặc cần hoàn thiện thêm đưa vào `orientations`; các số liệu/mốc thời gian/người phụ trách còn thiếu hoặc chưa chốt rõ đưa vào `pendingConfirmations`.
-        5. **Chuẩn hóa lỗi chính tả ASR theo ngữ cảnh**: tự hiểu các từ nghe nhầm phổ biến trong công việc tiếng Việt (vd: "con Asian" -> "Agent", "bill" -> "build", "tích kịch" -> "ticket", "2 không 27" -> "2027").\(glossaryNote)\(crossRefRule)\(memorySection)
+        5. **Chuẩn hóa lỗi chính tả ASR theo ngữ cảnh**: tự hiểu các từ nghe nhầm phổ biến trong công việc tiếng Việt (vd: "con Asian" -> "Agent", "bill" -> "build", "tích kịch" -> "ticket", "2 không 27" -> "2027").\(glossaryNote)\(learnedCorrectionsNote)\(crossRefRule)\(memorySection)
+        6. **TUYỆT ĐỐI KHÔNG TỰ BỊA NGÀY HẠN (`dueDate`)**: CHỈ ghi định dạng `YYYY-MM-DD` nếu trong họp nói rõ chính xác ngày đó (vd: "trước 01/02"). Nếu họp chỉ nói "Tháng 1/2027" hoặc "Quý I/2027" thì ghi ĐÚNG "Tháng 1/2027" / "Quý I/2027". Nếu KHÔNG nêu hạn thì ĐỂ `null` (tuyệt đối không tự bịa `2027-01-15`, `2027-06-30`...).
+        7. **Luôn điền mục `risks` và `pendingConfirmations`**: Liệt kê ít nhất 2–4 rủi ro/vướng mắc và các số liệu/mốc thời gian/người phụ trách còn chưa chốt rõ trong cuộc họp để lãnh đạo rà soát trước khi ban hành.
         Mẫu cuộc họp: \(meeting.template.rawValue).
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
@@ -1740,17 +1947,10 @@ enum AIEngine {
         }
 
         if let rawText, let parsed = decodeJSONFlexible(ExecutiveMinutesPayload.self, from: rawText) {
+            let dueCorpus = [cleanTranscript, userNotesTrimmed, attachmentsContext].joined(separator: "\n")
             let actions = (parsed.actionItems ?? []).compactMap { a -> MeetingActionItem? in
                 guard let task = a.task?.trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty else { return nil }
-                let rawDue = a.dueDate?.trimmingCharacters(in: .whitespacesAndNewlines)
-                // Validate ISO dates against meetingDate; preserve clear non-ISO milestones like "Trước 01/02"
-                let resolvedDue: String? = {
-                    guard let d = rawDue, !d.isEmpty, d.lowercased() != "null" else { return nil }
-                    if d.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
-                        return validateDueDate(d, notBefore: meeting.meetingDate)
-                    }
-                    return d
-                }()
+                let resolvedDue = sanitizeExecutiveDueDate(a.dueDate, meetingDate: meeting.meetingDate, sourceCorpus: dueCorpus)
                 return MeetingActionItem(
                     task: task,
                     owner: (a.owner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? a.owner!.trimmingCharacters(in: .whitespacesAndNewlines) : "Chưa phân công",

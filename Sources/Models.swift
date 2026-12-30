@@ -362,6 +362,14 @@ enum AIProviderMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct TranscriptCorrectionEntry: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var wrongText: String
+    var rightText: String
+    var count: Int = 1
+    var lastUsedAt: Date = Date()
+}
+
 struct AISettings: Codable, Hashable {
     var preferredMode: AIProviderMode = .localFirst
     var allowFallbackToCloud: Bool = false
@@ -388,6 +396,7 @@ struct AISettings: Codable, Hashable {
     var godaMitAutoDetectMode: CallDetectMode = .suggest
     var godaMitAutoWriteMinutesOnStop: Bool = true
     var godaMitGlossary: String = ""
+    var transcriptCorrections: [TranscriptCorrectionEntry] = []
     var godaOpsBaseURL: String = ""
 
     init() {}
@@ -419,6 +428,7 @@ struct AISettings: Codable, Hashable {
         godaMitAutoDetectMode = (try? c.decode(CallDetectMode.self, forKey: .godaMitAutoDetectMode)) ?? .suggest
         godaMitAutoWriteMinutesOnStop = (try? c.decode(Bool.self, forKey: .godaMitAutoWriteMinutesOnStop)) ?? true
         godaMitGlossary = (try? c.decode(String.self, forKey: .godaMitGlossary)) ?? ""
+        transcriptCorrections = (try? c.decode([TranscriptCorrectionEntry].self, forKey: .transcriptCorrections)) ?? []
         godaOpsBaseURL = (try? c.decode(String.self, forKey: .godaOpsBaseURL)) ?? ""
     }
 }

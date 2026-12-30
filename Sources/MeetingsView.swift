@@ -1,20 +1,36 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 final class MeetingsViewModel: ObservableObject {
+    enum DocsDisplayMode: String, CaseIterable, Identifiable {
+        case preview = "Xem đẹp (Docs)"
+        case edit = "Chỉnh sửa"
+        case split = "Song song"
+        var id: String { rawValue }
+    }
+
     @Published var meetings: [MeetingRecord] = []
     @Published var selectedMeetingID: UUID?
     @Published var recordingMeetingID: UUID?
     @Published var lastSegmentsMeetingID: UUID?
     @Published var draft: MeetingRecord?
-    @Published var activeTab: Int = 0 // 0 = Ghi âm & Audio (FIRST!), 1 = Transcript gốc, 2 = Biên bản (Sửa như Docs)
+    @Published var activeTab: Int = 0 // 0 = Ghi âm & Audio (FIRST!), 1 = Transcript gốc, 2 = Biên bản (Docs)
+    @Published var docsMode: DocsDisplayMode = .preview
     @Published var sttMode: MeetingSTTMode = .appleSpeechLocal
     @Published var whisperModelPath: String = ""
     @Published var isGenerating: Bool = false
+    @Published var isExportingPDF: Bool = false
     @Published var deleteCandidate: MeetingRecord?
     @Published var showSendPicker: Bool = false
     @Published var transcriptFilter: String = ""
+    @Published var editingSegmentKey: String? = nil
+    @Published var editingSegmentText: String = ""
+    @Published var editingSegmentSpeaker: String = ""
+    @Published var showCorrectionsPopover: Bool = false
+    @Published var newCorrectionWrong: String = ""
+    @Published var newCorrectionRight: String = ""
     @Published var showSpeakerRenamePopover: Bool = false
     @Published var speakerRenameDraft: [String: String] = [:]
     @Published var syncAttendeesOnRename: Bool = true
@@ -466,6 +482,7 @@ struct MeetingsView: View {
                         }
                         Divider()
                         Button("Xuất Word (.docx đã định dạng)…") { exportDocx() }
+                        Button("Xuất PDF (.pdf chuẩn in ấn)…") { Task { await exportPDF() } }
                         Button("Xuất Web (.html đã định dạng)…") { exportHTML() }
                         Button("Xuất Markdown (.md)…") { exportMarkdown() }
                         Divider()
@@ -1074,6 +1091,20 @@ struct MeetingsView: View {
                             speakerRenamePopover(detectedSpeakers)
                         }
                     }
+                    Button {
+                        vm.showCorrectionsPopover.toggle()
+                    } label: {
+                        let cCount = app.config.aiSettings.transcriptCorrections.count
+                        Label(cCount > 0 ? "Đã học (\(cCount))" : "Từ điển sửa", systemImage: "text.badge.checkmark")
+                            .font(.caption2.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Color(hex: "#1E40AF"))
+                    .controlSize(.small)
+                    .popover(isPresented: $vm.showCorrectionsPopover) {
+                        correctionsLogPopover
+                    }
+                    .help("Bấm trực tiếp vào bất kỳ dòng chữ nào bên dưới để sửa — app tự lưu nhật ký Trước → Sau và suy luận sửa cho biên bản!")
                     TextField("Tìm trong transcript…", text: $vm.transcriptFilter)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 190)
@@ -1150,8 +1181,8 @@ struct MeetingsView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 70)
                             } else {
-                                ForEach(displaySegments) { seg in
-                                    transcriptBubbleCard(seg)
+                                ForEach(Array(displaySegments.enumerated()), id: \.element.id) { idx, seg in
+                                    transcriptBubbleCard(seg, index: idx)
                                         .id(seg.id)
                                 }
                             }
@@ -1172,9 +1203,16 @@ struct MeetingsView: View {
         }
     }
 
-    private func transcriptBubbleCard(_ seg: TranscriptSegment) -> some View {
+    private func segmentEditKey(for seg: TranscriptSegment, index: Int) -> String {
+        "\(index)|\(seg.timestampText)|\(seg.speaker)"
+    }
+
+    private func transcriptBubbleCard(_ seg: TranscriptSegment, index: Int) -> some View {
         let isRemote = (seg.speaker != "Bạn" && seg.speaker != recorder.mySpeakerName)
         let speakerAccent = isRemote ? Color(hex: "#C9853E") : Color(hex: "#1E40AF")
+        let key = segmentEditKey(for: seg, index: index)
+        let isEditing = (vm.editingSegmentKey == key)
+
         return HStack(alignment: .top, spacing: 10) {
             Circle()
                 .fill(seg.isLive ? speakerAccent.opacity(0.22) : speakerAccent.opacity(0.14))
@@ -1185,11 +1223,18 @@ struct MeetingsView: View {
                         .foregroundColor(speakerAccent)
                 )
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
-                    Text(seg.speaker)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(speakerAccent)
+                    if isEditing {
+                        TextField("Người nói", text: $vm.editingSegmentSpeaker)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.bold())
+                            .frame(width: 150)
+                    } else {
+                        Text(seg.speaker)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(speakerAccent)
+                    }
                     Text(seg.timestampText)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
@@ -1198,31 +1243,305 @@ struct MeetingsView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(isRemote ? Color(hex: "#C9853E") : .red)
                     }
+                    Spacer()
+                    if !isEditing && !seg.isLive {
+                        Button {
+                            vm.editingSegmentKey = key
+                            vm.editingSegmentSpeaker = seg.speaker
+                            vm.editingSegmentText = seg.text
+                        } label: {
+                            Label("Sửa", systemImage: "pencil")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Bấm để sửa lỗi chính tả / tên riêng — app sẽ tự lưu quy luật sửa & áp dụng khi viết biên bản")
+                    }
                 }
-                Text(seg.text)
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary.opacity(0.92))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(seg.isLive ? 8 : 0)
-                    .background(
-                        seg.isLive
-                            ? (isRemote ? GodaTheme.goldTint : Color(hex: "#EFF6FF"))
-                            : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 8)
-                    )
+
+                if isEditing {
+                    TextEditor(text: $vm.editingSegmentText)
+                        .font(.system(size: 13))
+                        .frame(minHeight: 54, maxHeight: 110)
+                        .padding(4)
+                        .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(hex: "#1E40AF").opacity(0.6), lineWidth: 1.2))
+
+                    HStack(spacing: 8) {
+                        Button {
+                            commitTranscriptBubbleEdit(original: seg, index: index)
+                        } label: {
+                            Label("Lưu & Dạy AI", systemImage: "checkmark.circle.fill")
+                                .font(.caption2.bold())
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(hex: "#1E40AF"))
+                        .controlSize(.small)
+
+                        Button("Hủy") {
+                            vm.editingSegmentKey = nil
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Text("Tự học từ Trước → Sau để sửa cả các chỗ tương tự")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(seg.text)
+                        .font(.system(size: 13))
+                        .foregroundColor(.primary.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(seg.isLive ? 8 : 0)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !seg.isLive else { return }
+                            vm.editingSegmentKey = key
+                            vm.editingSegmentSpeaker = seg.speaker
+                            vm.editingSegmentText = seg.text
+                        }
+                        .background(
+                            seg.isLive
+                                ? (isRemote ? GodaTheme.goldTint : Color(hex: "#EFF6FF"))
+                                : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                }
             }
             Spacer(minLength: 0)
         }
         .padding(12)
         .background(
-            seg.isLive ? Color(NSColor.windowBackgroundColor) : Color(NSColor.controlBackgroundColor).opacity(0.55),
+            isEditing
+                ? Color(hex: "#EFF6FF").opacity(0.55)
+                : (seg.isLive ? Color(NSColor.windowBackgroundColor) : Color(NSColor.controlBackgroundColor).opacity(0.55)),
             in: RoundedRectangle(cornerRadius: 12)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(seg.isLive ? speakerAccent.opacity(0.45) : Color.secondary.opacity(0.12), lineWidth: seg.isLive ? 1.5 : 1)
+                .stroke(
+                    isEditing ? Color(hex: "#1E40AF").opacity(0.65) : (seg.isLive ? speakerAccent.opacity(0.45) : Color.secondary.opacity(0.12)),
+                    lineWidth: (isEditing || seg.isLive) ? 1.5 : 1
+                )
         )
         .shadow(color: seg.isLive ? .black.opacity(0.06) : .clear, radius: 6, y: 2)
+    }
+
+    private func commitTranscriptBubbleEdit(original: TranscriptSegment, index: Int) {
+        let newText = vm.editingSegmentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newSpeaker = vm.editingSegmentSpeaker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? original.speaker
+            : vm.editingSegmentSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        vm.editingSegmentKey = nil
+        guard !newText.isEmpty else { return }
+
+        // 1) Extract & persist learned `(wrong -> right)` word/phrase pairs!
+        var learnedPairs = AIEngine.extractTranscriptCorrections(before: original.text, after: newText)
+        if newSpeaker != original.speaker && original.speaker != "Bạn" && original.speaker != "Người bên kia" && !original.speaker.hasPrefix("Speaker") {
+            learnedPairs.append((original.speaker, newSpeaker))
+        }
+        var appliedExtra = 0
+        if !learnedPairs.isEmpty {
+            app.config.aiSettings.transcriptCorrections = AIEngine.mergeTranscriptCorrections(
+                learnedPairs,
+                into: app.config.aiSettings.transcriptCorrections
+            )
+            app.saveConfig()
+        }
+
+        // 2) Update live segments (when viewing active or just-recorded segments)
+        let isViewingLiveOrOwned = !recorder.segments.isEmpty && (
+            (recorder.isRecording && vm.recordingMeetingID == vm.draft?.id)
+            || (!recorder.isRecording && vm.lastSegmentsMeetingID == vm.draft?.id)
+        )
+        let newEntries = learnedPairs.map { TranscriptCorrectionEntry(wrongText: $0.wrong, rightText: $0.right) }
+
+        if isViewingLiveOrOwned {
+            if let liveIdx = recorder.segments.firstIndex(where: { $0.id == original.id }) {
+                let cur = recorder.segments[liveIdx]
+                recorder.segments[liveIdx] = TranscriptSegment(
+                    id: cur.id,
+                    speaker: newSpeaker,
+                    timestampText: cur.timestampText,
+                    text: newText,
+                    isLive: cur.isLive
+                )
+            }
+            // Auto-propagate newly learned corrections to other segments in this meeting!
+            if !newEntries.isEmpty {
+                for i in recorder.segments.indices where recorder.segments[i].id != original.id && !recorder.segments[i].isLive {
+                    let res = AIEngine.applyLearnedCorrections(to: recorder.segments[i].text, entries: newEntries)
+                    if res.appliedCount > 0 {
+                        appliedExtra += res.appliedCount
+                        let s = recorder.segments[i]
+                        recorder.segments[i] = TranscriptSegment(id: s.id, speaker: s.speaker, timestampText: s.timestampText, text: res.text, isLive: false)
+                    }
+                }
+            }
+            let updatedFormatted = recorder.formattedTranscript()
+            recorder.liveTranscript = updatedFormatted
+            if var d = vm.draft {
+                d.transcript = updatedFormatted
+                vm.draft = d
+                vm.saveDraft()
+            }
+        } else if var d = vm.draft {
+            // Update the matching line inside saved `d.transcript`
+            var lines = d.transcript.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            let replacementLine = "[\(original.timestampText)] \(newSpeaker): \(newText)"
+            if let exactIdx = lines.firstIndex(where: { $0.contains(original.text) && ($0.hasPrefix("[\(original.timestampText)]") || original.timestampText.isEmpty) }) {
+                lines[exactIdx] = replacementLine
+            } else if index < lines.count {
+                lines[index] = replacementLine
+            }
+            var joined = lines.joined(separator: "\n")
+            if !newEntries.isEmpty {
+                let res = AIEngine.applyLearnedCorrections(to: joined, entries: newEntries)
+                joined = res.text
+                appliedExtra = res.appliedCount
+            }
+            d.transcript = joined
+            vm.draft = d
+            vm.saveDraft()
+        }
+
+        if let first = learnedPairs.first {
+            let extraHint = appliedExtra > 0 ? " (tự sửa thêm \(appliedExtra) chỗ trong cuộc họp)" : ""
+            app.showToast("Đã sửa & học: \"\(first.wrong)\" → \"\(first.right)\"\(extraHint)")
+        } else {
+            app.showToast("Đã lưu đoạn transcript vừa sửa")
+        }
+    }
+
+    private var correctionsLogPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Nhật ký học sửa từ (ASR)", systemImage: "text.badge.checkmark")
+                    .font(.headline)
+                    .foregroundColor(GodaTheme.navy)
+                Spacer()
+                if !app.config.aiSettings.transcriptCorrections.isEmpty {
+                    Button("Áp dụng cho họp này") {
+                        applyAllLearnedCorrectionsToCurrentMeeting()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            Text("Mỗi lần bạn bấm vào dòng transcript để sửa chữ, app tự lưu cặp Trước → Sau để tự sửa các chỗ giống nhau và dạy AI suy luận đúng tên riêng/thuật ngữ khi viết biên bản.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+
+            HStack(spacing: 6) {
+                TextField("Từ nghe nhầm (vd: Vị Thanh)", text: $vm.newCorrectionWrong)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Image(systemName: "arrow.right").font(.caption2).foregroundColor(.secondary)
+                TextField("Từ đúng (vd: Chị Thanh)", text: $vm.newCorrectionRight)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button("Thêm") {
+                    let w = vm.newCorrectionWrong.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let r = vm.newCorrectionRight.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard w.count >= 2, r.count >= 2, w.lowercased() != r.lowercased() else { return }
+                    app.config.aiSettings.transcriptCorrections = AIEngine.mergeTranscriptCorrections(
+                        [(w, r)],
+                        into: app.config.aiSettings.transcriptCorrections
+                    )
+                    app.saveConfig()
+                    vm.newCorrectionWrong = ""
+                    vm.newCorrectionRight = ""
+                    app.showToast("Đã thêm quy luật: \"\(w)\" → \"\(r)\"")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#1E40AF"))
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            if app.config.aiSettings.transcriptCorrections.isEmpty {
+                Text("Chưa có từ nào trong nhật ký. Hãy bấm trực tiếp vào bất kỳ dòng transcript nào để sửa hoặc thêm ở trên.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(app.config.aiSettings.transcriptCorrections) { entry in
+                            HStack(spacing: 6) {
+                                Text(entry.wrongText)
+                                    .font(.caption)
+                                    .strikethrough()
+                                    .foregroundColor(.secondary)
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(Color(hex: "#C9853E"))
+                                Text(entry.rightText)
+                                    .font(.caption.bold())
+                                    .foregroundColor(GodaTheme.navy)
+                                Spacer()
+                                Text("×\(entry.count)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                                Button {
+                                    app.config.aiSettings.transcriptCorrections.removeAll { $0.id == entry.id }
+                                    app.saveConfig()
+                                } label: {
+                                    Image(systemName: "trash").font(.caption2).foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color(NSColor.controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+        }
+        .padding(14)
+        .frame(width: 440)
+    }
+
+    private func applyAllLearnedCorrectionsToCurrentMeeting() {
+        let entries = app.config.aiSettings.transcriptCorrections
+        guard !entries.isEmpty else { return }
+        var total = 0
+        let isViewingLiveOrOwned = !recorder.segments.isEmpty && (
+            (recorder.isRecording && vm.recordingMeetingID == vm.draft?.id)
+            || (!recorder.isRecording && vm.lastSegmentsMeetingID == vm.draft?.id)
+        )
+        if isViewingLiveOrOwned {
+            for i in recorder.segments.indices where !recorder.segments[i].isLive {
+                let res = AIEngine.applyLearnedCorrections(to: recorder.segments[i].text, entries: entries)
+                if res.appliedCount > 0 {
+                    total += res.appliedCount
+                    let s = recorder.segments[i]
+                    recorder.segments[i] = TranscriptSegment(id: s.id, speaker: s.speaker, timestampText: s.timestampText, text: res.text, isLive: false)
+                }
+            }
+            let updated = recorder.formattedTranscript()
+            recorder.liveTranscript = updated
+            if var d = vm.draft {
+                d.transcript = updated
+                vm.draft = d
+                vm.saveDraft()
+            }
+        } else if var d = vm.draft {
+            let res = AIEngine.applyLearnedCorrections(to: d.transcript, entries: entries)
+            total = res.appliedCount
+            if total > 0 {
+                d.transcript = res.text
+                vm.draft = d
+                vm.saveDraft()
+            }
+        }
+        app.showToast(total > 0 ? "Đã tự động sửa \(total) chỗ trong transcript cuộc họp này!" : "Transcript hiện không còn từ nào khớp nhật ký lỗi")
     }
 
     private func filterChip(_ title: String, value: String, tint: Color) -> some View {
@@ -1304,38 +1623,156 @@ struct MeetingsView: View {
         .padding(14)
     }
 
-    // MARK: - Tab 2: Docs-style Editor
+    // MARK: - Tab 2: Rich Executive Docs Viewer & Editor
     private var docsEditorTab: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                fmtButton("H2") { appendSnippet("\n## Tiêu đề mục\n") }
-                fmtButton("B") { appendSnippet("**chữ đậm**") }
-                fmtButton("I") { appendSnippet("_chữ nghiêng_") }
-                fmtButton("• List") { appendSnippet("\n- Nội dung") }
-                fmtButton("☐ Việc") { appendSnippet("\n- [ ] Đầu việc — **Phụ trách:** ") }
-                fmtButton("—") { appendSnippet("\n---\n") }
+            HStack(spacing: 8) {
+                // View Mode Switcher: Xem đẹp (Docs) | Chỉnh sửa | Song song
+                HStack(spacing: 2) {
+                    ForEach(MeetingsViewModel.DocsDisplayMode.allCases) { mode in
+                        let selected = vm.docsMode == mode
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                vm.docsMode = mode
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode == .preview ? "doc.richtext" : (mode == .edit ? "pencil.line" : "rectangle.split.2x1"))
+                                    .font(.caption2)
+                                Text(mode.rawValue)
+                                    .font(.caption2.bold())
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(selected ? Color(hex: "#1E40AF") : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                            .foregroundColor(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+
+                if vm.docsMode != .preview {
+                    Divider().frame(height: 16)
+                    fmtButton("H2") { appendSnippet("\n## Tiêu đề mục\n") }
+                    fmtButton("B") { appendSnippet("**chữ đậm**") }
+                    fmtButton("I") { appendSnippet("_chữ nghiêng_") }
+                    fmtButton("• List") { appendSnippet("\n- Nội dung") }
+                    fmtButton("Bảng") { appendSnippet("\n| STT | Hạng mục | Phụ trách | Thời hạn |\n| --- | --- | --- | --- |\n| 1 |  |  |  |\n") }
+                }
+
                 Spacer()
-                if let eng = vm.draft?.engineUsed, !eng.isEmpty {
-                    Text("Engine: \(eng)").font(.caption2).foregroundColor(.secondary)
+
+                Button {
+                    exportDocx()
+                } label: {
+                    Label("Tải .docx", systemImage: "doc.fill")
+                        .font(.caption2.bold())
                 }
-                Button("Lưu") {
-                    vm.saveDraft()
-                    app.showToast("Đã lưu biên bản trong app")
+                .buttonStyle(.bordered)
+                .tint(Color(hex: "#1E40AF"))
+                .controlSize(.small)
+                .disabled((vm.draft?.minutesMarkdown ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    Task { await exportPDF() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if vm.isExportingPDF {
+                            ProgressView().scaleEffect(0.5).frame(width: 11, height: 11)
+                        } else {
+                            Image(systemName: "doc.text.fill")
+                        }
+                        Text(vm.isExportingPDF ? "Đang tạo PDF…" : "Tải .pdf")
+                    }
+                    .font(.caption2.bold())
                 }
-                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .tint(Color(hex: "#C9853E"))
+                .controlSize(.small)
+                .disabled(vm.isExportingPDF || (vm.draft?.minutesMarkdown ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    vm.showSendPicker = true
+                } label: {
+                    Label("Gửi Mail / Chat", systemImage: "paperplane.fill")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: "#132248"))
+                .controlSize(.small)
+
+                if vm.docsMode != .preview {
+                    Button("Lưu") {
+                        vm.saveDraft()
+                        app.showToast("Đã lưu biên bản trong app")
+                    }
+                    .controlSize(.small)
+                }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background(Color(NSColor.controlBackgroundColor).opacity(0.5))
+            .padding(.vertical, 7)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
 
             Divider()
 
-            TextEditor(text: binding(\.minutesMarkdown))
-                .font(.system(size: 13.5, design: .default))
-                .padding(14)
-                .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
-                    vm.saveDraft()
+            let currentMeeting = vm.draft ?? MeetingRecord(title: "Biên bản cuộc họp")
+            let mdBody = currentMeeting.minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if mdBody.isEmpty && vm.docsMode == .preview {
+                VStack(spacing: 12) {
+                    Image(systemName: "doc.richtext")
+                        .font(.system(size: 40))
+                        .foregroundColor(Color(hex: "#1E40AF").opacity(0.45))
+                    Text("Chưa có biên bản cho cuộc họp này")
+                        .font(.headline)
+                        .foregroundColor(GodaTheme.navy)
+                    Text("Bấm \"AI Viết biên bản\" ở góc trên phải để AI tạo biên bản định dạng chuẩn Ban Điều Hành (hoặc chuyển sang \"Chỉnh sửa\" để tự soạn).")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(hex: "#F3F4F6"))
+            } else {
+                switch vm.docsMode {
+                case .preview:
+                    MinutesDocsPreviewWebView(
+                        html: DocxExporter.buildStyledHTML(
+                            meeting: currentMeeting,
+                            bodyMarkdown: currentMeeting.minutesMarkdown,
+                            forInAppPreview: true
+                        )
+                    )
+                case .edit:
+                    TextEditor(text: binding(\.minutesMarkdown))
+                        .font(.system(size: 13.5, design: .default))
+                        .padding(14)
+                        .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
+                            vm.saveDraft()
+                        }
+                case .split:
+                    HSplitView {
+                        TextEditor(text: binding(\.minutesMarkdown))
+                            .font(.system(size: 13, design: .monospaced))
+                            .padding(10)
+                            .frame(minWidth: 300)
+                            .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
+                                vm.saveDraft()
+                            }
+                        MinutesDocsPreviewWebView(
+                            html: DocxExporter.buildStyledHTML(
+                                meeting: currentMeeting,
+                                bodyMarkdown: currentMeeting.minutesMarkdown,
+                                forInAppPreview: true
+                            )
+                        )
+                        .frame(minWidth: 380)
+                    }
+                }
+            }
         }
     }
 
@@ -1538,11 +1975,59 @@ struct MeetingsView: View {
     }
 
     private var sendToAccountPopover: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Gửi nhanh biên bản qua app đã login").font(.headline)
-            Text("Chọn tài khoản — GODA Chat sẽ tự copy & chèn biên bản vào khung soạn tin/email.")
-                .font(.caption).foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 9) {
+            Text("Gửi biên bản qua Email / Chat").font(.headline).foregroundColor(GodaTheme.navy)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("1. Gửi kèm file hoàn chỉnh (.pdf / .docx)")
+                    .font(.caption2.bold())
+                    .foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    Button {
+                        vm.showSendPicker = false
+                        Task { await composeEmailWithAttachment(format: .pdf) }
+                    } label: {
+                        Label("Mail + .pdf", systemImage: "envelope.fill").font(.caption2.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(hex: "#1E40AF"))
+                    .controlSize(.small)
+
+                    Button {
+                        vm.showSendPicker = false
+                        Task { await composeEmailWithAttachment(format: .docx) }
+                    } label: {
+                        Label("Mail + .docx", systemImage: "envelope.badge.fill").font(.caption2.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                HStack(spacing: 6) {
+                    Button {
+                        vm.showSendPicker = false
+                        Task { await copyExportFileToClipboard(format: .pdf) }
+                    } label: {
+                        Label("Copy file .pdf (⌘V gửi Zalo/Chat)", systemImage: "doc.on.clipboard").font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button {
+                        vm.showSendPicker = false
+                        Task { await copyExportFileToClipboard(format: .docx) }
+                    } label: {
+                        Label("Copy .docx", systemImage: "doc.on.clipboard").font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
             Divider()
+
+            Text("2. Chèn nhanh nội dung vào app đã login trong GODA Chat")
+                .font(.caption2.bold())
+                .foregroundColor(.secondary)
             ForEach(app.config.accounts) { acc in
                 Button {
                     let text = vm.draft?.minutesMarkdown ?? ""
@@ -1566,7 +2051,7 @@ struct MeetingsView: View {
             }
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: 345)
     }
 
     private func fmtButton(_ label: String, action: @escaping () -> Void) -> some View {
@@ -2473,6 +2958,55 @@ struct MeetingsView: View {
         }
     }
 
+    private func exportPDF() async {
+        guard let d = vm.draft else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = safeFileName("pdf")
+        panel.allowedContentTypes = [.pdf]
+        let resp = await panel.begin()
+        guard resp == .OK, let url = panel.url else { return }
+        vm.isExportingPDF = true
+        defer { vm.isExportingPDF = false }
+        do {
+            try await DocxExporter.exportPDF(meeting: d, bodyMarkdown: d.minutesMarkdown, to: url)
+            app.showToast("Đã xuất file PDF chuẩn in ấn: \(url.lastPathComponent)")
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            app.showToast("Lỗi xuất PDF: \(error.localizedDescription)")
+        }
+    }
+
+    private func composeEmailWithAttachment(format: DocxExporter.ExportFormat) async {
+        guard let d = vm.draft else { return }
+        do {
+            let fileURL = try await DocxExporter.writeTempExportFile(meeting: d, bodyMarkdown: d.minutesMarkdown, format: format)
+            if let mailService = NSSharingService(named: .composeEmail) {
+                mailService.subject = "Biên bản cuộc họp: \(d.title)"
+                mailService.perform(withItems: ["Kính gửi Anh/Chị,\n\nEm xin gửi đính kèm Biên bản cuộc họp \"\(d.title)\".\n\nTrân trọng,", fileURL])
+                app.showToast("Đã mở soạn Email kèm file \(fileURL.lastPathComponent)")
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([fileURL as NSURL])
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                app.showToast("Đã tạo & copy file \(fileURL.lastPathComponent) — dán (⌘V) vào Email/Outlook để đính kèm!")
+            }
+        } catch {
+            app.showToast("Không tạo được file đính kèm: \(error.localizedDescription)")
+        }
+    }
+
+    private func copyExportFileToClipboard(format: DocxExporter.ExportFormat) async {
+        guard let d = vm.draft else { return }
+        do {
+            let fileURL = try await DocxExporter.writeTempExportFile(meeting: d, bodyMarkdown: d.minutesMarkdown, format: format)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([fileURL as NSURL])
+            app.showToast("Đã copy file \(fileURL.lastPathComponent) — sang Zalo / FPT Chat / Outlook bấm ⌘V để gửi ngay!")
+        } catch {
+            app.showToast("Lỗi tạo file: \(error.localizedDescription)")
+        }
+    }
+
     private func exportHTML() {
         guard let d = vm.draft else { return }
         let panel = NSSavePanel()
@@ -2503,5 +3037,32 @@ struct MeetingsView: View {
         let f = DateFormatter()
         f.dateFormat = "dd/MM HH:mm"
         return f.string(from: d)
+    }
+}
+
+// MARK: - Rich In-App Executive Docs Renderer (WKWebView)
+
+private struct MinutesDocsPreviewWebView: NSViewRepresentable {
+    let html: String
+
+    final class Coordinator {
+        var lastHTML: String = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.setValue(false, forKey: "drawsBackground")
+        context.coordinator.lastHTML = html
+        wv.loadHTMLString(html, baseURL: nil)
+        return wv
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        guard context.coordinator.lastHTML != html else { return }
+        context.coordinator.lastHTML = html
+        webView.loadHTMLString(html, baseURL: nil)
     }
 }
