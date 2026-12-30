@@ -1017,19 +1017,19 @@ enum AIEngine {
 
     // MARK: - AI Meeting Minutes Generator (GODA MiT — Executive Boardroom Engine)
 
-    /// Pre-synthesis transcript noise scrubber: strips Whisper hallucination / prompt-echo / foreign-script lines
-    /// even on recordings made with older versions before sending to AI for meeting minutes!
+    /// Pre-synthesis transcript noise scrubber: preserves line boundaries (`\n`!) while sanitizing each line
+    /// and stripping Whisper hallucination / prompt-echo / vowel-stripped gibberish lines before AI synthesis!
     static func scrubTranscriptNoiseBeforeMinutes(_ raw: String) -> (cleaned: String, removedLines: Int) {
         let lines = raw.components(separatedBy: .newlines)
         var kept: [String] = []
         var removed = 0
         for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
+            let sanitizedLine = sanitizeText(line)
+            if sanitizedLine.isEmpty { continue }
             // Extract spoken body after `[MM:SS] Speaker:` prefix when present
-            var body = trimmed
-            if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
-                let afterBracket = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
+            var body = sanitizedLine
+            if sanitizedLine.hasPrefix("["), let close = sanitizedLine.firstIndex(of: "]") {
+                let afterBracket = sanitizedLine[sanitizedLine.index(after: close)...].trimmingCharacters(in: .whitespaces)
                 if let colon = afterBracket.firstIndex(of: ":") {
                     body = String(afterBracket[afterBracket.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                 }
@@ -1038,9 +1038,71 @@ enum AIEngine {
                 removed += 1
                 continue
             }
-            kept.append(trimmed)
+            kept.append(sanitizedLine)
         }
         return (kept.joined(separator: "\n"), removed)
+    }
+
+    struct MinutesContextBudget: Equatable {
+        let directLimitChars: Int
+        let mapChunkChars: Int
+        let mapMaxTokens: Int
+        let finalMergedCapChars: Int
+        let finalMaxTokens: Int
+    }
+
+    /// Provider-aware context & token budget so Groq Free/On-Demand TPM (8k-12k tokens/min) NEVER hits HTTP 413/429,
+    /// while Gemini (1M context) & OpenAI/Claude read full 1-3h transcripts in one pass!
+    static func minutesContextBudget(
+        mode: AIProviderMode,
+        allowCloud: Bool,
+        settings: AISettings
+    ) -> MinutesContextBudget {
+        guard allowCloud else {
+            return MinutesContextBudget(directLimitChars: 14_000, mapChunkChars: 10_000, mapMaxTokens: 1600, finalMergedCapChars: 14_000, finalMaxTokens: 3000)
+        }
+        let effectiveProvider: AIProviderMode = {
+            if mode.isCloud { return mode }
+            if mode == .localFirst && settings.allowFallbackToCloud {
+                if !KeychainStore.load(.geminiAPIKey).isEmpty { return .gemini }
+                if !KeychainStore.load(.groqAPIKey).isEmpty { return .groq }
+                if !KeychainStore.load(.anthropicAPIKey).isEmpty { return .anthropic }
+                if !KeychainStore.load(.openAIAPIKey).isEmpty { return .openAICompat }
+            }
+            return mode
+        }()
+        switch effectiveProvider {
+        case .gemini:
+            return MinutesContextBudget(directLimitChars: 110_000, mapChunkChars: 32_000, mapMaxTokens: 3000, finalMergedCapChars: 65_000, finalMaxTokens: 8192)
+        case .groq:
+            // Groq Free/On-Demand TPM is 8,000-12,000 tokens/req (prompt + max_tokens!).
+            // Keeping directLimit <= 13,500 chars (~4,200 VN tokens) + 3,200 output tokens stays safely under 8,000 TPM!
+            return MinutesContextBudget(directLimitChars: 13_500, mapChunkChars: 12_000, mapMaxTokens: 1300, finalMergedCapChars: 13_500, finalMaxTokens: 3200)
+        case .anthropic, .openAICompat:
+            return MinutesContextBudget(directLimitChars: 85_000, mapChunkChars: 24_000, mapMaxTokens: 2400, finalMergedCapChars: 48_000, finalMaxTokens: 6000)
+        default:
+            return MinutesContextBudget(directLimitChars: 14_000, mapChunkChars: 10_000, mapMaxTokens: 1600, finalMergedCapChars: 14_000, finalMaxTokens: 3000)
+        }
+    }
+
+    /// Parses wait delay (seconds) from HTTP 429 Retry-After header or Groq error body ("Please try again in 14.2s").
+    static func parseRateLimitRetryDelay(retryAfterHeader: String?, responseBody: String) -> TimeInterval {
+        if let h = retryAfterHeader?.trimmingCharacters(in: .whitespacesAndNewlines), let secs = Double(h), secs > 0 {
+            return min(65.0, max(2.0, secs + 0.8))
+        }
+        // Match "try again in 1m12.5s" or "try again in 14.32s" or "try again in 600ms"
+        if let rxMin = try? NSRegularExpression(pattern: #"try again in\s+(\d+)m(\d+(?:\.\d+)?)s"#, options: [.caseInsensitive]),
+           let m = rxMin.firstMatch(in: responseBody, range: NSRange(responseBody.startIndex..<responseBody.endIndex, in: responseBody)),
+           let mins = Range(m.range(at: 1), in: responseBody).flatMap({ Double(responseBody[$0]) }),
+           let secs = Range(m.range(at: 2), in: responseBody).flatMap({ Double(responseBody[$0]) }) {
+            return min(65.0, max(2.0, mins * 60.0 + secs + 1.0))
+        }
+        if let rxSec = try? NSRegularExpression(pattern: #"try again in\s+(\d+(?:\.\d+)?)s"#, options: [.caseInsensitive]),
+           let m = rxSec.firstMatch(in: responseBody, range: NSRange(responseBody.startIndex..<responseBody.endIndex, in: responseBody)),
+           let secs = Range(m.range(at: 1), in: responseBody).flatMap({ Double(responseBody[$0]) }) {
+            return min(65.0, max(2.0, secs + 1.0))
+        }
+        return 10.0
     }
 
     /// Splits very long meeting transcripts cleanly on newline boundaries for 2-stage Map-Reduce summarization
@@ -1073,19 +1135,16 @@ enum AIEngine {
     private static func condenseLongTranscriptIfNeeded(
         _ cleanTranscript: String,
         meeting: MeetingRecord,
-        settings: AISettings
+        settings: AISettings,
+        budget: MinutesContextBudget
     ) async -> String {
-        // Cloud LLMs (Gemini 2.5 Flash 1M ctx, Groq/OpenAI/Claude 128k-200k ctx) read 1-3h meetings
-        // in ONE single full-context pass (up to 110,000 chars) so ZERO nuance, figures or cross-topic threads are lost!
+        guard cleanTranscript.count > budget.directLimitChars else { return cleanTranscript }
+
         let willUseCloud = meeting.allowCloudAI && (
             meeting.aiMode.isCloud
             || (meeting.aiMode == .localFirst && settings.allowFallbackToCloud)
         )
-        let directLimit = willUseCloud ? 110_000 : 18_000
-        guard cleanTranscript.count > directLimit else { return cleanTranscript }
-
-        let chunkLimit = willUseCloud ? 26_000 : 13_000
-        let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: chunkLimit)
+        let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: budget.mapChunkChars)
         guard chunks.count >= 2 else { return cleanTranscript }
 
         let mapSystem = """
@@ -1097,8 +1156,9 @@ enum AIEngine {
         - Tự bỏ qua mọi đoạn nhiễu âm thanh hoặc lỗi nhận dạng giọng nói vô nghĩa. Không bịa thêm thông tin.
         """
         var condensedParts: [String] = []
-        for (i, chunk) in chunks.prefix(12).enumerated() {
-            let chunkUser = "Phần \(i + 1)/\(min(chunks.count, 12)) của transcript:\n\(chunk)"
+        let totalChunks = min(chunks.count, 14)
+        for (i, chunk) in chunks.prefix(totalChunks).enumerated() {
+            let chunkUser = "Phần \(i + 1)/\(totalChunks) của transcript:\n\(chunk)"
             var partSummary: String? = nil
 
             if willUseCloud {
@@ -1118,9 +1178,9 @@ enum AIEngine {
                         settings: settings,
                         system: mapSystem,
                         user: safeUser,
-                        auditScope: "GODA MiT Map-Reduce (\(i + 1)/\(chunks.count)): \(meeting.title)",
+                        auditScope: "GODA MiT Map-Reduce (\(i + 1)/\(totalChunks)): \(meeting.title)",
                         jsonMode: false,
-                        maxTokens: 3500
+                        maxTokens: budget.mapMaxTokens
                     ) {
                         partSummary = res.text
                         break
@@ -1138,12 +1198,11 @@ enum AIEngine {
                 partSummary = ollamaTxt
             }
             let body = (partSummary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? String(chunk.prefix(3500))
-            condensedParts.append("### Phần \(i + 1)/\(min(chunks.count, 12))\n\(body)")
+                ?? String(chunk.prefix(max(1200, budget.finalMergedCapChars / max(1, totalChunks))))
+            condensedParts.append("### Phần \(i + 1)/\(totalChunks)\n\(body)")
         }
         let merged = condensedParts.joined(separator: "\n\n")
-        let finalCap = willUseCloud ? 60_000 : 22_000
-        return merged.isEmpty ? String(cleanTranscript.prefix(finalCap)) : String(merged.prefix(finalCap))
+        return merged.isEmpty ? String(cleanTranscript.prefix(budget.finalMergedCapChars)) : String(merged.prefix(budget.finalMergedCapChars))
     }
 
     struct ExecutiveMinutesPayload: Codable {
@@ -1160,15 +1219,128 @@ enum AIEngine {
         var nextSteps: [String]?
         var qualityNote: String?
 
+        init(
+            executiveSubject: String? = nil,
+            mentionedParticipants: [String]? = nil,
+            summary: String? = nil,
+            topics: [MinutesTopic]? = nil,
+            discussions: [String]? = nil,
+            decisions: [String]? = nil,
+            orientations: [String]? = nil,
+            actionItems: [MinutesAction]? = nil,
+            risks: [String]? = nil,
+            pendingConfirmations: [String]? = nil,
+            nextSteps: [String]? = nil,
+            qualityNote: String? = nil
+        ) {
+            self.executiveSubject = executiveSubject
+            self.mentionedParticipants = mentionedParticipants
+            self.summary = summary
+            self.topics = topics
+            self.discussions = discussions
+            self.decisions = decisions
+            self.orientations = orientations
+            self.actionItems = actionItems
+            self.risks = risks
+            self.pendingConfirmations = pendingConfirmations
+            self.nextSteps = nextSteps
+            self.qualityNote = qualityNote
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case executiveSubject, mentionedParticipants, summary, topics, discussions
+            case decisions, orientations, actionItems, risks, pendingConfirmations, nextSteps, qualityNote
+        }
+
+        private static func decodeFlexStringArray(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> [String]? {
+            if let arr = try? c.decode([String].self, forKey: key) { return arr }
+            if let str = try? c.decode(String.self, forKey: key) {
+                let parts = str.components(separatedBy: CharacterSet(charactersIn: ",;\n"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                return parts.isEmpty ? nil : parts
+            }
+            return nil
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            executiveSubject = try? c.decode(String.self, forKey: .executiveSubject)
+            mentionedParticipants = Self.decodeFlexStringArray(c, forKey: .mentionedParticipants)
+            summary = try? c.decode(String.self, forKey: .summary)
+            topics = try? c.decode([MinutesTopic].self, forKey: .topics)
+            discussions = Self.decodeFlexStringArray(c, forKey: .discussions)
+            decisions = Self.decodeFlexStringArray(c, forKey: .decisions)
+            orientations = Self.decodeFlexStringArray(c, forKey: .orientations)
+            actionItems = try? c.decode([MinutesAction].self, forKey: .actionItems)
+            risks = Self.decodeFlexStringArray(c, forKey: .risks)
+            pendingConfirmations = Self.decodeFlexStringArray(c, forKey: .pendingConfirmations)
+            nextSteps = Self.decodeFlexStringArray(c, forKey: .nextSteps)
+            qualityNote = try? c.decode(String.self, forKey: .qualityNote)
+        }
+
         struct MinutesTopic: Codable {
             var title: String?
             var points: [MinutesPoint]?
+
+            enum CodingKeys: String, CodingKey { case title, points }
+
+            init(title: String? = nil, points: [MinutesPoint]? = nil) {
+                self.title = title
+                self.points = points
+            }
+
+            init(from decoder: Decoder) throws {
+                if let singleStr = try? decoder.singleValueContainer().decode(String.self) {
+                    self.title = singleStr
+                    self.points = nil
+                    return
+                }
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                title = try? c.decode(String.self, forKey: .title)
+                if let pts = try? c.decode([MinutesPoint].self, forKey: .points) {
+                    points = pts
+                } else if let strPts = try? c.decode([String].self, forKey: .points) {
+                    points = strPts.map { MinutesPoint(heading: nil, detail: $0, subPoints: nil) }
+                } else {
+                    points = nil
+                }
+            }
         }
+
         struct MinutesPoint: Codable {
             var heading: String?
             var detail: String?
             var subPoints: [String]?
+
+            enum CodingKeys: String, CodingKey { case heading, detail, subPoints }
+
+            init(heading: String? = nil, detail: String? = nil, subPoints: [String]? = nil) {
+                self.heading = heading
+                self.detail = detail
+                self.subPoints = subPoints
+            }
+
+            init(from decoder: Decoder) throws {
+                if let singleStr = try? decoder.singleValueContainer().decode(String.self) {
+                    self.heading = nil
+                    self.detail = singleStr
+                    self.subPoints = nil
+                    return
+                }
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                heading = try? c.decode(String.self, forKey: .heading)
+                detail = try? c.decode(String.self, forKey: .detail)
+                if let arr = try? c.decode([String].self, forKey: .subPoints) {
+                    subPoints = arr
+                } else if let single = try? c.decode(String.self, forKey: .subPoints), !single.isEmpty {
+                    subPoints = [single]
+                } else {
+                    subPoints = nil
+                }
+            }
         }
+
         struct MinutesAction: Codable {
             var task: String?
             var owner: String?
@@ -1338,9 +1510,11 @@ enum AIEngine {
         settings: AISettings
     ) async -> MeetingMinutesAIResult {
         let selectedMode = meeting.aiMode
-        let scrubbed = scrubTranscriptNoiseBeforeMinutes(sanitizeText(meeting.transcript))
+        // CRITICAL: scrub line-by-line BEFORE flattening whitespace so `\n` boundaries are preserved!
+        let scrubbed = scrubTranscriptNoiseBeforeMinutes(meeting.transcript)
         let cleanTranscript = scrubbed.cleaned.isEmpty ? sanitizeText(meeting.transcript) : scrubbed.cleaned
-        let effectiveTranscript = await condenseLongTranscriptIfNeeded(cleanTranscript, meeting: meeting, settings: settings)
+        let budget = minutesContextBudget(mode: selectedMode, allowCloud: meeting.allowCloudAI, settings: settings)
+        let effectiveTranscript = await condenseLongTranscriptIfNeeded(cleanTranscript, meeting: meeting, settings: settings, budget: budget)
         let dateFmt = DateFormatter()
         dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
         let isoFmt = DateFormatter()
@@ -1430,8 +1604,7 @@ enum AIEngine {
         - Viết tiếng Việt hành chính doanh nghiệp chuẩn mực, sắc nét, chi tiết và giàu thông tin cho lãnh đạo ra quyết định.
         """
 
-        let promptCap = meeting.allowCloudAI ? 115_000 : 24_000
-        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\(attachmentsBlock)\n\nTranscript:\n\(String(effectiveTranscript.prefix(promptCap)))"
+        let userPrompt = "Thông tin cuộc họp:\n\(headerMeta)\(hybridNotesBlock)\(attachmentsBlock)\n\nTranscript:\n\(String(effectiveTranscript.prefix(budget.finalMergedCapChars)))"
 
         var rawText: String?
         var engineUsed = "Offline Rule-Based (100% Local)"
@@ -1474,31 +1647,51 @@ enum AIEngine {
                 case .gemini:
                     let key = KeychainStore.load(.geminiAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Gemini API key"; continue }
-                    if let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 8192) {
+                    if let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: budget.finalMaxTokens) {
                         rawText = txt; engineUsed = "Google Gemini (\(settings.geminiModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
                     } else { reason = "Lỗi gọi Gemini API" }
                 case .groq:
                     let key = KeychainStore.load(.groqAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Groq API key"; continue }
-                    if let txt = await callOpenAICompat(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 8192) {
+                    let (txt, groqErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: budget.finalMaxTokens)
+                    if let txt {
                         rawText = txt; engineUsed = "Groq (\(settings.groqModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                    } else { reason = "Lỗi gọi Groq API" }
+                    } else {
+                        // Automatic graceful retry: 1) try Groq's 12k-TPM llama-3.3-70b-versatile with full merged text,
+                        // then 2) compact payload without strict json_object mode so Groq NEVER fails silently!
+                        let fallbackModel = settings.groqModel == "llama-3.3-70b-versatile" ? "llama-3.1-8b-instant" : "llama-3.3-70b-versatile"
+                        let (fbTxt, fbErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: fallbackModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 3200)
+                        if let fbTxt {
+                            rawText = fbTxt; engineUsed = "Groq (\(fallbackModel))"
+                            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: fallbackModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                        } else {
+                            let compactUser = "Thông tin cuộc họp:\n\(headerMeta)\n\nTranscript rút gọn:\n\(String(effectiveTranscript.prefix(8500)))"
+                            let (retryTxt, retryErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: fallbackModel, system: systemPrompt, user: PrivacyRedactor.redact(compactUser, settings: settings).text, jsonMode: false, maxTokens: 2400)
+                            if let retryTxt {
+                                rawText = retryTxt; engineUsed = "Groq (\(fallbackModel))"
+                                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: fallbackModel, accountScope: "GODA MiT: \(meeting.title)", charCount: compactUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                            } else {
+                                reason = retryErr ?? fbErr ?? groqErr ?? "Lỗi gọi Groq API"
+                            }
+                        }
+                    }
                 case .anthropic:
                     let key = KeychainStore.load(.anthropicAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Claude API key"; continue }
-                    if let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser, maxTokens: 8192) {
+                    if let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser, maxTokens: budget.finalMaxTokens) {
                         rawText = txt; engineUsed = "Claude (\(settings.anthropicModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
                     } else { reason = "Lỗi gọi Claude API" }
                 case .openAICompat:
                     let key = KeychainStore.load(.openAIAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập OpenAI API key"; continue }
-                    if let txt = await callOpenAICompat(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 8192) {
+                    let (txt, oaiErr) = await callOpenAICompatWithError(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: budget.finalMaxTokens)
+                    if let txt {
                         rawText = txt; engineUsed = "OpenAI (\(settings.openAIModel))"
                         DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                    } else { reason = "Lỗi gọi OpenAI API" }
+                    } else { reason = oaiErr ?? "Lỗi gọi OpenAI API" }
                 default: break
                 }
                 if rawText != nil { break }
@@ -1523,7 +1716,21 @@ enum AIEngine {
                 rawText = r; engineUsed = "Ollama Local (\(settings.ollamaModel))"
             }
         case .gemini, .groq, .anthropic, .openAICompat:
-            await tryCloudList([selectedMode])
+            let fallbackOrder: [AIProviderMode] = {
+                switch selectedMode {
+                case .groq: return [.groq, .gemini, .openAICompat, .anthropic]
+                case .gemini: return [.gemini, .groq, .openAICompat, .anthropic]
+                case .anthropic: return [.anthropic, .gemini, .groq, .openAICompat]
+                case .openAICompat: return [.openAICompat, .gemini, .groq, .anthropic]
+                default: return [selectedMode]
+                }
+            }()
+            await tryCloudList(fallbackOrder)
+            // If all Cloud providers failed (e.g. quota exhausted), gracefully fall back to local Ollama before Offline Rule-Based!
+            if rawText == nil, let localR = await tryOllama() {
+                rawText = localR
+                engineUsed = "Ollama Local (\(settings.ollamaModel))"
+            }
         case .offlineRule:
             break
         }
@@ -1931,33 +2138,103 @@ enum AIEngine {
     }
 
     private static func callOpenAICompat(baseURL: String, apiKey: String, model: String, system: String, user: String, jsonMode: Bool = true, maxTokens: Int = 6000) async -> String? {
+        let (txt, _) = await callOpenAICompatWithError(baseURL: baseURL, apiKey: apiKey, model: model, system: system, user: user, jsonMode: jsonMode, maxTokens: maxTokens)
+        return txt
+    }
+
+    /// Resilient OpenAI/Groq chat completions client:
+    /// - Automatically retries HTTP 429 rate-limits respecting `Retry-After` / Groq `"try again in Xs"` (up to 2 retries).
+    /// - Automatically retries HTTP 400 `json_validate_failed` (common on Groq reasoning models like `openai/gpt-oss-120b`) WITHOUT strict `response_format`.
+    /// - Returns exact HTTP error detail instead of silent nil!
+    private static func callOpenAICompatWithError(
+        baseURL: String,
+        apiKey: String,
+        model: String,
+        system: String,
+        user: String,
+        jsonMode: Bool = true,
+        maxTokens: Int = 6000
+    ) async -> (text: String?, error: String?) {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(base)/chat/completions") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 120
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        var body: [String: Any] = [
-            "model": model,
-            "temperature": 0.2,
-            "max_tokens": maxTokens,
-            "messages": [
-                ["role": "system", "content": system],
-                ["role": "user", "content": user],
-            ],
-        ]
-        if jsonMode {
-            body["response_format"] = ["type": "json_object"]
+        guard let url = URL(string: "\(base)/chat/completions") else { return (nil, "URL API không hợp lệ") }
+
+        var useJSONFormat = jsonMode
+        var lastErr = "Lỗi kết nối API"
+
+        for attempt in 0..<3 {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 120
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            var body: [String: Any] = [
+                "model": model,
+                "temperature": 0.2,
+                "max_tokens": maxTokens,
+                "messages": [
+                    ["role": "system", "content": system],
+                    ["role": "user", "content": user],
+                ],
+            ]
+            if useJSONFormat {
+                body["response_format"] = ["type": "json_object"]
+            }
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse else {
+                    lastErr = "Không nhận được phản hồi HTTP"
+                    continue
+                }
+                if (200...299).contains(http.statusCode) {
+                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let choices = json["choices"] as? [[String: Any]],
+                       let msg = choices.first?["message"] as? [String: Any],
+                       let content = msg["content"] as? String,
+                       !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return (content, nil)
+                    }
+                    lastErr = "Phản hồi AI rỗng"
+                    continue
+                }
+
+                let rawBody = String(data: data, encoding: .utf8) ?? ""
+                // Extract concise API error message if present
+                let apiMsg: String = {
+                    if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let e = j["error"] as? [String: Any],
+                       let m = e["message"] as? String {
+                        return String(m.prefix(120))
+                    }
+                    return String(rawBody.prefix(120))
+                }()
+                lastErr = "HTTP \(http.statusCode): \(apiMsg)"
+
+                // 1) Groq reasoning models (like openai/gpt-oss-120b) occasionally return HTTP 400 on strict json_object mode -> retry without response_format!
+                if http.statusCode == 400 && useJSONFormat && attempt < 2 {
+                    useJSONFormat = false
+                    continue
+                }
+                // 2) Groq Free/On-Demand TPM rate limit (HTTP 429) -> wait exact Retry-After & retry cleanly!
+                if http.statusCode == 429 && attempt < 2 {
+                    let waitSecs = parseRateLimitRetryDelay(
+                        retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"),
+                        responseBody: rawBody
+                    )
+                    try? await Task.sleep(nanoseconds: UInt64(waitSecs * 1_000_000_000))
+                    continue
+                }
+                return (nil, lastErr)
+            } catch {
+                lastErr = error.localizedDescription
+                if attempt < 1 {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                }
+            }
         }
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let msg = choices.first?["message"] as? [String: Any],
-              let content = msg["content"] as? String else { return nil }
-        return content
+        return (nil, lastErr)
     }
 
     private static func callAnthropic(apiKey: String, model: String, system: String, user: String, maxTokens: Int = 6000) async -> String? {

@@ -1718,7 +1718,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
         // 1) Known Vietnamese/English YouTube outro & prompt-echo hallucinations
         let hallucinations = [
-            "hãy subscribe", "subscribe cho kênh", "đăng ký kênh",
+            "hãy subscribe", "subscribe cho kênh", "h subscribe cho k", "đăng ký kênh",
             "để không bỏ lỡ những video hấp dẫn", "những video hấp dẫn",
             "cảm ơn các bạn đã theo dõi", "cảm ơn đã xem", "hẹn gặp lại các bạn",
             "hẹn gặp lại ở video", "nhấn chuông thông báo",
@@ -1729,10 +1729,26 @@ final class MeetingRecorder: NSObject, ObservableObject {
             "cuộc họp công việc tiếng việt",
             "báo cáo, tạm ứng, thanh toán",
             "tạm ứng, thanh toán, đồng phục",
+            "tìm sân, ticket",
             "cúộc hó, tạm ứng",
-            "khách hàng, kpi, tiến độ, goda"
+            "khách hàng, kpi, tiến độ, goda",
+            // Classic Whisper silence filler hallucinations in Vietnamese
+            "vì vậy, chúng tôi sẽ có thể tìm ra những vấn đề khác nhau",
+            "vì vậy, chúng tôi sẽ tìm ra những điều đáng chú ý của các bạn",
+            "các bạn có thể nhận thêm thông tin về các cơ sở hữu ích của chúng tôi"
         ]
         if hallucinations.contains(where: { lower.contains($0) }) { return true }
+
+        // 1b) Broken vowel-stripped consonant gibberish (e.g. "V d nh th n V v ch t s c th t ra nh ch c c b")
+        let allTokens = lower
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        if allTokens.count >= 8 {
+            let singleCharCount = allTokens.filter { $0.count == 1 }.count
+            if Double(singleCharCount) / Double(allTokens.count) >= 0.42 {
+                return true
+            }
+        }
 
         // 2) Foreign-script noise characters impossible in Vietnamese/English business meetings
         // (catches Icelandic þ/ð/æ/ø/å like "Og hún er hvort og hvað er hvað", Cyrillic, CJK, Hangul, Arabic)
