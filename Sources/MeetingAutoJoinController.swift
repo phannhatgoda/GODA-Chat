@@ -536,6 +536,24 @@ enum MeetingAutoJoinEngine {
             );
           });
 
+          // 1b) Detect Webex / Meet / Teams in-meeting UI even when the bottom Leave toolbar auto-hides!
+          const hasMeetingInfoBtn = clickables.some(el => {
+            const l = labelOf(el).toLowerCase();
+            return l === 'meeting info' || l.includes('meeting info') || l.includes('thông tin cuộc họp')
+              || (el.getAttribute && (el.getAttribute('data-test') || '').toLowerCase().includes('meeting-info'));
+          });
+          const hasLayoutBtn = clickables.some(el => {
+            const l = labelOf(el).toLowerCase();
+            return l === 'layout' || l.includes('change layout') || l === 'bố cục'
+              || (el.getAttribute && (el.getAttribute('data-test') || '').toLowerCase().includes('layout'));
+          });
+          const hasSharedContentBanner = bodyText.includes("'s shared content")
+            || bodyText.includes('viewing ') && bodyText.includes('shared content')
+            || bodyText.includes('đang xem nội dung chia sẻ')
+            || bodyText.includes('is presenting')
+            || bodyText.includes('đang trình bày');
+          const hasInMeetingChrome = !!leaveBtn || (hasMeetingInfoBtn && hasLayoutBtn) || (hasSharedContentBanner && (hasLayoutBtn || hasMeetingInfoBtn));
+
           // Estimate visible participant count if shown
           let participantCount = null;
           try {
@@ -553,7 +571,7 @@ enum MeetingAutoJoinEngine {
             }
           } catch (_) {}
 
-          if (leaveBtn && !hasEndedBanner) {
+          if (hasInMeetingChrome && !hasEndedBanner) {
             // While in meeting in absent mode, ensure mic/cam remain muted if somehow unmuted
             if (ABSENT_MODE && AUTO_MUTE_AV && !window.__GODA_IN_MEETING_MUTED__) {
               window.__GODA_IN_MEETING_MUTED__ = true;
@@ -855,6 +873,66 @@ enum MeetingAutoJoinEngine {
         })();
         """
     }
+
+    /// Injected into ALL frames (`forMainFrameOnly: false`) so cross-origin Webex iframes
+    /// (e.g. `web.webex.com` embedded inside `ftimeeting.webex.com`) run the exact same state machine
+    /// and leave handler, reporting directly to Swift via `window.webkit.messageHandlers.godaBotFrame`.
+    static func buildCrossOriginFrameAgentJS(
+        platform: BotMeetingPlatform,
+        displayName: String,
+        email: String,
+        absentMode: Bool,
+        autoMuteAV: Bool
+    ) -> String {
+        let stepBody = buildAutoJoinStepJS(
+            platform: platform,
+            displayName: displayName,
+            email: email,
+            absentMode: absentMode,
+            autoMuteAV: autoMuteAV
+        ).trimmingCharacters(in: CharacterSet(charactersIn: " \n\r\t;"))
+        let leaveBody = buildLeaveMeetingJS()
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \n\r\t;"))
+        return """
+        (function() {
+          if (window === window.top) return;
+          if (window.__GODA_SUBFRAME_AGENT__) return;
+          window.__GODA_SUBFRAME_AGENT__ = true;
+
+          function runSubframeStep() {
+            try {
+              const raw = \(stepBody);
+              if (raw && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.godaBotFrame) {
+                window.webkit.messageHandlers.godaBotFrame.postMessage(String(raw));
+              }
+            } catch (_) {}
+          }
+
+          window.addEventListener('message', function(ev) {
+            if (ev && ev.data && ev.data.__godaBotCmd === 'leave') {
+              try { \(leaveBody); } catch (_) {}
+            } else if (ev && ev.data && ev.data.__godaBotCmd === 'step') {
+              runSubframeStep();
+            }
+          });
+
+          setInterval(runSubframeStep, 2500);
+          setTimeout(runSubframeStep, 1200);
+        })();
+        """
+    }
+}
+
+/// Breaks `WKUserContentController` -> `WKScriptMessageHandler` strong retain cycle cleanly.
+private final class WeakBotMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: MeetingAutoJoinController?
+    init(target: MeetingAutoJoinController) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        let bodyStr = message.body as? String ?? ""
+        Task { @MainActor [weak self] in
+            self?.target?.handleSubframeStatusJSON(bodyStr)
+        }
+    }
 }
 
 // MARK: - Native Auto-Join Meeting Browser Window & Controller
@@ -871,6 +949,8 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     @Published var participantCount: Int? = nil
     @Published var currentURLString: String = ""
 
+    /// Fires once when the bot confirms it has entered the live meeting room.
+    var onEnteredMeeting: ((String) -> Void)?
     /// Fires when the bot detects that the meeting ended or the room became empty during absent mode.
     var onAutoLeaveTriggered: ((String) -> Void)?
     /// Fires when the user manually clicks "Rời phòng & Dừng ghi" inside the Bot window toolbar.
@@ -883,6 +963,7 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     private var activeBotEmail: String = ""
     private var activeURL: URL?
     private var enteredMeetingAt: Date? = nil
+    private var notifiedEntered: Bool = false
     private var aloneSince: Date? = nil
     private var endedConfirmCount: Int = 0
     private var stepRunning: Bool = false
@@ -937,6 +1018,7 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         activeBotEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         activeURL = url
         enteredMeetingAt = nil
+        notifiedEntered = false
         aloneSince = nil
         endedConfirmCount = 0
         phase = .loading
@@ -1002,6 +1084,16 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         if let wv, !silent {
             let leaveJS = MeetingAutoJoinEngine.buildLeaveMeetingJS()
             wv.evaluateJavaScript(leaveJS) { _, _ in }
+            // Also broadcast leave command to any cross-origin Webex/Teams iframes
+            wv.evaluateJavaScript("""
+            (function(){
+              try {
+                document.querySelectorAll('iframe').forEach(fr => {
+                  try { fr.contentWindow && fr.contentWindow.postMessage({ __godaBotCmd: 'leave' }, '*'); } catch (_) {}
+                });
+              } catch (_) {}
+            })();
+            """) { _, _ in }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in
                 wv.stopLoading()
                 wv.loadHTMLString("", baseURL: nil)
@@ -1043,6 +1135,20 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
                 forMainFrameOnly: false
             ))
         }
+        if !isSetupLoginMode {
+            ucc.add(WeakBotMessageProxy(target: self), name: "godaBotFrame")
+            ucc.addUserScript(WKUserScript(
+                source: MeetingAutoJoinEngine.buildCrossOriginFrameAgentJS(
+                    platform: currentPlatform,
+                    displayName: activeBotDisplayName,
+                    email: activeBotEmail,
+                    absentMode: absentMode,
+                    autoMuteAV: absentMode
+                ),
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: false
+            ))
+        }
         cfg.userContentController = ucc
 
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 700), configuration: cfg)
@@ -1077,6 +1183,15 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         wv.load(URLRequest(url: url))
     }
 
+    func handleSubframeStatusJSON(_ raw: String) {
+        guard isActive, !isSetupLoginMode,
+              let data = raw.data(using: .utf8),
+              let res = try? JSONDecoder().decode(AutoJoinStepResult.self, from: data) else {
+            return
+        }
+        applyStepResult(res, fromSubframe: true)
+    }
+
     private func runAutoJoinTick() async {
         guard isActive, !isSetupLoginMode, !stepRunning, let wv = webView else { return }
         stepRunning = true
@@ -1093,6 +1208,14 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         guard let raw = try? await wv.evaluateJavaScript(js) as? String,
               let data = raw.data(using: .utf8),
               let res = try? JSONDecoder().decode(AutoJoinStepResult.self, from: data) else {
+            return
+        }
+        applyStepResult(res, fromSubframe: false)
+    }
+
+    private func applyStepResult(_ res: AutoJoinStepResult, fromSubframe: Bool) {
+        // Never let an empty outer/wrapper frame's generic `loading` result overwrite an active `inMeeting` or `joining` state!
+        if res.phase == "loading" && (phase == .inMeeting || phase == .waitingLobby || (fromSubframe && phase != .loading)) {
             return
         }
 
@@ -1118,6 +1241,10 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
             phase = .inMeeting
             if enteredMeetingAt == nil {
                 enteredMeetingAt = Date()
+            }
+            if !notifiedEntered {
+                notifiedEntered = true
+                onEnteredMeeting?(currentMeetingTitle)
             }
             // Empty-room guard in absent mode: after being in meeting >= 90s, if <= 1 participant for 3 full minutes -> auto-leave!
             if isAbsentMode,

@@ -794,17 +794,51 @@ struct SettingsView: View {
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("Trạng thái thông báo hệ thống")
+                        Text("Trạng thái quyền thông báo macOS")
                         Spacer()
-                        Text(vm.notifStatus == .denied ? "Đang bị chặn" : (vm.notifStatus == .authorized ? "Đã bật" : "Chưa cấp quyền"))
+                        Text(vm.notifStatus == .denied ? "Đang bị chặn" : (vm.notifStatus == .authorized ? "Đã cấp quyền" : "Chưa cấp quyền"))
                             .foregroundColor(vm.notifStatus == .authorized ? .green : .orange)
                             .font(.caption.bold())
+                        Button("Thử báo noti ngay") {
+                            NotificationManager.shared.requestPermission()
+                            NotificationManager.shared.systemNotificationsEnabled = true
+                            NotificationManager.shared.postMeetingNotification(
+                                title: "GODA Chat — Thông báo thử nghiệm",
+                                body: "Bạn sẽ nhận thông báo ra màn hình máy Mac giống như có tin nhắn mới!"
+                            )
+                            app.showToast("Đã gửi thông báo thử nghiệm ra góc màn hình máy Mac")
+                        }
+                        .controlSize(.mini)
                     }
                     Divider()
+                    Toggle("Báo thông báo ra màn hình máy Mac (như có tin nhắn mới)", isOn: $app.config.enableSystemNotifications)
+                        .font(.callout.weight(.semibold))
+                        .onChange(of: app.config.enableSystemNotifications) { _, enabled in
+                            NotificationManager.shared.systemNotificationsEnabled = enabled
+                            if enabled { NotificationManager.shared.requestPermission() }
+                            app.saveConfig()
+                        }
+                    Text("Khi tắt, app chỉ hiển thị dòng thông báo gọn bên trong ứng dụng và không bật banner ngoài màn hình macOS.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    Toggle("Đẩy cả sự kiện GODA MiT & Bot họp ra thông báo máy Mac", isOn: $app.config.mirrorAppAlertsToSystemNotif)
+                        .disabled(!app.config.enableSystemNotifications)
+                        .onChange(of: app.config.mirrorAppAlertsToSystemNotif) { _, _ in app.saveConfig() }
+                    Text("Tự động báo ra máy khi: sắp đến giờ họp, Bot vừa vào phòng họp, tự dừng ghi âm, hoặc AI vừa viết xong biên bản (bên cạnh dòng thông báo trên app).")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    Divider()
                     Toggle("Hiện nội dung tin nhắn xem trước", isOn: $app.config.showNotificationPreviewGlobally)
+                        .disabled(!app.config.enableSystemNotifications)
                         .onChange(of: app.config.showNotificationPreviewGlobally) { _, _ in app.saveConfig() }
                     Toggle("Âm báo", isOn: $app.config.notificationSoundEnabled)
-                        .onChange(of: app.config.notificationSoundEnabled) { _, _ in app.saveConfig() }
+                        .disabled(!app.config.enableSystemNotifications)
+                        .onChange(of: app.config.notificationSoundEnabled) { _, val in
+                            NotificationManager.shared.defaultSoundEnabled = val
+                            app.saveConfig()
+                        }
                     Divider()
                     HStack {
                         Text("Tự đóng biểu ngữ thông báo")

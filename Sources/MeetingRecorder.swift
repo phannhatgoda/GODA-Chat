@@ -1472,8 +1472,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let offsetSec = Double(chunk.startSample) / 16_000.0
         let myName = displaySpeakerName(for: "Bạn")
         let fallbackRemote = displaySpeakerName(for: "Người bên kia")
-        let runMic = chunk.micRMS > 0.013
-        let runSys = isSystemAudioActive && chunk.sysRMS > 0.015
+        let runMic = chunk.micRMS > 0.015
+        let runSys = isSystemAudioActive && chunk.sysRMS > 0.018
 
         guard runMic || runSys else {
             liveGroqInFlight = false
@@ -1684,10 +1684,14 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return stats.rms < threshold && stats.peak < max(0.025, threshold * 8.0)
     }
 
-    /// Detects classic Whisper silence hallucinations (e.g. Vietnamese YouTube outro "Hãy subscribe cho kênh La La School...").
+    /// Detects classic Whisper silence hallucinations, prompt-echo leaks, foreign-script gibberish
+    /// (e.g. Icelandic "Og hún er hvort og hvað er hvað...") & degenerate word loops on background noise/music.
     nonisolated static func isWhisperHallucinationText(_ raw: String) -> Bool {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
         guard lower.count >= 2 else { return true }
+
+        // 1) Known Vietnamese/English YouTube outro & prompt-echo hallucinations
         let hallucinations = [
             "hãy subscribe", "subscribe cho kênh", "đăng ký kênh",
             "để không bỏ lỡ những video hấp dẫn", "những video hấp dẫn",
@@ -1695,9 +1699,49 @@ final class MeetingRecorder: NSObject, ObservableObject {
             "hẹn gặp lại ở video", "nhấn chuông thông báo",
             "amara.org", "subtitle by", "subtitles by",
             "ghiền mì gõ", "la la school",
-            "thanks for watching", "thank you for watching", "thank you yeah"
+            "thanks for watching", "thank you for watching", "thank you yeah",
+            // Prompt-echo leaks from previous generic prompt
+            "cuộc họp công việc tiếng việt",
+            "báo cáo, tạm ứng, thanh toán",
+            "tạm ứng, thanh toán, đồng phục",
+            "cúộc hó, tạm ứng",
+            "khách hàng, kpi, tiến độ, goda"
         ]
-        return hallucinations.contains(where: { lower.contains($0) })
+        if hallucinations.contains(where: { lower.contains($0) }) { return true }
+
+        // 2) Foreign-script noise characters impossible in Vietnamese/English business meetings
+        // (catches Icelandic þ/ð/æ/ø/å like "Og hún er hvort og hvað er hvað", Cyrillic, CJK, Hangul, Arabic)
+        let foreignChars = CharacterSet(charactersIn: "þðÞÐæÆøØåÅß")
+        if trimmed.unicodeScalars.contains(where: { scalar in
+            if foreignChars.contains(scalar) { return true }
+            let v = scalar.value
+            // Cyrillic (0400-04FF), Arabic (0600-06FF), CJK/Hiragana/Katakana/Hangul (3040-9FFF, AC00-D7AF)
+            if (0x0400...0x04FF).contains(v) || (0x0600...0x06FF).contains(v)
+                || (0x3040...0x9FFF).contains(v) || (0xAC00...0xD7AF).contains(v) {
+                return true
+            }
+            return false
+        }) {
+            return true
+        }
+
+        // 3) Degenerate repetition loops (e.g. "hvað er hvað það er hvað" or "của anh của anh của anh của anh")
+        let words = lower
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 }
+        if words.count >= 8 {
+            var freq: [String: Int] = [:]
+            for w in words { freq[w, default: 0] += 1 }
+            let maxFreq = freq.values.max() ?? 0
+            let uniqueRatio = Double(freq.count) / Double(words.count)
+            if maxFreq >= 5 && Double(maxFreq) / Double(words.count) >= 0.30 {
+                return true
+            }
+            if words.count >= 12 && uniqueRatio < 0.34 {
+                return true
+            }
+        }
+        return false
     }
 
     /// Splits word-level Whisper timestamps into fine-grained utterances at natural speaker pauses
@@ -2275,9 +2319,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         appendField("model", model)
         appendField("language", "vi")
+        // Only send a short bare glossary prompt when explicitly configured by the user.
+        // Long narrative prompts cause Whisper to echo the prompt verbatim on lobby/music background noise!
         let terms = Self.parseGlossaryTerms(glossary)
-        let extraTerms = terms.isEmpty ? "" : " Tên riêng: \(terms.prefix(20).joined(separator: ", "))."
-        appendField("prompt", "Cuộc họp công việc tiếng Việt: báo cáo, tạm ứng, thanh toán, đồng phục, tìm sân, ticket, IT, Zalo, deadline, phân quyền, báo giá, khách hàng, KPI, tiến độ, GODA.\(extraTerms)")
+        if !terms.isEmpty {
+            appendField("prompt", terms.prefix(15).joined(separator: ", "))
+        }
         appendField("response_format", "verbose_json")
         appendField("timestamp_granularities[]", "segment")
         if includeWords {

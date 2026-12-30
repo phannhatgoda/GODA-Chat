@@ -7,9 +7,12 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationManager()
     var onOpenAccount: ((UUID) -> Void)?
     var onOpenBriefing: (() -> Void)?
+    var onOpenMeetings: (() -> Void)?
 
     private var pendingDismissWork: [String: DispatchWorkItem] = [:]
     private var deliveredIDsByAccount: [UUID: Set<String>] = [:]
+    var systemNotificationsEnabled: Bool = true
+    var defaultSoundEnabled: Bool = true
     var defaultAutoDismissSeconds: Int = 5
 
     private override init() {
@@ -49,7 +52,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         soundEnabled: Bool = true,
         autoDismissSeconds: Int? = nil
     ) {
-        guard account.notificationsEnabled else { return }
+        guard systemNotificationsEnabled, account.notificationsEnabled else { return }
         let content = UNMutableNotificationContent()
         content.title = "\(account.name) — \(title.isEmpty ? "Tin nhắn mới" : title)"
         let hide = account.hideNotificationPreview || !showPreviewGlobally
@@ -66,13 +69,30 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func postBriefingNotification(title: String, body: String, autoDismissSeconds: Int? = nil) {
+        guard systemNotificationsEnabled else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        content.sound = defaultSoundEnabled ? .default : nil
         content.userInfo = ["kind": "briefing"]
 
         let reqID = "briefing-\(UUID().uuidString)"
+        let req = UNNotificationRequest(identifier: reqID, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+
+        let secs = autoDismissSeconds ?? max(6, defaultAutoDismissSeconds == 0 ? 0 : defaultAutoDismissSeconds)
+        scheduleAutoDismiss(identifier: reqID, accountID: nil, seconds: secs)
+    }
+
+    func postMeetingNotification(title: String, body: String, autoDismissSeconds: Int? = nil) {
+        guard systemNotificationsEnabled else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = defaultSoundEnabled ? .default : nil
+        content.userInfo = ["kind": "meeting"]
+
+        let reqID = "meeting-\(UUID().uuidString)"
         let req = UNNotificationRequest(identifier: reqID, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
 
@@ -141,6 +161,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             NSApp.activate(ignoringOtherApps: true)
             if let kind = info["kind"] as? String, kind == "briefing" {
                 self.onOpenBriefing?()
+            } else if let kind = info["kind"] as? String, kind == "meeting" {
+                self.onOpenMeetings?()
             } else if let idStr = info["accountID"] as? String, let id = UUID(uuidString: idStr) {
                 self.clearDeliveredNotifications(for: id)
                 self.onOpenAccount?(id)

@@ -462,6 +462,28 @@ struct NotificationsDrawer: View {
             }
             .padding(12)
 
+            HStack(spacing: 8) {
+                Toggle("Báo noti ra máy Mac", isOn: $app.config.enableSystemNotifications)
+                    .font(.caption2.bold())
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .onChange(of: app.config.enableSystemNotifications) { _, enabled in
+                        NotificationManager.shared.systemNotificationsEnabled = enabled
+                        if enabled { NotificationManager.shared.requestPermission() }
+                        app.saveConfig()
+                    }
+                Spacer()
+                if app.config.enableSystemNotifications {
+                    Toggle("Cả GODA MiT", isOn: $app.config.mirrorAppAlertsToSystemNotif)
+                        .font(.caption2)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .onChange(of: app.config.mirrorAppAlertsToSystemNotif) { _, _ in app.saveConfig() }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+
             TextField("Tìm không dấu (vd: hop, bao gia…)", text: $vm.text)
                 .textFieldStyle(.roundedBorder)
                 .padding(.horizontal, 12)

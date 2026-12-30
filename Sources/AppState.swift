@@ -97,6 +97,8 @@ final class AppState: ObservableObject {
         let bogus = loadedSched.filter { MeetingScheduleEngine.isLegacyBogusMeeting($0) }
         for b in bogus { DatabaseStore.shared.deleteScheduledMeeting(id: b.id) }
         scheduledMeetings = loadedSched.filter { !MeetingScheduleEngine.isLegacyBogusMeeting($0) }
+        NotificationManager.shared.systemNotificationsEnabled = config.enableSystemNotifications
+        NotificationManager.shared.defaultSoundEnabled = config.notificationSoundEnabled
         NotificationManager.shared.defaultAutoDismissSeconds = config.notificationAutoDismissSeconds
         isLocked = config.enableTouchIDLock
 
@@ -367,6 +369,9 @@ final class AppState: ObservableObject {
         NotificationManager.shared.onOpenBriefing = { [weak self] in
             self?.activeScreen = .godaAI
         }
+        NotificationManager.shared.onOpenMeetings = { [weak self] in
+            self?.activeScreen = .meetings
+        }
     }
 
     @Published var pendingAutoStartMeetingLabel: String? = nil
@@ -400,9 +405,24 @@ final class AppState: ObservableObject {
     }
 
     private func wireAutoJoinBot() {
+        autoJoinBot.onEnteredMeeting = { [weak self] title in
+            guard let self else { return }
+            let msg = "Bot đã vào phòng họp \"\(title)\" & đang ghi âm"
+            self.showToast(msg)
+            self.notifySystemAlert(
+                title: "GODA MiT — Đã vào phòng họp",
+                body: msg,
+                isMeeting: true
+            )
+        }
         autoJoinBot.onAutoLeaveTriggered = { [weak self] reason in
             guard let self else { return }
             self.showToast(reason)
+            self.notifySystemAlert(
+                title: "GODA MiT — Đã rời phòng họp",
+                body: reason,
+                isMeeting: true
+            )
             if self.meetingRecorder.isRecording {
                 self.stopActiveMeetingRecording(autoStopped: true)
             }
@@ -415,6 +435,17 @@ final class AppState: ObservableObject {
             } else {
                 self.showToast("Đã rời phòng họp tự động")
             }
+        }
+    }
+
+    /// Mirrors important in-app GODA MiT / GODA AI alerts to native macOS banner notifications
+    /// (just like incoming chat notifications) whenever the user has enabled system notifications.
+    func notifySystemAlert(title: String, body: String, isMeeting: Bool = false) {
+        guard config.enableSystemNotifications, config.mirrorAppAlertsToSystemNotif, !isFocusQuietNow else { return }
+        if isMeeting {
+            NotificationManager.shared.postMeetingNotification(title: title, body: body)
+        } else {
+            NotificationManager.shared.postBriefingNotification(title: title, body: body)
         }
     }
 
@@ -537,7 +568,7 @@ final class AppState: ObservableObject {
         rec.updatedAt = Date()
         DatabaseStore.shared.saveMeeting(rec)
         meetingsRevision += 1
-        NotificationManager.shared.postBriefingNotification(
+        NotificationManager.shared.postMeetingNotification(
             title: "GODA MiT đã soạn xong biên bản họp thay",
             body: "\(rec.title) — bấm mở GODA MiT để xem & gửi biên bản báo cáo."
         )
@@ -747,13 +778,25 @@ final class AppState: ObservableObject {
             }
         }
         if startedBuiltInBot {
-            showToast(absentMode
-                      ? "Bot Họp thay: đã mở phòng, tắt Mic/Cam ảo & tự bấm Tham gia — sẽ tự dừng & viết biên bản khi hết giờ!"
-                      : "Bot Tự vào họp: đã mở phòng & tự bấm Tham gia cùng ghi âm GODA MiT!")
+            let msg = absentMode
+                ? "Bot Họp thay: đã mở phòng, tắt Mic/Cam ảo & tự bấm Tham gia — sẽ tự dừng & viết biên bản khi hết giờ!"
+                : "Bot Tự vào họp: đã mở phòng & tự bấm Tham gia cùng ghi âm GODA MiT!"
+            showToast(msg)
+            notifySystemAlert(
+                title: absentMode ? "GODA MiT — Đang họp thay: \(item.title)" : "GODA MiT — Đang mở họp: \(item.title)",
+                body: msg,
+                isMeeting: true
+            )
         } else {
-            showToast(absentMode
-                      ? "Chế độ họp thay: đã mở link & bắt đầu ghi âm — sẽ tự viết biên bản khi hết giờ!"
-                      : "Đã mở cuộc họp \"\(item.title)\" & bật ghi âm GODA MiT!")
+            let msg = absentMode
+                ? "Chế độ họp thay: đã mở link & bắt đầu ghi âm — sẽ tự viết biên bản khi hết giờ!"
+                : "Đã mở cuộc họp \"\(item.title)\" & bật ghi âm GODA MiT!"
+            showToast(msg)
+            notifySystemAlert(
+                title: "GODA MiT — Bắt đầu ghi âm: \(item.title)",
+                body: msg,
+                isMeeting: true
+            )
         }
     }
 
@@ -783,7 +826,7 @@ final class AppState: ObservableObject {
             let preWindow = Double(max(0, m.remindBeforeMinutes) * 60)
 
             // Pre-meeting reminder (e.g. 5 minutes before)
-            if m.remindBeforeMinutes > 0 && !m.remindedPre && secsUntilStart <= preWindow && secsUntilStart > 30 {
+            if m.remindBeforeMinutes > 0 && !m.remindedPre && secsUntilStart <= preWindow && secsUntilStart > 60 {
                 m.remindedPre = true
                 changed = true
                 scheduledMeetings[idx] = m
@@ -791,14 +834,15 @@ final class AppState: ObservableObject {
                 activeUpcomingBanner = m
                 let minsLeft = max(1, Int(ceil(secsUntilStart / 60.0)))
                 let conflictHint = (conflicts[m.id]?.isEmpty == false) ? " ⚠️ Trùng lịch!" : ""
-                NotificationManager.shared.postBriefingNotification(
+                notifySystemAlert(
                     title: "Sắp họp sau \(minsLeft) phút: \(m.title)\(conflictHint)",
-                    body: "\(m.platform.rawValue)\(m.attendees.isEmpty ? "" : " • \(m.attendees)") — mở GODA Chat để vào họp & ghi âm 1 chạm."
+                    body: "\(m.platform.rawValue)\(m.attendees.isEmpty ? "" : " • \(m.attendees)") — mở GODA Chat để vào họp & ghi âm 1 chạm.",
+                    isMeeting: true
                 )
             }
 
-            // Start time trigger (`T - 30s` .. `T + 3m`)
-            if secsUntilStart <= 30 && secsUntilStart >= -180 {
+            // Start time trigger (`T - 60s` .. `T + 3m`, gives Webex/Meet/Teams 1 full minute to load & join right on time!)
+            if secsUntilStart <= 60 && secsUntilStart >= -180 {
                 if (m.autoOpenAndRecord || m.attendeeAbsentAutoBrief) && !m.autoStarted {
                     joinAndRecordScheduledMeeting(m, absentMode: m.attendeeAbsentAutoBrief)
                     return
@@ -808,9 +852,10 @@ final class AppState: ObservableObject {
                     scheduledMeetings[idx] = m
                     DatabaseStore.shared.saveScheduledMeeting(m)
                     activeUpcomingBanner = m
-                    NotificationManager.shared.postBriefingNotification(
+                    notifySystemAlert(
                         title: "Đến giờ họp: \(m.title)",
-                        body: "Bấm 'Vào họp & Ghi âm ngay' trên thanh nhắc của GODA Chat."
+                        body: "Bấm 'Vào họp & Ghi âm ngay' trên thanh nhắc của GODA Chat.",
+                        isMeeting: true
                     )
                 }
             }
@@ -955,6 +1000,9 @@ final class AppState: ObservableObject {
     func saveConfig() {
         pool.openFilesAfterDownload = config.openFilesAfterDownload
         pool.syncAccounts(config.accounts)
+        NotificationManager.shared.systemNotificationsEnabled = config.enableSystemNotifications
+        NotificationManager.shared.defaultSoundEnabled = config.notificationSoundEnabled
+        NotificationManager.shared.defaultAutoDismissSeconds = config.notificationAutoDismissSeconds
         refreshMeetingSleepStandby()
         NotificationManager.shared.updateDockBadge(total: config.showDockBadge ? totalUnread : 0)
         NotificationCenter.default.post(name: .godaRefreshStatusBar, object: nil)

@@ -664,6 +664,8 @@ struct AppConfig: Codable {
     var autoInstallUpdates: Bool = false
 
     // Notifications & Privacy
+    var enableSystemNotifications: Bool = true // Master switch: push native macOS notifications (like new chat alerts)
+    var mirrorAppAlertsToSystemNotif: Bool = true // Mirror key GODA MiT / Bot / AI alerts to macOS banners alongside in-app toast
     var showNotificationPreviewGlobally: Bool = true
     var notificationSoundEnabled: Bool = true
     var notificationAutoDismissSeconds: Int = 5 // 0 = follow macOS; >0 auto-closes stuck banners/alerts
@@ -752,6 +754,8 @@ struct AppConfig: Codable {
         openFilesAfterDownload = (try? c.decode(Bool.self, forKey: .openFilesAfterDownload)) ?? false
         autoCheckUpdates = (try? c.decode(Bool.self, forKey: .autoCheckUpdates)) ?? true
         autoInstallUpdates = (try? c.decode(Bool.self, forKey: .autoInstallUpdates)) ?? false
+        enableSystemNotifications = (try? c.decode(Bool.self, forKey: .enableSystemNotifications)) ?? true
+        mirrorAppAlertsToSystemNotif = (try? c.decode(Bool.self, forKey: .mirrorAppAlertsToSystemNotif)) ?? true
         showNotificationPreviewGlobally = (try? c.decode(Bool.self, forKey: .showNotificationPreviewGlobally)) ?? true
         notificationSoundEnabled = (try? c.decode(Bool.self, forKey: .notificationSoundEnabled)) ?? true
         notificationAutoDismissSeconds = (try? c.decode(Int.self, forKey: .notificationAutoDismissSeconds)) ?? 5

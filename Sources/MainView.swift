@@ -196,8 +196,8 @@ struct MainView: View {
                                     }
                                 }
                                 Spacer()
-                                Button("Vào họp & Ghi âm ngay") {
-                                    app.joinAndRecordScheduledMeeting(upcoming)
+                                Button(upcoming.attendeeAbsentAutoBrief ? "Họp thay & Ghi âm ngay" : "Vào họp & Ghi âm ngay") {
+                                    app.joinAndRecordScheduledMeeting(upcoming, absentMode: upcoming.attendeeAbsentAutoBrief)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(Color(hex: "#1E40AF"))

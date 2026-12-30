@@ -1584,6 +1584,17 @@ struct MeetingScheduleView: View {
                 .font(.caption)
                 .onChange(of: app.config.autoJoinKeepMacAwake) { _, _ in app.saveConfig() }
 
+            Toggle("Báo thông báo ra máy Mac cho lịch họp & Bot (như tin nhắn mới)", isOn: $app.config.mirrorAppAlertsToSystemNotif)
+                .font(.caption)
+                .onChange(of: app.config.mirrorAppAlertsToSystemNotif) { _, enabled in
+                    if enabled {
+                        app.config.enableSystemNotifications = true
+                        NotificationManager.shared.systemNotificationsEnabled = true
+                        NotificationManager.shared.requestPermission()
+                    }
+                    app.saveConfig()
+                }
+
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
