@@ -21,10 +21,16 @@ enum DocxExporter {
     static func buildStyledHTML(
         meeting: MeetingRecord,
         bodyMarkdown: String,
-        forInAppPreview: Bool = false
+        forInAppPreview: Bool = false,
+        interactiveEditor: Bool = false
     ) -> String {
         let fmt = DateFormatter()
         fmt.dateFormat = "dd/MM/yyyy HH:mm"
+        let displayDate = meeting.minutesUpdatedAt ?? meeting.meetingDate
+        let versionPrefix = meeting.effectiveMinutesVersion > 0 ? "Bản v\(meeting.effectiveMinutesVersion) • " : ""
+        let topRightStamp = forInAppPreview
+            ? "\(versionPrefix)\(fmt.string(from: displayDate))"
+            : fmt.string(from: meeting.meetingDate)
 
         let hasSectionOneMeta = bodyMarkdown.contains("## I. Thông tin chung") || bodyMarkdown.contains("## I. THÔNG TIN CHUNG")
         let metaTableHTML: String = hasSectionOneMeta ? "" : """
@@ -40,14 +46,14 @@ enum DocxExporter {
         let pageWrapperCSS = forInAppPreview
             ? """
               html { background: #F3F4F6; }
-              body { background: transparent; margin: 0; padding: 22px 24px 36px 24px; }
+              body { background: transparent; margin: 0; padding: 18px 24px 36px 24px; }
               .sheet {
                 max-width: 840px;
                 margin: 0 auto;
                 background: #ffffff;
                 border: 1px solid #e2e8f0;
                 border-radius: 14px;
-                padding: 32px 38px 34px 38px;
+                padding: 30px 38px 34px 38px;
                 box-shadow: 0 8px 28px rgba(19, 34, 72, 0.07);
               }
             """
@@ -55,6 +61,70 @@ enum DocxExporter {
               body { background: #ffffff; margin: 24px 28px; padding: 0; }
               .sheet { width: 100%; }
             """
+
+        let interactiveCSS = interactiveEditor
+            ? """
+              .edit-hint {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                font-size: 8.6pt;
+                color: #475569;
+                background: #F8FAFC;
+                border: 1px dashed #CBD5E1;
+                border-radius: 8px;
+                padding: 6px 11px;
+                margin-bottom: 14px;
+              }
+              .edit-hint b { color: #1E40AF; }
+              #goda-doc-title[contenteditable="true"] {
+                outline: none;
+                border-radius: 6px;
+                padding: 2px 8px;
+                transition: background 0.14s ease, box-shadow 0.14s ease;
+              }
+              #goda-doc-title[contenteditable="true"]:hover {
+                background: #F8FAFC;
+              }
+              #goda-doc-title[contenteditable="true"]:focus {
+                background: #EFF6FF;
+                box-shadow: 0 0 0 2px rgba(30, 64, 175, 0.22);
+              }
+              #goda-doc-body[contenteditable="true"] {
+                outline: none;
+                min-height: 220px;
+                caret-color: #1E40AF;
+              }
+              #goda-doc-body[contenteditable="true"] h2:hover,
+              #goda-doc-body[contenteditable="true"] h3:hover,
+              #goda-doc-body[contenteditable="true"] p:hover,
+              #goda-doc-body[contenteditable="true"] li:hover {
+                background-color: rgba(30, 64, 175, 0.03);
+                border-radius: 4px;
+              }
+              #goda-doc-body[contenteditable="true"] td:focus,
+              #goda-doc-body[contenteditable="true"] td:hover,
+              #goda-doc-body[contenteditable="true"] th:hover {
+                box-shadow: inset 0 0 0 1.5px rgba(30, 64, 175, 0.35);
+              }
+              #goda-doc-body[contenteditable="true"] .summary-box:focus-within {
+                box-shadow: 0 0 0 2px rgba(201, 133, 62, 0.32);
+              }
+            """
+            : ""
+
+        let editHintHTML = interactiveEditor
+            ? """
+            <div class="edit-hint" contenteditable="false">
+              <span><b>Chỉnh sửa trực tiếp trên Docs:</b> Bấm vào tiêu đề, nội dung hoặc ô bảng bất kỳ để sửa ngay — tự động lưu &amp; xuất chuẩn ra .docx / .pdf.</span>
+              <span id="goda-save-indicator" style="color:#0F766E;font-weight:600;">Đã đồng bộ</span>
+            </div>
+            """
+            : ""
+
+        let titleEditableAttr = interactiveEditor ? " id=\"goda-doc-title\" contenteditable=\"true\" spellcheck=\"false\"" : ""
+        let bodyOpenTag = interactiveEditor ? "<div id=\"goda-doc-body\" contenteditable=\"true\" spellcheck=\"false\">" : "<div>"
+        let editorScriptTag = interactiveEditor ? "<script>\n\(wysiwygEditorScript)\n</script>" : ""
 
         return """
         <!DOCTYPE html>
@@ -64,7 +134,7 @@ enum DocxExporter {
         <style>
           \(pageWrapperCSS)
           body, .sheet { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Arial, sans-serif; color: #1E293B; font-size: 11pt; line-height: 1.6; }
-          .doc-top { display: flex; justify-content: space-between; align-items: center; font-size: 8.8pt; color: #1E40AF; border-bottom: 1.5px solid #132248; padding-bottom: 6px; margin-bottom: 16px; letter-spacing: 0.4px; }
+          .doc-top { display: flex; justify-content: space-between; align-items: center; font-size: 8.8pt; color: #1E40AF; border-bottom: 1.5px solid #132248; padding-bottom: 6px; margin-bottom: 14px; letter-spacing: 0.4px; }
           .doc-top-right { color: #8F5810; font-weight: 600; }
           .banner { text-align: center; border-bottom: 2.5px solid #F0B55C; padding-bottom: 12px; margin-bottom: 18px; }
           .banner-kicker { color: #1E40AF; font-size: 10.5pt; font-weight: 700; letter-spacing: 1.2px; margin: 0 0 5px 0; text-transform: uppercase; }
@@ -112,32 +182,321 @@ enum DocxExporter {
           .sig-title { font-weight: 700; color: #132248; font-size: 10.5pt; }
           .sig-hint { font-style: italic; color: #64748B; font-size: 9.3pt; }
           .footer { margin-top: 22px; font-size: 8.6pt; color: #64748B; border-top: 1px solid #E2E8F0; padding-top: 7px; text-align: center; }
+          \(interactiveCSS)
         </style>
         </head>
         <body>
           <div class="sheet">
-            <div class="doc-top">
+            \(editHintHTML)
+            <div class="doc-top" contenteditable="false">
               <span><b>BIÊN BẢN CUỘC HỌP</b> &nbsp;|&nbsp; TÀI LIỆU NỘI BỘ</span>
-              <span class="doc-top-right">\(fmt.string(from: meeting.meetingDate))</span>
+              <span class="doc-top-right">\(escapeHTML(topRightStamp))</span>
             </div>
             <div class="banner">
-              <p class="banner-kicker">BIÊN BẢN CUỘC HỌP</p>
-              <h1>\(escapeHTML(meeting.title))</h1>
+              <p class="banner-kicker" contenteditable="false">BIÊN BẢN CUỘC HỌP</p>
+              <h1\(titleEditableAttr)>\(escapeHTML(meeting.title))</h1>
             </div>
             \(metaTableHTML)
+            \(bodyOpenTag)
             \(htmlBody)
-            <table class="sig-table">
+            </div>
+            <table class="sig-table" contenteditable="false">
               <tr>
                 <td><div class="sig-title">NGƯỜI GHI BIÊN BẢN</div><div class="sig-hint">(Ký và ghi rõ họ tên)</div><br/><br/><br/></td>
                 <td><div class="sig-title">CHỦ TRÌ CUỘC HỌP</div><div class="sig-hint">(Ký và ghi rõ họ tên)</div><br/><br/><br/></td>
               </tr>
             </table>
-            <div class="footer">Biên bản được tổng hợp &amp; định dạng bằng <b>GODA Chat • GODA MiT</b>.</div>
+            <div class="footer" contenteditable="false">Biên bản được tổng hợp &amp; định dạng bằng <b>GODA Chat • GODA MiT</b>.</div>
           </div>
+          \(editorScriptTag)
         </body>
         </html>
         """
     }
+
+    /// Client-side WYSIWYG Docs editor script that synchronizes direct visual edits back to clean Executive Markdown.
+    static let wysiwygEditorScript: String = #"""
+    (function() {
+      function cleanSpaces(str) {
+        return (str || '').replace(/\u00A0/g, ' ').replace(/\r/g, '');
+      }
+
+      function serializeInline(node) {
+        if (!node) return '';
+        if (node.nodeType === 3) {
+          return cleanSpaces(node.nodeValue || '');
+        }
+        if (node.nodeType !== 1) return '';
+        var tag = node.tagName.toLowerCase();
+        if (tag === 'br') return ' ';
+        if (tag === 'ul' || tag === 'ol') return '';
+
+        var inner = '';
+        for (var i = 0; i < node.childNodes.length; i++) {
+          inner += serializeInline(node.childNodes[i]);
+        }
+        var trimmed = inner.trim();
+        if (!trimmed) return inner ? ' ' : '';
+
+        var style = (node.getAttribute('style') || '').toLowerCase();
+        var isBold = (tag === 'b' || tag === 'strong') || (tag === 'span' && /font-weight\s*:\s*(bold|[6-9]00)/.test(style));
+        var isItalic = (tag === 'i' || tag === 'em') || (tag === 'span' && /font-style\s*:\s*italic/.test(style));
+
+        if (node.classList && (node.classList.contains('badge-high') || node.classList.contains('badge-med') || node.classList.contains('badge-low'))) {
+          return trimmed;
+        }
+        if (isBold && isItalic) return '***' + trimmed + '***';
+        if (isBold) {
+          var lead = /^\s/.test(inner) ? ' ' : '';
+          var trail = /\s$/.test(inner) ? ' ' : '';
+          return lead + '**' + trimmed + '**' + trail;
+        }
+        if (isItalic) {
+          var iLead = /^\s/.test(inner) ? ' ' : '';
+          var iTrail = /\s$/.test(inner) ? ' ' : '';
+          return iLead + '_' + trimmed + '_' + iTrail;
+        }
+        return inner;
+      }
+
+      function serializeList(listEl, depth) {
+        var lines = [];
+        var indent = depth > 0 ? '  '.repeat(depth) : '';
+        var children = listEl.children || [];
+        for (var i = 0; i < children.length; i++) {
+          var child = children[i];
+          var tag = child.tagName.toLowerCase();
+          if (tag === 'ul' || tag === 'ol') {
+            lines = lines.concat(serializeList(child, depth + 1));
+            continue;
+          }
+          if (tag !== 'li') continue;
+          var textParts = [];
+          var nestedLists = [];
+          for (var j = 0; j < child.childNodes.length; j++) {
+            var cn = child.childNodes[j];
+            if (cn.nodeType === 1 && (cn.tagName.toLowerCase() === 'ul' || cn.tagName.toLowerCase() === 'ol')) {
+              nestedLists.push(cn);
+            } else {
+              textParts.push(serializeInline(cn));
+            }
+          }
+          var lineText = textParts.join('').replace(/\s+/g, ' ').trim();
+          if (lineText) {
+            if (lineText.indexOf('☐ ') === 0) {
+              lines.push(indent + '- [ ] ' + lineText.slice(2).trim());
+            } else if (lineText.indexOf('☑ ') === 0) {
+              lines.push(indent + '- [x] ' + lineText.slice(2).trim());
+            } else {
+              lines.push(indent + '- ' + lineText);
+            }
+          }
+          for (var k = 0; k < nestedLists.length; k++) {
+            lines = lines.concat(serializeList(nestedLists[k], depth + 1));
+          }
+        }
+        return lines;
+      }
+
+      function serializeTable(tbl) {
+        var rows = tbl.querySelectorAll('tr');
+        if (!rows || !rows.length) return '';
+        var mdRows = [];
+        var colCount = 0;
+        for (var r = 0; r < rows.length; r++) {
+          var cells = rows[r].querySelectorAll('th, td');
+          if (!cells.length) continue;
+          var vals = [];
+          for (var c = 0; c < cells.length; c++) {
+            var v = serializeInline(cells[c]).replace(/\s+/g, ' ').replace(/\|/g, '/').trim();
+            vals.push(v);
+          }
+          if (vals.length > colCount) colCount = vals.length;
+          mdRows.push({ isHeader: rows[r].querySelector('th') !== null && r === 0, vals: vals });
+        }
+        if (!mdRows.length || colCount === 0) return '';
+        var out = [];
+        for (var idx = 0; idx < mdRows.length; idx++) {
+          var padded = mdRows[idx].vals.slice();
+          while (padded.length < colCount) padded.push('');
+          out.push('| ' + padded.join(' | ') + ' |');
+          if (idx === 0) {
+            var sep = [];
+            for (var s = 0; s < colCount; s++) sep.push('---');
+            out.push('| ' + sep.join(' | ') + ' |');
+          }
+        }
+        return out.join('\n');
+      }
+
+      function serializeBlocks(container) {
+        var blocks = [];
+        var nodes = container.childNodes || [];
+        for (var i = 0; i < nodes.length; i++) {
+          var n = nodes[i];
+          if (n.nodeType === 3) {
+            var t = cleanSpaces(n.nodeValue || '').trim();
+            if (t) blocks.push(t);
+            continue;
+          }
+          if (n.nodeType !== 1) continue;
+          var tag = n.tagName.toLowerCase();
+          if (tag === 'h1') {
+            var h1 = serializeInline(n).replace(/\s+/g, ' ').trim();
+            if (h1) blocks.push('# ' + h1);
+          } else if (tag === 'h2') {
+            var h2 = serializeInline(n).replace(/\s+/g, ' ').trim();
+            if (h2) blocks.push('## ' + h2);
+          } else if (tag === 'h3') {
+            var h3 = serializeInline(n).replace(/\s+/g, ' ').trim();
+            if (h3) blocks.push('### ' + h3);
+          } else if (tag === 'ul' || tag === 'ol') {
+            var listLines = serializeList(n, 0);
+            if (listLines.length) blocks.push(listLines.join('\n'));
+          } else if (tag === 'table') {
+            var tblMD = serializeTable(n);
+            if (tblMD) blocks.push(tblMD);
+          } else if (tag === 'hr') {
+            blocks.push('---');
+          } else if (n.classList && n.classList.contains('note-muted')) {
+            var note = serializeInline(n).replace(/\s+/g, ' ').trim();
+            if (note) {
+              if (note.charAt(0) === '_' && note.charAt(note.length - 1) === '_') {
+                blocks.push(note);
+              } else {
+                blocks.push('_' + note.replace(/^_+|_+$/g, '') + '_');
+              }
+            }
+          } else if (n.classList && n.classList.contains('summary-box')) {
+            var sum = serializeInline(n).replace(/\s+/g, ' ').trim();
+            if (sum) blocks.push(sum);
+          } else if (tag === 'p' || tag === 'div') {
+            var hasBlockChild = n.querySelector && n.querySelector('h2, h3, ul, ol, table, hr, .summary-box, .note-muted');
+            if (hasBlockChild) {
+              var sub = serializeBlocks(n);
+              if (sub) blocks.push(sub);
+            } else {
+              var para = serializeInline(n).replace(/\s+/g, ' ').trim();
+              if (para) blocks.push(para);
+            }
+          }
+        }
+        return blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+      }
+
+      function buildFullMarkdown() {
+        var titleEl = document.getElementById('goda-doc-title');
+        var bodyEl = document.getElementById('goda-doc-body');
+        var title = titleEl ? cleanSpaces(titleEl.innerText || titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+        var bodyMD = bodyEl ? serializeBlocks(bodyEl) : '';
+        var fullMD = title ? ('# BIÊN BẢN CUỘC HỌP: ' + title + '\n\n' + bodyMD) : bodyMD;
+        return { title: title, markdown: fullMD.trim() };
+      }
+
+      var timer = null;
+      function setIndicator(text, color) {
+        var el = document.getElementById('goda-save-indicator');
+        if (!el) return;
+        el.textContent = text;
+        el.style.color = color;
+      }
+
+      function postUpdate() {
+        var payload = buildFullMarkdown();
+        setIndicator('Đã lưu ✓', '#0F766E');
+        try {
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.godaDocsEditor) {
+            window.webkit.messageHandlers.godaDocsEditor.postMessage({
+              type: 'contentChanged',
+              title: payload.title,
+              markdown: payload.markdown
+            });
+          }
+        } catch (e) {}
+        return payload;
+      }
+
+      function scheduleUpdate() {
+        setIndicator('Đang sửa…', '#C9853E');
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(function() {
+          timer = null;
+          postUpdate();
+        }, 320);
+      }
+
+      function flushNow() {
+        if (timer) { clearTimeout(timer); timer = null; }
+        return postUpdate();
+      }
+
+      function addTableRow() {
+        var bodyEl = document.getElementById('goda-doc-body');
+        if (!bodyEl) return false;
+        var tables = bodyEl.querySelectorAll('table');
+        if (!tables.length) return false;
+        var tbl = tables[tables.length - 1];
+        var tbody = tbl.querySelector('tbody') || tbl;
+        var existingRows = tbody.querySelectorAll('tr');
+        var headerCells = tbl.querySelectorAll('thead th');
+        var cols = headerCells.length || (existingRows.length ? existingRows[0].children.length : 5);
+        var tr = document.createElement('tr');
+        for (var c = 0; c < cols; c++) {
+          var td = document.createElement('td');
+          if (c === 0) td.textContent = String(existingRows.length + 1);
+          else if (c === cols - 1) td.innerHTML = '<span class="badge-med">Trung bình</span>';
+          else td.textContent = c === 1 ? 'Hạng mục mới' : 'Cần xác nhận';
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+        flushNow();
+        if (tr.children[1]) {
+          tr.children[1].scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        return true;
+      }
+
+      function execFormat(cmd, value) {
+        var bodyEl = document.getElementById('goda-doc-body');
+        if (bodyEl && document.activeElement !== bodyEl && !bodyEl.contains(document.activeElement)) {
+          bodyEl.focus();
+        }
+        try {
+          if (cmd === 'addTableRow') {
+            addTableRow();
+            return true;
+          }
+          document.execCommand(cmd, false, value || null);
+          scheduleUpdate();
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      var bodyEl = document.getElementById('goda-doc-body');
+      var titleEl = document.getElementById('goda-doc-title');
+      if (bodyEl) {
+        bodyEl.addEventListener('input', scheduleUpdate);
+        bodyEl.addEventListener('blur', flushNow);
+      }
+      if (titleEl) {
+        titleEl.addEventListener('keydown', function(e) {
+          if (e.key === 'Enter') { e.preventDefault(); if (bodyEl) bodyEl.focus(); }
+        });
+        titleEl.addEventListener('input', scheduleUpdate);
+        titleEl.addEventListener('blur', flushNow);
+      }
+
+      window.godaDocsEditor = {
+        serializeMarkdown: function() { return buildFullMarkdown().markdown; },
+        getPayload: buildFullMarkdown,
+        flushNow: flushNow,
+        execFormat: execFormat,
+        addTableRow: addTableRow
+      };
+    })();
+    """#
 
     // MARK: - Native Office Open XML (.docx) Builder (Pixel-Matched to In-App Docs & PDF!)
 

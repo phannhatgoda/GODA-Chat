@@ -605,10 +605,12 @@ final class AppState: ObservableObject {
 
         showToast("AI đang tự động viết biên bản: \(rec.title)…")
         let res = await AIEngine.generateMeetingMinutes(meeting: rec, settings: config.aiSettings)
-        rec.minutesMarkdown = res.markdown
-        rec.actionItems = res.actionItems
-        rec.engineUsed = res.engineUsed
-        rec.updatedAt = Date()
+        rec.applyNewGeneratedMinutes(
+            markdown: res.markdown,
+            actionItems: res.actionItems,
+            engineUsed: res.engineUsed,
+            sourceLabel: wasAbsentMode ? "Bot họp thay tự viết" : "AI tự động viết sau họp"
+        )
         DatabaseStore.shared.saveMeeting(rec)
         meetingsRevision += 1
 

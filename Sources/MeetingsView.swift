@@ -3,11 +3,43 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
 
+@MainActor
+final class DocsWebEditorBridge {
+    weak var webView: WKWebView?
+
+    func execFormat(_ cmd: String, value: String? = nil) {
+        guard let webView else { return }
+        let escapedCmd = cmd.replacingOccurrences(of: "'", with: "\\'")
+        let jsArg: String
+        if let v = value {
+            let ev = v.replacingOccurrences(of: "'", with: "\\'")
+            jsArg = "'\(ev)'"
+        } else {
+            jsArg = "null"
+        }
+        webView.evaluateJavaScript("window.godaDocsEditor && window.godaDocsEditor.execFormat('\(escapedCmd)', \(jsArg));", completionHandler: nil)
+    }
+
+    func flushLatest() async -> (title: String, markdown: String)? {
+        guard let webView else { return nil }
+        return await withCheckedContinuation { cont in
+            webView.evaluateJavaScript("window.godaDocsEditor ? window.godaDocsEditor.flushNow() : null;") { result, _ in
+                if let dict = result as? [String: Any],
+                   let md = dict["markdown"] as? String {
+                    let title = (dict["title"] as? String) ?? ""
+                    cont.resume(returning: (title, md))
+                } else {
+                    cont.resume(returning: nil)
+                }
+            }
+        }
+    }
+}
+
 final class MeetingsViewModel: ObservableObject {
     enum DocsDisplayMode: String, CaseIterable, Identifiable {
-        case preview = "Xem đẹp (Docs)"
-        case edit = "Chỉnh sửa"
-        case split = "Song song"
+        case docs = "Soạn trên Docs"
+        case markdown = "Mã Markdown"
         var id: String { rawValue }
     }
 
@@ -17,11 +49,17 @@ final class MeetingsViewModel: ObservableObject {
     @Published var lastSegmentsMeetingID: UUID?
     @Published var draft: MeetingRecord?
     @Published var activeTab: Int = 0 // 0 = Ghi âm & Audio (FIRST!), 1 = Transcript gốc, 2 = Biên bản (Docs)
-    @Published var docsMode: DocsDisplayMode = .preview
+    @Published var docsMode: DocsDisplayMode = .docs
     @Published var sttMode: MeetingSTTMode = .appleSpeechLocal
     @Published var whisperModelPath: String = ""
     @Published var isGenerating: Bool = false
+    @Published var generatingMeetingID: UUID? = nil
+    @Published var generationStartedAt: Date? = nil
+    @Published var freshlyGeneratedMeetingID: UUID? = nil
+    @Published var showRevisionsPopover: Bool = false
+    @Published var docsReloadToken: UUID = UUID()
     @Published var isExportingPDF: Bool = false
+    @MainActor let docsBridge = DocsWebEditorBridge()
     @Published var deleteCandidate: MeetingRecord?
     @Published var showSendPicker: Bool = false
     @Published var transcriptFilter: String = ""
@@ -310,6 +348,7 @@ struct MeetingsView: View {
             vm.recordingMeetingID = app.activeRecordingMeetingID
             vm.lastSegmentsMeetingID = app.lastSegmentsMeetingID
             vm.reload()
+            vm.docsReloadToken = UUID()
         }
         .onChange(of: app.pendingOpenMeetingID) { _, newID in
             guard let openID = newID else { return }
@@ -318,6 +357,7 @@ struct MeetingsView: View {
             if let found = vm.meetings.first(where: { $0.id == openID }) {
                 vm.selectedMeetingID = found.id
                 vm.draft = found
+                vm.docsReloadToken = UUID()
             }
         }
         .onChange(of: app.pendingToggleMeetingRecord) { _, shouldToggle in
@@ -343,6 +383,7 @@ struct MeetingsView: View {
             if audioPlayer.loadedMeetingID != newID {
                 audioPlayer.stop()
             }
+            vm.docsReloadToken = UUID()
         }
         .onDisappear {
             audioPlayer.stop()
@@ -457,7 +498,10 @@ struct MeetingsView: View {
                     .disabled(isWritingNow)
 
                     Button {
-                        vm.showSendPicker = true
+                        Task {
+                            await syncPendingWysiwygEdits()
+                            vm.showSendPicker = true
+                        }
                     } label: {
                         Label("Gửi", systemImage: "paperplane.fill")
                     }
@@ -476,15 +520,18 @@ struct MeetingsView: View {
                             app.showToast("Đã copy transcript cuộc họp")
                         }
                         Button("Copy Biên bản") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(vm.draft?.minutesMarkdown ?? "", forType: .string)
-                            app.showToast("Đã copy biên bản cuộc họp")
+                            Task {
+                                await syncPendingWysiwygEdits()
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(vm.draft?.minutesMarkdown ?? "", forType: .string)
+                                app.showToast("Đã copy biên bản cuộc họp")
+                            }
                         }
                         Divider()
-                        Button("Xuất Word (.docx đã định dạng)…") { exportDocx() }
+                        Button("Xuất Word (.docx đã định dạng)…") { Task { await exportDocx() } }
                         Button("Xuất PDF (.pdf chuẩn in ấn)…") { Task { await exportPDF() } }
-                        Button("Xuất Web (.html đã định dạng)…") { exportHTML() }
-                        Button("Xuất Markdown (.md)…") { exportMarkdown() }
+                        Button("Xuất Web (.html đã định dạng)…") { Task { await exportHTML() } }
+                        Button("Xuất Markdown (.md)…") { Task { await exportMarkdown() } }
                         Divider()
                         Button("Cài đặt AI & Từ điển tên riêng…") { app.activeScreen = .settings }
                     } label: {
@@ -1623,21 +1670,40 @@ struct MeetingsView: View {
         .padding(14)
     }
 
-    // MARK: - Tab 2: Rich Executive Docs Viewer & Editor
+    // MARK: - Tab 2: Rich Executive Docs WYSIWYG Editor & Version History
     private var docsEditorTab: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                // View Mode Switcher: Xem đẹp (Docs) | Chỉnh sửa | Song song
+        let currentMeeting = vm.draft ?? MeetingRecord(title: "Biên bản cuộc họp")
+        let mdBody = currentMeeting.minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isGeneratingThis = (vm.isGenerating && (vm.generatingMeetingID == nil || vm.generatingMeetingID == currentMeeting.id))
+            || (app.autoGeneratingMinutesMeetingID == currentMeeting.id)
+        let isFresh = (vm.freshlyGeneratedMeetingID == currentMeeting.id)
+        let verNum = currentMeeting.effectiveMinutesVersion
+        let updatedStamp = currentMeeting.minutesUpdatedAt ?? (mdBody.isEmpty ? nil : currentMeeting.updatedAt)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                // Mode Switcher: Soạn trên Docs (default WYSIWYG) | Mã Markdown
                 HStack(spacing: 2) {
                     ForEach(MeetingsViewModel.DocsDisplayMode.allCases) { mode in
                         let selected = vm.docsMode == mode
                         Button {
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                vm.docsMode = mode
+                            guard vm.docsMode != mode else { return }
+                            Task {
+                                if vm.docsMode == .docs {
+                                    await syncPendingWysiwygEdits()
+                                }
+                                await MainActor.run {
+                                    withAnimation(.easeInOut(duration: 0.14)) {
+                                        vm.docsMode = mode
+                                        if mode == .docs {
+                                            vm.docsReloadToken = UUID()
+                                        }
+                                    }
+                                }
                             }
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: mode == .preview ? "doc.richtext" : (mode == .edit ? "pencil.line" : "rectangle.split.2x1"))
+                                Image(systemName: mode == .docs ? "doc.richtext" : "chevron.left.forwardslash.chevron.right")
                                     .font(.caption2)
                                 Text(mode.rawValue)
                                     .font(.caption2.bold())
@@ -1653,19 +1719,71 @@ struct MeetingsView: View {
                 .padding(2)
                 .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
 
-                if vm.docsMode != .preview {
+                // Direct WYSIWYG formatting toolbar (works right on the formatted Docs sheet!)
+                if !isGeneratingThis && !mdBody.isEmpty {
                     Divider().frame(height: 16)
-                    fmtButton("H2") { appendSnippet("\n## Tiêu đề mục\n") }
-                    fmtButton("B") { appendSnippet("**chữ đậm**") }
-                    fmtButton("I") { appendSnippet("_chữ nghiêng_") }
-                    fmtButton("• List") { appendSnippet("\n- Nội dung") }
-                    fmtButton("Bảng") { appendSnippet("\n| STT | Hạng mục | Phụ trách | Thời hạn |\n| --- | --- | --- | --- |\n| 1 |  |  |  |\n") }
+                    if vm.docsMode == .docs {
+                        fmtButton("B") { vm.docsBridge.execFormat("bold") }
+                            .help("In đậm đoạn chữ đang bôi đen (⌘B)")
+                        fmtButton("I") { vm.docsBridge.execFormat("italic") }
+                            .help("In nghiêng đoạn chữ đang bôi đen (⌘I)")
+                        fmtButton("H2") { vm.docsBridge.execFormat("formatBlock", value: "h2") }
+                            .help("Chuyển dòng hiện tại thành Tiêu đề mục lớn")
+                        fmtButton("H3") { vm.docsBridge.execFormat("formatBlock", value: "h3") }
+                            .help("Chuyển dòng hiện tại thành Tiểu mục")
+                        fmtButton("•") { vm.docsBridge.execFormat("insertUnorderedList") }
+                            .help("Tạo danh sách gạch đầu dòng")
+                        fmtButton("+ Dòng") { vm.docsBridge.execFormat("addTableRow") }
+                            .help("Thêm một dòng mới vào bảng Kế hoạch hành động")
+                        fmtButton("↶") { vm.docsBridge.execFormat("undo") }
+                            .help("Hoàn tác (⌘Z)")
+                    } else {
+                        fmtButton("H2") { appendSnippet("\n## Tiêu đề mục\n") }
+                        fmtButton("B") { appendSnippet("**chữ đậm**") }
+                        fmtButton("I") { appendSnippet("_chữ nghiêng_") }
+                        fmtButton("• List") { appendSnippet("\n- Nội dung") }
+                        fmtButton("Bảng") { appendSnippet("\n| STT | Hạng mục | Phụ trách | Thời hạn | Mức độ |\n| --- | --- | --- | --- | --- |\n| 1 |  |  |  | Trung bình |\n") }
+                    }
                 }
 
                 Spacer()
 
+                // Live Version + Last-Written Timestamp Pill (click to inspect/restore older versions!)
+                if !isGeneratingThis, let ts = updatedStamp, verNum > 0 {
+                    Button {
+                        vm.showRevisionsPopover = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isFresh ? "sparkles" : "clock.arrow.circlepath")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(isFresh ? "Mới tạo • v\(verNum) • \(shortTimeDate(ts))" : "Bản v\(verNum) • \(shortTimeDate(ts))")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            if !currentMeeting.minutesRevisions.isEmpty {
+                                Text("(\(currentMeeting.minutesRevisions.count) cũ)")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .opacity(0.8)
+                            }
+                        }
+                        .foregroundColor(isFresh ? Color(hex: "#0F766E") : Color(hex: "#8F5810"))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            isFresh ? Color.green.opacity(0.14) : GodaTheme.goldTint,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(isFresh ? Color.green.opacity(0.35) : Color(hex: "#C9853E").opacity(0.28), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Xem lịch sử các phiên bản biên bản cũ / mới theo thời gian viết")
+                    .popover(isPresented: $vm.showRevisionsPopover) {
+                        minutesRevisionsPopover(currentMeeting)
+                    }
+                }
+
                 Button {
-                    exportDocx()
+                    Task { await exportDocx() }
                 } label: {
                     Label("Tải .docx", systemImage: "doc.fill")
                         .font(.caption2.bold())
@@ -1673,7 +1791,7 @@ struct MeetingsView: View {
                 .buttonStyle(.bordered)
                 .tint(Color(hex: "#1E40AF"))
                 .controlSize(.small)
-                .disabled((vm.draft?.minutesMarkdown ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isGeneratingThis || mdBody.isEmpty)
 
                 Button {
                     Task { await exportPDF() }
@@ -1691,10 +1809,13 @@ struct MeetingsView: View {
                 .buttonStyle(.bordered)
                 .tint(Color(hex: "#C9853E"))
                 .controlSize(.small)
-                .disabled(vm.isExportingPDF || (vm.draft?.minutesMarkdown ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isGeneratingThis || vm.isExportingPDF || mdBody.isEmpty)
 
                 Button {
-                    vm.showSendPicker = true
+                    Task {
+                        await syncPendingWysiwygEdits()
+                        vm.showSendPicker = true
+                    }
                 } label: {
                     Label("Gửi Mail / Chat", systemImage: "paperplane.fill")
                         .font(.caption2.bold())
@@ -1702,14 +1823,7 @@ struct MeetingsView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(Color(hex: "#132248"))
                 .controlSize(.small)
-
-                if vm.docsMode != .preview {
-                    Button("Lưu") {
-                        vm.saveDraft()
-                        app.showToast("Đã lưu biên bản trong app")
-                    }
-                    .controlSize(.small)
-                }
+                .disabled(isGeneratingThis || mdBody.isEmpty)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
@@ -1717,10 +1831,10 @@ struct MeetingsView: View {
 
             Divider()
 
-            let currentMeeting = vm.draft ?? MeetingRecord(title: "Biên bản cuộc họp")
-            let mdBody = currentMeeting.minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if mdBody.isEmpty && vm.docsMode == .preview {
+            if isGeneratingThis {
+                // Close/hide old minutes cleanly while AI is writing the new version!
+                generatingMinutesStateView(existingVersion: verNum)
+            } else if mdBody.isEmpty && vm.docsMode == .docs {
                 VStack(spacing: 12) {
                     Image(systemName: "doc.richtext")
                         .font(.system(size: 40))
@@ -1728,52 +1842,243 @@ struct MeetingsView: View {
                     Text("Chưa có biên bản cho cuộc họp này")
                         .font(.headline)
                         .foregroundColor(GodaTheme.navy)
-                    Text("Bấm \"AI Viết biên bản\" ở góc trên phải để AI tạo biên bản định dạng chuẩn Ban Điều Hành (hoặc chuyển sang \"Chỉnh sửa\" để tự soạn).")
+                    Text("Bấm \"AI Viết biên bản\" ở góc trên phải để AI tạo biên bản định dạng chuẩn Ban Điều Hành — sau đó bấm trực tiếp vào bất kỳ đoạn chữ hay ô bảng nào để chỉnh sửa ngay.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 440)
+                        .frame(maxWidth: 460)
+                    Button("Tạo khung biên bản trống để tự soạn") {
+                        var starter = currentMeeting
+                        let fmt = DateFormatter()
+                        fmt.dateFormat = "dd/MM/yyyy HH:mm"
+                        starter.minutesMarkdown = """
+                        # BIÊN BẢN CUỘC HỌP: \(starter.title)
+
+                        ## I. Thông tin chung
+                        - **Thời gian:** \(fmt.string(from: starter.meetingDate))
+                        - **Địa điểm / Kênh:** \(starter.location)
+                        - **Thành phần tham dự:** \(starter.attendees.isEmpty ? "Cần bổ sung" : starter.attendees)
+
+                        ## II. Tóm tắt điều hành
+                        Nhập tóm tắt nhanh nội dung cuộc họp tại đây.
+
+                        ## III. Nội dung thảo luận
+                        - **Hạng mục 1:** Chi tiết trao đổi…
+
+                        ## V. Kế hoạch hành động (Action Items)
+                        | STT | Hạng mục công việc | Người / Đơn vị phụ trách | Thời hạn | Mức độ |
+                        | --- | --- | --- | --- | --- |
+                        | 1 | Nhập đầu việc… | Phụ trách | Cần thống nhất | Trung bình |
+                        """
+                        starter.minutesVersion = max(1, starter.minutesVersion)
+                        starter.minutesUpdatedAt = Date()
+                        vm.draft = starter
+                        vm.saveDraft()
+                        vm.docsReloadToken = UUID()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(hex: "#F3F4F6"))
             } else {
                 switch vm.docsMode {
-                case .preview:
+                case .docs:
                     MinutesDocsPreviewWebView(
                         html: DocxExporter.buildStyledHTML(
                             meeting: currentMeeting,
                             bodyMarkdown: currentMeeting.minutesMarkdown,
-                            forInAppPreview: true
-                        )
+                            forInAppPreview: true,
+                            interactiveEditor: true
+                        ),
+                        reloadToken: vm.docsReloadToken,
+                        bridge: vm.docsBridge,
+                        onDirectEdit: { newTitle, newMarkdown in
+                            applyDirectDocsEdit(title: newTitle, markdown: newMarkdown)
+                        }
                     )
-                case .edit:
+                case .markdown:
                     TextEditor(text: binding(\.minutesMarkdown))
-                        .font(.system(size: 13.5, design: .default))
+                        .font(.system(size: 13.5, design: .monospaced))
                         .padding(14)
                         .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
+                            vm.draft?.minutesUpdatedAt = Date()
                             vm.saveDraft()
                         }
-                case .split:
-                    HSplitView {
-                        TextEditor(text: binding(\.minutesMarkdown))
-                            .font(.system(size: 13, design: .monospaced))
-                            .padding(10)
-                            .frame(minWidth: 300)
-                            .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
-                                vm.saveDraft()
-                            }
-                        MinutesDocsPreviewWebView(
-                            html: DocxExporter.buildStyledHTML(
-                                meeting: currentMeeting,
-                                bodyMarkdown: currentMeeting.minutesMarkdown,
-                                forInAppPreview: true
-                            )
-                        )
-                        .frame(minWidth: 380)
-                    }
                 }
             }
         }
+    }
+
+    private func generatingMinutesStateView(existingVersion: Int) -> some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let elapsed = max(0, Int(context.date.timeIntervalSince(vm.generationStartedAt ?? context.date)))
+            let mm = elapsed / 60
+            let ss = elapsed % 60
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(Color(hex: "#EFF6FF"))
+                        .frame(width: 68, height: 68)
+                    ProgressView()
+                        .scaleEffect(1.25)
+                        .tint(Color(hex: "#1E40AF"))
+                }
+
+                Text(existingVersion > 0 ? "Đã đóng bản cũ (v\(existingVersion)) — AI đang soạn biên bản mới…" : "AI đang soạn biên bản mới…")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(GodaTheme.navy)
+
+                Text(existingVersion > 0
+                     ? "Bản cũ v\(existingVersion) đã được tự động lưu vào Lịch sử phiên bản. Khi viết xong, biên bản v\(existingVersion + 1) sẽ tự mở ra kèm dấu thời gian mới nhất."
+                     : "Đang tổng hợp transcript, ghi chú tay & tài liệu đính kèm thành biên bản chuẩn Ban Điều Hành…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+
+                HStack(spacing: 8) {
+                    Image(systemName: "clock")
+                        .font(.caption)
+                        .foregroundColor(Color(hex: "#C9853E"))
+                    Text(String(format: "Thời gian xử lý: %02d:%02d", mm, ss))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#8F5810"))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(GodaTheme.goldTint, in: Capsule())
+            }
+            .padding(32)
+            .frame(maxWidth: 540)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Color(hex: "#DBEAFE"), lineWidth: 1.5)
+            )
+            .shadow(color: Color(hex: "#132248").opacity(0.06), radius: 14, y: 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(hex: "#F3F4F6"))
+        }
+    }
+
+    private func minutesRevisionsPopover(_ meeting: MeetingRecord) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Phiên bản biên bản theo thời gian", systemImage: "clock.arrow.circlepath")
+                    .font(.headline)
+                    .foregroundColor(GodaTheme.navy)
+                Spacer()
+                if !meeting.minutesRevisions.isEmpty {
+                    Button("Xóa bản cũ") {
+                        vm.draft?.minutesRevisions.removeAll()
+                        vm.saveDraft()
+                        app.showToast("Đã dọn lịch sử các bản cũ, chỉ giữ bản mới nhất")
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            // Current active version
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Bản v\(meeting.effectiveMinutesVersion) — Đang hiển thị (Mới nhất)")
+                        .font(.caption.bold())
+                        .foregroundColor(Color(hex: "#0F766E"))
+                    Spacer()
+                    Text(shortTimeDate(meeting.minutesUpdatedAt ?? meeting.updatedAt))
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.secondary)
+                }
+                Text("\(meeting.minutesMarkdown.count) ký tự • Có thể bấm trực tiếp trên trang Docs để sửa")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            .padding(9)
+            .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.green.opacity(0.28), lineWidth: 1))
+
+            if meeting.minutesRevisions.isEmpty {
+                Text("Chưa có phiên bản cũ nào được lưu. Mỗi khi bạn bấm \"AI Viết biên bản\" lại, bản cũ sẽ tự động được cất vào đây kèm thời gian viết.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(meeting.minutesRevisions) { rev in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("Bản v\(rev.versionNumber)")
+                                        .font(.caption.bold())
+                                        .foregroundColor(GodaTheme.navy)
+                                    Text("• \(shortTimeDate(rev.createdAt))")
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Button("Khôi phục") {
+                                        guard var d = vm.draft else { return }
+                                        d.restoreMinutesRevision(rev)
+                                        vm.draft = d
+                                        vm.saveDraft()
+                                        vm.docsReloadToken = UUID()
+                                        vm.showRevisionsPopover = false
+                                        app.showToast("Đã khôi phục Bản v\(rev.versionNumber) thành Bản v\(d.effectiveMinutesVersion)")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                                let snippet = rev.minutesMarkdown
+                                    .replacingOccurrences(of: "#", with: "")
+                                    .replacingOccurrences(of: "\n", with: " ")
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                Text(String(snippet.prefix(120)))
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(2)
+                            }
+                            .padding(8)
+                            .background(Color(NSColor.controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+            }
+        }
+        .padding(14)
+        .frame(width: 420)
+    }
+
+    private func applyDirectDocsEdit(title: String, markdown: String) {
+        guard var d = vm.draft else { return }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleChanged = !trimmedTitle.isEmpty && trimmedTitle != d.title
+        let mdChanged = !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && markdown != d.minutesMarkdown
+        guard titleChanged || mdChanged else { return }
+        if titleChanged { d.title = trimmedTitle }
+        if mdChanged {
+            d.minutesMarkdown = markdown
+            d.minutesUpdatedAt = Date()
+            if d.minutesVersion == 0 { d.minutesVersion = 1 }
+        }
+        vm.draft = d
+        vm.saveDraft()
+    }
+
+    private func syncPendingWysiwygEdits() async {
+        guard vm.activeTab == 2, vm.docsMode == .docs else { return }
+        if let latest = await vm.docsBridge.flushLatest() {
+            applyDirectDocsEdit(title: latest.title, markdown: latest.markdown)
+        }
+    }
+
+    private func shortTimeDate(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm dd/MM"
+        return f.string(from: d)
     }
 
     private func currentDetectedSpeakers() -> [MeetingRecorder.DetectedSpeaker] {
@@ -2089,18 +2394,50 @@ struct MeetingsView: View {
             app.showToast("Chưa có transcript hoặc tài liệu — hãy ghi âm, dán nội dung hoặc kéo thả slide/docs trước")
             return
         }
+
+        // Flush any direct edits first, then jump immediately to Docs tab & close the old document view!
+        await syncPendingWysiwygEdits()
+        if let updatedDraft = vm.draft, updatedDraft.id == d.id {
+            d = updatedDraft
+        }
+        let targetID = d.id
+        vm.activeTab = 2
+        vm.docsMode = .docs
         vm.isGenerating = true
-        defer { vm.isGenerating = false }
+        vm.generatingMeetingID = targetID
+        vm.generationStartedAt = Date()
+        vm.freshlyGeneratedMeetingID = nil
+        defer {
+            vm.isGenerating = false
+            vm.generatingMeetingID = nil
+            vm.generationStartedAt = nil
+        }
+
         let res = await AIEngine.generateMeetingMinutes(meeting: d, settings: app.config.aiSettings)
-        d.minutesMarkdown = res.markdown
-        d.actionItems = res.actionItems
-        d.engineUsed = res.engineUsed
-        d.updatedAt = Date()
-        vm.draft = d
-        vm.saveDraft()
-        vm.activeTab = 2 // Jump to Docs editor once generated!
-        let attSuffix = d.attachments.isEmpty ? "" : " • đối chiếu \(d.attachments.count) tài liệu"
-        app.showToast("Đã soạn biên bản xong (\(res.engineUsed)\(attSuffix))")
+        let now = Date()
+        if let saved = vm.updateMeeting(id: targetID, mutate: { rec in
+            rec.applyNewGeneratedMinutes(
+                markdown: res.markdown,
+                actionItems: res.actionItems,
+                engineUsed: res.engineUsed,
+                sourceLabel: "AI viết biên bản",
+                at: now
+            )
+        }) {
+            vm.docsReloadToken = UUID()
+            vm.freshlyGeneratedMeetingID = saved.id
+            let attSuffix = saved.attachments.isEmpty ? "" : " • đối chiếu \(saved.attachments.count) tài liệu"
+            app.showToast("Đã viết xong Bản v\(saved.effectiveMinutesVersion) lúc \(shortTimeDate(now)) (\(res.engineUsed)\(attSuffix))")
+
+            // Gently clear the "Mới tạo" highlight pill after 25 seconds while keeping version & timestamp visible
+            let highlightID = saved.id
+            Task {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                if vm.freshlyGeneratedMeetingID == highlightID {
+                    vm.freshlyGeneratedMeetingID = nil
+                }
+            }
+        }
     }
 
     // MARK: - Meeting Context Attachments UI & Drag-and-Drop Handlers
@@ -2941,24 +3278,25 @@ struct MeetingsView: View {
         return "\(raw).\(ext)"
     }
 
-    private func exportDocx() {
+    private func exportDocx() async {
+        await syncPendingWysiwygEdits()
         guard let d = vm.draft else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = safeFileName("docx")
         panel.allowedContentTypes = [UTType(filenameExtension: "docx") ?? .data]
-        panel.begin { resp in
-            guard resp == .OK, let url = panel.url else { return }
-            do {
-                try DocxExporter.exportDOCX(meeting: d, bodyMarkdown: d.minutesMarkdown, to: url)
-                app.showToast("Đã xuất file Word (.docx): \(url.lastPathComponent)")
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            } catch {
-                app.showToast("Lỗi xuất .docx: \(error.localizedDescription)")
-            }
+        let resp = await panel.begin()
+        guard resp == .OK, let url = panel.url else { return }
+        do {
+            try DocxExporter.exportDOCX(meeting: d, bodyMarkdown: d.minutesMarkdown, to: url)
+            app.showToast("Đã xuất file Word (.docx): \(url.lastPathComponent)")
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            app.showToast("Lỗi xuất .docx: \(error.localizedDescription)")
         }
     }
 
     private func exportPDF() async {
+        await syncPendingWysiwygEdits()
         guard let d = vm.draft else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = safeFileName("pdf")
@@ -2977,6 +3315,7 @@ struct MeetingsView: View {
     }
 
     private func composeEmailWithAttachment(format: DocxExporter.ExportFormat) async {
+        await syncPendingWysiwygEdits()
         guard let d = vm.draft else { return }
         do {
             let fileURL = try await DocxExporter.writeTempExportFile(meeting: d, bodyMarkdown: d.minutesMarkdown, format: format)
@@ -2996,6 +3335,7 @@ struct MeetingsView: View {
     }
 
     private func copyExportFileToClipboard(format: DocxExporter.ExportFormat) async {
+        await syncPendingWysiwygEdits()
         guard let d = vm.draft else { return }
         do {
             let fileURL = try await DocxExporter.writeTempExportFile(meeting: d, bodyMarkdown: d.minutesMarkdown, format: format)
@@ -3007,30 +3347,30 @@ struct MeetingsView: View {
         }
     }
 
-    private func exportHTML() {
+    private func exportHTML() async {
+        await syncPendingWysiwygEdits()
         guard let d = vm.draft else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = safeFileName("html")
         panel.allowedContentTypes = [.html]
-        panel.begin { resp in
-            guard resp == .OK, let url = panel.url else { return }
-            try? DocxExporter.exportHTML(meeting: d, bodyMarkdown: d.minutesMarkdown, to: url)
-            app.showToast("Đã xuất file HTML: \(url.lastPathComponent)")
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
+        let resp = await panel.begin()
+        guard resp == .OK, let url = panel.url else { return }
+        try? DocxExporter.exportHTML(meeting: d, bodyMarkdown: d.minutesMarkdown, to: url)
+        app.showToast("Đã xuất file HTML: \(url.lastPathComponent)")
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    private func exportMarkdown() {
+    private func exportMarkdown() async {
+        await syncPendingWysiwygEdits()
         guard let d = vm.draft else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = safeFileName("md")
         panel.allowedContentTypes = [.plainText]
-        panel.begin { resp in
-            guard resp == .OK, let url = panel.url else { return }
-            try? d.minutesMarkdown.write(to: url, atomically: true, encoding: .utf8)
-            app.showToast("Đã xuất file Markdown: \(url.lastPathComponent)")
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
+        let resp = await panel.begin()
+        guard resp == .OK, let url = panel.url else { return }
+        try? d.minutesMarkdown.write(to: url, atomically: true, encoding: .utf8)
+        app.showToast("Đã xuất file Markdown: \(url.lastPathComponent)")
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     private func shortDate(_ d: Date) -> String {
@@ -3040,29 +3380,66 @@ struct MeetingsView: View {
     }
 }
 
-// MARK: - Rich In-App Executive Docs Renderer (WKWebView)
+// MARK: - Rich In-App Executive Docs WYSIWYG Editor (WKWebView)
+
+private final class WeakDocsScriptHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
 
 private struct MinutesDocsPreviewWebView: NSViewRepresentable {
     let html: String
+    let reloadToken: UUID
+    let bridge: DocsWebEditorBridge
+    let onDirectEdit: (String, String) -> Void
 
-    final class Coordinator {
-        var lastHTML: String = ""
+    final class Coordinator: NSObject, WKScriptMessageHandler {
+        var lastReloadToken: UUID?
+        var onDirectEdit: (String, String) -> Void
+
+        init(onDirectEdit: @escaping (String, String) -> Void) {
+            self.onDirectEdit = onDirectEdit
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "godaDocsEditor",
+                  let dict = message.body as? [String: Any],
+                  (dict["type"] as? String) == "contentChanged",
+                  let md = dict["markdown"] as? String else { return }
+            let title = (dict["title"] as? String) ?? ""
+            DispatchQueue.main.async {
+                self.onDirectEdit(title, md)
+            }
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onDirectEdit: onDirectEdit)
+    }
 
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.userContentController.add(WeakDocsScriptHandler(context.coordinator), name: "godaDocsEditor")
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.setValue(false, forKey: "drawsBackground")
-        context.coordinator.lastHTML = html
+        bridge.webView = wv
+        context.coordinator.lastReloadToken = reloadToken
         wv.loadHTMLString(html, baseURL: nil)
         return wv
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        guard context.coordinator.lastHTML != html else { return }
-        context.coordinator.lastHTML = html
+        context.coordinator.onDirectEdit = onDirectEdit
+        bridge.webView = webView
+        guard context.coordinator.lastReloadToken != reloadToken else { return }
+        context.coordinator.lastReloadToken = reloadToken
         webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        nsView.configuration.userContentController.removeScriptMessageHandler(forName: "godaDocsEditor")
     }
 }

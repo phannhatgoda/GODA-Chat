@@ -538,6 +538,14 @@ struct MeetingAttachment: Identifiable, Codable, Hashable {
     }
 }
 
+struct MeetingMinutesRevision: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var versionNumber: Int
+    var createdAt: Date = Date()
+    var sourceLabel: String = "AI viết biên bản"
+    var minutesMarkdown: String
+}
+
 struct MeetingRecord: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var title: String
@@ -556,6 +564,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var attachments: [MeetingAttachment] = [] // Slides, Docs, PDFs, Sheets, Images (OCR), Links (auto-cleaned after 7d unless pinned)
     var minutesMarkdown: String = ""
     var actionItems: [MeetingActionItem] = []
+    var minutesUpdatedAt: Date? = nil
+    var minutesVersion: Int = 0
+    var minutesRevisions: [MeetingMinutesRevision] = []
     var updatedAt: Date = Date()
 
     init(
@@ -576,6 +587,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         attachments: [MeetingAttachment] = [],
         minutesMarkdown: String = "",
         actionItems: [MeetingActionItem] = [],
+        minutesUpdatedAt: Date? = nil,
+        minutesVersion: Int = 0,
+        minutesRevisions: [MeetingMinutesRevision] = [],
         updatedAt: Date = Date()
     ) {
         self.id = id
@@ -595,7 +609,77 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.attachments = attachments
         self.minutesMarkdown = minutesMarkdown
         self.actionItems = actionItems
+        self.minutesUpdatedAt = minutesUpdatedAt
+        self.minutesVersion = minutesVersion
+        self.minutesRevisions = minutesRevisions
         self.updatedAt = updatedAt
+    }
+
+    /// Effective display version number (legacy meetings with minutes default to v1).
+    var effectiveMinutesVersion: Int {
+        let hasBody = !minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasBody { return 0 }
+        return max(1, minutesVersion)
+    }
+
+    /// Archives the current minutes (if non-empty) and replaces it with newly generated AI minutes,
+    /// incrementing `minutesVersion` and stamping `minutesUpdatedAt` so old vs new versions are unmistakably clear.
+    mutating func applyNewGeneratedMinutes(
+        markdown: String,
+        actionItems: [MeetingActionItem],
+        engineUsed: String,
+        sourceLabel: String = "AI viết biên bản",
+        at now: Date = Date()
+    ) {
+        let oldTrimmed = minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !oldTrimmed.isEmpty {
+            let oldVersion = max(1, minutesVersion)
+            let alreadyArchived = minutesRevisions.first?.minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines) == oldTrimmed
+            if !alreadyArchived {
+                let rev = MeetingMinutesRevision(
+                    versionNumber: oldVersion,
+                    createdAt: minutesUpdatedAt ?? updatedAt,
+                    sourceLabel: "Bản v\(oldVersion) (trước khi viết lại)",
+                    minutesMarkdown: minutesMarkdown
+                )
+                minutesRevisions.insert(rev, at: 0)
+                if minutesRevisions.count > 10 {
+                    minutesRevisions = Array(minutesRevisions.prefix(10))
+                }
+            }
+            minutesVersion = oldVersion + 1
+        } else {
+            minutesVersion = max(1, minutesVersion + 1)
+        }
+        minutesMarkdown = markdown
+        self.actionItems = actionItems
+        self.engineUsed = engineUsed
+        minutesUpdatedAt = now
+        updatedAt = now
+    }
+
+    /// Restores an archived minutes revision while safely archiving the active one so nothing is ever lost.
+    mutating func restoreMinutesRevision(_ revision: MeetingMinutesRevision, at now: Date = Date()) {
+        let currentTrimmed = minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetTrimmed = revision.minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetTrimmed.isEmpty, currentTrimmed != targetTrimmed else { return }
+        if !currentTrimmed.isEmpty {
+            let curV = max(1, minutesVersion)
+            let snap = MeetingMinutesRevision(
+                versionNumber: curV,
+                createdAt: minutesUpdatedAt ?? updatedAt,
+                sourceLabel: "Bản v\(curV) (trước khi khôi phục)",
+                minutesMarkdown: minutesMarkdown
+            )
+            minutesRevisions.insert(snap, at: 0)
+            if minutesRevisions.count > 10 {
+                minutesRevisions = Array(minutesRevisions.prefix(10))
+            }
+        }
+        minutesMarkdown = revision.minutesMarkdown
+        minutesVersion = max(1, minutesVersion) + 1
+        minutesUpdatedAt = now
+        updatedAt = now
     }
 
     /// Prevents accidentally recording over a completed meeting (which would keep the old title/minutes mixed with new audio).
@@ -637,6 +721,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         attachments = (try? c.decode([MeetingAttachment].self, forKey: .attachments)) ?? []
         minutesMarkdown = (try? c.decode(String.self, forKey: .minutesMarkdown)) ?? ""
         actionItems = (try? c.decode([MeetingActionItem].self, forKey: .actionItems)) ?? []
+        minutesUpdatedAt = try? c.decode(Date?.self, forKey: .minutesUpdatedAt)
+        minutesVersion = (try? c.decode(Int.self, forKey: .minutesVersion)) ?? (minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 1)
+        minutesRevisions = (try? c.decode([MeetingMinutesRevision].self, forKey: .minutesRevisions)) ?? []
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()
     }
 }
