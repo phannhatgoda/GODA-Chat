@@ -9,6 +9,7 @@ final class BriefingViewModel: ObservableObject {
     @Published var scannedThreadsByAccount: [UUID: [ScannedThread]] = [:]
     @Published var isScanningGroups: Bool = false
     @Published var showAddSchedule: Bool = false
+    @Published var editingSchedule: DigestSchedule? = nil
     @Published var opsPushResult: String?
     @Published var deleteReportCandidate: DigestReport?
     @Published var expandedActionIDs: Set<UUID> = []
@@ -176,10 +177,19 @@ struct BriefingView: View {
             }
         }
         .sheet(isPresented: $vm.showAddSchedule) {
-            AddScheduleSheet { newSch in
-                app.config.schedules.append(newSch)
-                app.saveConfig()
-            }
+            AutomationEditorSheet(
+                existing: vm.editingSchedule,
+                accounts: app.config.accounts,
+                onSave: { newSch in
+                    if let idx = app.config.schedules.firstIndex(where: { $0.id == newSch.id }) {
+                        app.config.schedules[idx] = newSch
+                    } else {
+                        app.config.schedules.append(newSch)
+                    }
+                    app.saveConfig()
+                    app.showToast("Đã lưu nhiệm vụ tự động \"\(newSch.name)\"")
+                }
+            )
         }
         .alert("Xóa bản tin?", isPresented: Binding(
             get: { vm.deleteReportCandidate != nil },
@@ -309,7 +319,9 @@ struct BriefingView: View {
                         lookbackHours: vm.lookbackHours,
                         includeOnlyPinned: vm.includeOnlyPinned,
                         sweepLiveWebViews: true,
-                        explicitAccounts: isSingleExplicit
+                        explicitAccounts: isSingleExplicit,
+                        workOnly: app.config.dashboardWorkOnlyFilter,
+                        userGreetingName: app.userGreetingName
                     )
                 }
             } label: {
@@ -404,7 +416,9 @@ struct BriefingView: View {
                                     lookbackHours: vm.lookbackHours,
                                     includeOnlyPinned: vm.includeOnlyPinned,
                                     sweepLiveWebViews: true,
-                                    explicitAccounts: true
+                                    explicitAccounts: true,
+                                    workOnly: app.config.dashboardWorkOnlyFilter,
+                                    userGreetingName: app.userGreetingName
                                 )
                             }
                         } label: {
@@ -478,10 +492,11 @@ struct BriefingView: View {
     private var schedulesCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Lịch tự động tóm tắt")
+                Text("Tự động hóa theo lịch")
                     .font(.subheadline.bold())
                 Spacer()
                 Button {
+                    vm.editingSchedule = nil
                     vm.showAddSchedule = true
                 } label: {
                     Image(systemName: "plus")
@@ -490,32 +505,65 @@ struct BriefingView: View {
                 .controlSize(.mini)
             }
 
-            ForEach(app.config.schedules.indices, id: \.self) { idx in
-                let sch = app.config.schedules[idx]
-                HStack(spacing: 6) {
-                    Toggle("", isOn: Binding(
-                        get: { app.config.schedules[idx].enabled },
-                        set: { val in
-                            app.config.schedules[idx].enabled = val
-                            app.saveConfig()
-                        }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
+            if app.config.schedules.isEmpty {
+                Text("Chưa có lịch tự động nào — bấm '+' để tạo báo cáo theo giờ/ngày/tuần/tháng/năm.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(app.config.schedules.indices, id: \.self) { idx in
+                    let sch = app.config.schedules[idx]
+                    HStack(spacing: 6) {
+                        Toggle("", isOn: Binding(
+                            get: { app.config.schedules[idx].enabled },
+                            set: { val in
+                                app.config.schedules[idx].enabled = val
+                                app.saveConfig()
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(sch.name).font(.system(size: 12, weight: .medium))
-                        Text(scheduleSubtitle(sch)).font(.caption2).foregroundColor(.secondary)
+                        Button {
+                            vm.editingSchedule = sch
+                            vm.showAddSchedule = true
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(sch.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                                Text(scheduleSubtitle(sch)).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            vm.workspaceTab = .briefing
+                            Task {
+                                _ = await app.digest.runAutomationTask(
+                                    sch,
+                                    accounts: app.config.accounts,
+                                    watchedThreads: app.config.watchedThreads,
+                                    pool: app.pool,
+                                    aiSettings: app.config.aiSettings,
+                                    userGreetingName: app.userGreetingName
+                                )
+                            }
+                        } label: {
+                            Image(systemName: "play.fill").font(.system(size: 9.5)).foregroundColor(GodaTheme.royalBlue)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(app.digest.isRunning)
+                        .help("Chạy thử ngay")
+
+                        Button {
+                            app.config.schedules.remove(at: idx)
+                            app.saveConfig()
+                        } label: {
+                            Image(systemName: "trash").font(.system(size: 10)).foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    Spacer()
-                    Button {
-                        app.config.schedules.remove(at: idx)
-                        app.saveConfig()
-                    } label: {
-                        Image(systemName: "trash").font(.system(size: 10)).foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -979,14 +1027,7 @@ struct BriefingView: View {
     }
 
     private func scheduleSubtitle(_ sch: DigestSchedule) -> String {
-        switch sch.frequency {
-        case .dailyMorning, .dailyEvening:
-            return String(format: "%@ lúc %02d:%02d", sch.frequency.rawValue, sch.hour, sch.minute)
-        case .weeklyMonday:
-            return String(format: "Thứ 2 lúc %02d:%02d", sch.hour, sch.minute)
-        case .everyHours:
-            return "Mỗi \(sch.intervalHours) giờ"
-        }
+        WorkDashboardContentView.describeSchedule(sch)
     }
 
     private func formatDate(_ d: Date) -> String {

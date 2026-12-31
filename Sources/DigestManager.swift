@@ -55,7 +55,12 @@ final class DigestManager: ObservableObject {
         lookbackHours: Int,
         includeOnlyPinned: Bool,
         sweepLiveWebViews: Bool = true,
-        explicitAccounts: Bool = false
+        explicitAccounts: Bool = false,
+        workOnly: Bool = true,
+        includeMeetingsOverride: Bool? = nil,
+        includeAIChats: Bool = false,
+        customInstruction: String = "",
+        userGreetingName: String = ""
     ) async -> DigestReport {
         isRunning = true
         defer {
@@ -63,7 +68,9 @@ final class DigestManager: ObservableObject {
             statusText = ""
         }
 
-        let targetAccounts = explicitAccounts ? accounts : accounts.filter(\.includeInDigest)
+        let targetAccounts = (explicitAccounts ? accounts : accounts.filter(\.includeInDigest)).filter { acc in
+            includeAIChats || !WorkIntelligenceEngine.isAIChatAccount(acc)
+        }
         guard !targetAccounts.isEmpty else {
             let empty = DigestReport(
                 title: "Bản tin \(periodLabel)",
@@ -128,7 +135,7 @@ final class DigestManager: ObservableObject {
 
         statusText = "Đang phân tích bằng \(effectiveSettings.preferredMode.rawValue)…"
         let since = Date().addingTimeInterval(-Double(lookbackHours) * 3600)
-        var msgs = DatabaseStore.shared.fetchMessages(accountIDs: targetAccounts.map(\.id), since: since, limit: 400)
+        var msgs = DatabaseStore.shared.fetchMessages(accountIDs: targetAccounts.map(\.id), since: since, limit: 500)
 
         if includeOnlyPinned {
             let pinnedKeys = Set(watchedThreads.filter(\.pinnedForDigest).map { "\($0.accountID.uuidString)::\($0.threadTitle.lowercased())" })
@@ -137,11 +144,24 @@ final class DigestManager: ObservableObject {
             }
         }
 
+        if workOnly {
+            let mem = DatabaseStore.shared.loadWorkMemory()
+            let accMap = Dictionary(uniqueKeysWithValues: targetAccounts.map { ($0.id, $0) })
+            let filtered = msgs.filter { m in
+                if WorkIntelligenceEngine.isAIChatMessage(m, accountsByID: accMap) { return includeAIChats }
+                return WorkIntelligenceEngine.classifyWorkVsPersonal(message: m, account: accMap[m.accountID], memory: mem).isWork
+            }
+            if !filtered.isEmpty || !msgs.isEmpty {
+                msgs = filtered
+            }
+        }
+
         // Cross-include recent GODA MiT meeting minutes so GODA AI gives unified executive advice!
         var allAllowCloud = !targetAccounts.isEmpty && targetAccounts.allSatisfy(\.allowCloudAI)
         var scopeNames = targetAccounts.map(\.name)
-        if aiSettings.includeMeetingsInGodaAI && (!explicitAccounts || targetAccounts.count > 1) {
-            let recentMeetings = DatabaseStore.shared.fetchMeetings(limit: 12)
+        let shouldIncludeMeetings = includeMeetingsOverride ?? (aiSettings.includeMeetingsInGodaAI && (!explicitAccounts || targetAccounts.count > 1))
+        if shouldIncludeMeetings {
+            let recentMeetings = DatabaseStore.shared.fetchMeetings(limit: 20)
                 .filter { $0.updatedAt >= since && (!$0.minutesMarkdown.isEmpty || !$0.transcript.isEmpty) }
             for m in recentMeetings {
                 if !m.allowCloudAI { allAllowCloud = false }
@@ -173,7 +193,9 @@ final class DigestManager: ObservableObject {
             periodLabel: periodLabel,
             settings: effectiveSettings,
             allAccountsAllowCloud: allAllowCloud,
-            accountScopeLabel: scopeLabel
+            accountScopeLabel: scopeLabel,
+            customInstruction: customInstruction,
+            userGreetingName: userGreetingName
         )
 
         DatabaseStore.shared.saveDigestReport(report)
@@ -183,63 +205,132 @@ final class DigestManager: ObservableObject {
         return report
     }
 
+    /// Pure, deterministic schedule evaluator supporting Hourly, Daily, Weekly (any weekdays),
+    /// Monthly (with month-end clamping e.g. 31st -> Feb 28/29), and Yearly automations!
+    nonisolated static func isScheduleDue(
+        _ sch: DigestSchedule,
+        at now: Date,
+        calendar cal: Calendar = Calendar.current
+    ) -> Bool {
+        guard sch.enabled else { return false }
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: now)
+        let curHour = comps.hour ?? 0
+        let curMin = comps.minute ?? 0
+        let curWeekday = comps.weekday ?? 1
+        let curDay = comps.day ?? 1
+        let curMonth = comps.month ?? 1
+
+        let withinWindow: Bool = {
+            let nowTotal = curHour * 60 + curMin
+            let targetTotal = sch.hour * 60 + sch.minute
+            let diff = nowTotal - targetTotal
+            return diff >= 0 && diff <= 12
+        }()
+        let ranToday = sch.lastRunAt.map { cal.isDate($0, inSameDayAs: now) } ?? false
+
+        switch sch.frequency {
+        case .everyHours:
+            let hours = max(1, sch.intervalHours)
+            let elapsed = now.timeIntervalSince(sch.lastRunAt ?? .distantPast)
+            return elapsed >= Double(hours * 3600)
+        case .dailyMorning, .dailyEvening:
+            return withinWindow && !ranToday
+        case .weeklyMonday:
+            return curWeekday == 2 && withinWindow && !ranToday
+        case .weeklyCustom:
+            let days = sch.weekdays.isEmpty ? [2] : sch.weekdays
+            return days.contains(curWeekday) && withinWindow && !ranToday
+        case .monthly:
+            let maxDaysInMonth = cal.range(of: .day, in: .month, for: now)?.count ?? 28
+            let effectiveDay = min(max(1, sch.dayOfMonth), maxDaysInMonth)
+            let ranThisMonth = sch.lastRunAt.map {
+                cal.component(.year, from: $0) == comps.year && cal.component(.month, from: $0) == curMonth
+            } ?? false
+            return curDay == effectiveDay && withinWindow && !ranThisMonth
+        case .yearly:
+            let targetMonth = min(12, max(1, sch.monthOfYear))
+            guard curMonth == targetMonth else { return false }
+            let maxDaysInMonth = cal.range(of: .day, in: .month, for: now)?.count ?? 28
+            let effectiveDay = min(max(1, sch.dayOfMonth), maxDaysInMonth)
+            let ranThisYear = sch.lastRunAt.map {
+                cal.component(.year, from: $0) == comps.year
+            } ?? false
+            return curDay == effectiveDay && withinWindow && !ranThisYear
+        }
+    }
+
+    /// Executes a single automation task on demand ("Chạy ngay") or on schedule, optionally drafting into a target Chat/Email account.
+    func runAutomationTask(
+        _ sch: DigestSchedule,
+        accounts: [ChatAccount],
+        watchedThreads: [WatchedThread],
+        pool: WebViewPool,
+        aiSettings: AISettings,
+        userGreetingName: String = ""
+    ) async -> DigestReport {
+        let scoped = sch.accountIDs.isEmpty ? accounts : accounts.filter { sch.accountIDs.contains($0.id) }
+        let report = await runDigest(
+            accounts: scoped,
+            watchedThreads: watchedThreads,
+            pool: pool,
+            aiSettings: aiSettings,
+            periodLabel: sch.name,
+            lookbackHours: sch.lookbackHours,
+            includeOnlyPinned: sch.includeOnlyPinned,
+            sweepLiveWebViews: true,
+            explicitAccounts: !sch.accountIDs.isEmpty,
+            workOnly: sch.workOnly,
+            includeMeetingsOverride: sch.includeMeetings,
+            includeAIChats: sch.includeAIChats,
+            customInstruction: sch.customPrompt,
+            userGreetingName: userGreetingName
+        )
+
+        if let targetID = sch.deliveryTargetAccountID,
+           let targetAcc = accounts.first(where: { $0.id == targetID }) {
+            let sess = pool.session(for: targetAcc)
+            sess.wakeIfNeeded()
+            let snippet = "[\(sch.name)]\n\(report.headline)\n\n\(report.executiveSummary)"
+            sess.insertQuickReply(snippet)
+        }
+
+        if sch.notifyWhenDone {
+            NotificationManager.shared.postBriefingNotification(
+                title: "GODA Automation — \(sch.name)",
+                body: report.headline
+            )
+        }
+        return report
+    }
+
     /// Checks whether any schedule is due now
     func checkDueSchedules(
         schedules: inout [DigestSchedule],
         accounts: [ChatAccount],
         watchedThreads: [WatchedThread],
         pool: WebViewPool,
-        aiSettings: AISettings
+        aiSettings: AISettings,
+        userGreetingName: String = ""
     ) async -> Bool {
         guard !isRunning else { return false }
         let now = Date()
-        let cal = Calendar.current
-        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: now)
         var updated = false
 
         for idx in schedules.indices {
             let sch = schedules[idx]
-            guard sch.enabled else { continue }
+            guard Self.isScheduleDue(sch, at: now) else { continue }
 
-            let isDue: Bool
-            switch sch.frequency {
-            case .dailyMorning, .dailyEvening:
-                let matchTime = (comps.hour == sch.hour && (comps.minute ?? 0) >= sch.minute && (comps.minute ?? 0) <= sch.minute + 10)
-                let ranToday = sch.lastRunAt.map { cal.isDate($0, inSameDayAs: now) } ?? false
-                isDue = matchTime && !ranToday
-            case .weeklyMonday:
-                // weekday 2 == Monday in Calendar.current
-                let isMonday = (comps.weekday == 2)
-                let matchTime = (comps.hour == sch.hour && (comps.minute ?? 0) >= sch.minute && (comps.minute ?? 0) <= sch.minute + 10)
-                let ranToday = sch.lastRunAt.map { cal.isDate($0, inSameDayAs: now) } ?? false
-                isDue = isMonday && matchTime && !ranToday
-            case .everyHours:
-                let hours = max(1, sch.intervalHours)
-                let elapsed = now.timeIntervalSince(sch.lastRunAt ?? .distantPast)
-                isDue = elapsed >= Double(hours * 3600)
-            }
-
-            if isDue {
-                schedules[idx].lastRunAt = now
-                updated = true
-                let scoped = sch.accountIDs.isEmpty ? accounts : accounts.filter { sch.accountIDs.contains($0.id) }
-                let report = await runDigest(
-                    accounts: scoped,
-                    watchedThreads: watchedThreads,
-                    pool: pool,
-                    aiSettings: aiSettings,
-                    periodLabel: sch.name,
-                    lookbackHours: sch.lookbackHours,
-                    includeOnlyPinned: sch.includeOnlyPinned,
-                    sweepLiveWebViews: true
-                )
-                if sch.notifyWhenDone {
-                    NotificationManager.shared.postBriefingNotification(
-                        title: "GODA Chat — \(sch.name)",
-                        body: report.headline
-                    )
-                }
-            }
+            schedules[idx].lastRunAt = now
+            updated = true
+            let report = await runAutomationTask(
+                sch,
+                accounts: accounts,
+                watchedThreads: watchedThreads,
+                pool: pool,
+                aiSettings: aiSettings,
+                userGreetingName: userGreetingName
+            )
+            schedules[idx].lastStatusSummary = "Hoàn tất (\(report.messageCount) tin): \(String(report.headline.prefix(80)))"
         }
         return updated
     }

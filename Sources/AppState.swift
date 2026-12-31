@@ -150,6 +150,35 @@ final class AppState: ObservableObject {
         followUps.filter { $0.status == .waiting }.count
     }
 
+    /// Personalized user greeting name resolved from Settings (Honorific + Display Name), Google profile, or macOS name.
+    var userGreetingName: String {
+        config.resolvedGreetingName(googleAccountName: GoogleSyncManager.shared.connectedName)
+    }
+
+    /// Sweeps all logged-in AI Assistant accounts (ChatGPT, Gemini, Claude, Perplexity, Copilot) to learn recent work topics.
+    func scanLoggedInAIChatAccounts() async -> (accountsScanned: Int, itemsCaptured: Int) {
+        let aiAccounts = config.accounts.filter { WorkIntelligenceEngine.isAIChatAccount($0) }
+        guard !aiAccounts.isEmpty else { return (0, 0) }
+        var total = 0
+        for acc in aiAccounts {
+            let sess = pool.session(for: acc)
+            let wasSleeping = sess.isSleeping
+            if wasSleeping {
+                sess.wakeIfNeeded()
+                try? await Task.sleep(nanoseconds: 2_400_000_000)
+            }
+            let msgs = await sess.extractCurrentMessages()
+            if !msgs.isEmpty {
+                DatabaseStore.shared.saveMessages(msgs)
+                total += msgs.count
+            }
+            if wasSleeping && !acc.alwaysAwake {
+                sess.sleep()
+            }
+        }
+        return (aiAccounts.count, total)
+    }
+
     func toggleFocusMode() {
         config.manualDoNotDisturb.toggle()
         saveConfig()
@@ -1024,12 +1053,14 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 var copy = self.config.schedules
+                let greetName = self.config.resolvedGreetingName(googleAccountName: GoogleSyncManager.shared.connectedName)
                 let changed = await self.digest.checkDueSchedules(
                     schedules: &copy,
                     accounts: self.config.accounts,
                     watchedThreads: self.config.watchedThreads,
                     pool: self.pool,
-                    aiSettings: self.config.aiSettings
+                    aiSettings: self.config.aiSettings,
+                    userGreetingName: greetName
                 )
                 if changed {
                     self.config.schedules = copy
@@ -1041,7 +1072,9 @@ final class AppState: ObservableObject {
 
         autoCaptureTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.config.aiSettings.autoCaptureOnScroll, let acc = self.activeAccount, acc.includeInDigest else { return }
+                guard let self, self.config.aiSettings.autoCaptureOnScroll, let acc = self.activeAccount else { return }
+                let isAI = WorkIntelligenceEngine.isAIChatAccount(acc)
+                guard (isAI && self.config.learnFromAIChatAccounts) || (!isAI && acc.includeInDigest) else { return }
                 let session = self.pool.session(for: acc)
                 let msgs = await session.extractCurrentMessages()
                 DatabaseStore.shared.saveMessages(msgs)

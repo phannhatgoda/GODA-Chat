@@ -267,7 +267,9 @@ enum AIEngine {
         periodLabel: String,
         settings: AISettings,
         allAccountsAllowCloud: Bool,
-        accountScopeLabel: String
+        accountScopeLabel: String,
+        customInstruction: String = "",
+        userGreetingName: String = ""
     ) async -> DigestReport {
         let cleaned = cleanAndDedupMessages(messages)
         let allLinks = Array(Set(cleaned.flatMap(\.links))).sorted().prefix(40).map { $0 }
@@ -294,7 +296,7 @@ enum AIEngine {
         }
 
         let transcript = buildTranscript(cleaned)
-        let systemPrompt = makeDigestSystemPrompt()
+        let systemPrompt = makeDigestSystemPrompt(customInstruction: customInstruction, userGreetingName: userGreetingName)
 
         var rawJSON: String?
         var engineUsed = "Offline Rule-Based (100% Local)"
@@ -2164,21 +2166,37 @@ enum AIEngine {
         return chunks.joined(separator: "\n\n")
     }
 
-    private static func makeDigestSystemPrompt() -> String {
+    private static func makeDigestSystemPrompt(customInstruction: String = "", userGreetingName: String = "") -> String {
         let today = ISO8601DateFormatter().string(from: Date()).prefix(10)
-        let memoryBlock = WorkIntelligenceEngine.buildMemoryContextPrompt(from: DatabaseStore.shared.loadWorkMemory())
+        let memoryBlock = WorkIntelligenceEngine.buildMemoryContextPrompt(
+            from: DatabaseStore.shared.loadWorkMemory(),
+            userGreetingName: userGreetingName
+        )
         let memorySection = memoryBlock.isEmpty ? "" : "\n\(memoryBlock)\n"
+        let addressee = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let greetRule = addressee.isEmpty
+            ? ""
+            : "\nXƯNG HÔ CÁ NHÂN HÓA: Phục vụ trực tiếp cho \(addressee) — gọi tên \"\(addressee)\" một cách tự nhiên, chuyên nghiệp (KHÔNG dùng từ 'người dùng').\n"
+        let customGoal = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customSection = customGoal.isEmpty
+            ? ""
+            : """
+
+            YÊU CẦU TỰ ĐỘNG HÓA TÙY CHỈNH TỪ \(addressee.isEmpty ? "CHỦ TÀI KHOẢN" : addressee.uppercased()) (ƯU TIÊN THỰC HIỆN ĐÚNG TRỌNG TÂM NÀY):
+            \(customGoal)
+            """
         return """
-        Bạn là trợ lý điều hành cao cấp (GODA AI) chuyên tóm tắt chat nhóm & email công việc tiếng Việt.
-        Hôm nay là \(today).\(memorySection)
+        Bạn là trợ lý điều hành cao cấp (GODA AI) chuyên phân tích dữ liệu công việc từ chat nhóm, email & biên bản cuộc họp tiếng Việt.
+        Hôm nay là \(today).\(greetRule)\(memorySection)\(customSection)
 
         QUY TẮC PHÂN TÍCH SÂU (QUAN TRỌNG):
-        1. **Phân biệt rõ vai trò người nhận Email/Tin nhắn:**
-           - Nếu có `[To: ...]` ghi trực tiếp tôi / hoặc nội dung yêu cầu rõ tôi làm gì → đưa vào `actionItems`.
+        1. **Chỉ phân tích công việc & phân biệt rõ vai trò người nhận Email/Tin nhắn:**
+           - BỎ QUA hoàn toàn tin cá nhân, gia đình, ăn uống, chúc mừng xã giao.
+           - Nếu có `[To: ...]` ghi trực tiếp hoặc yêu cầu rõ hành động → đưa vào `actionItems`.
            - Nếu chỉ `[Cc: ...]` / thông báo chung / gửi toàn công ty / kết quả kỳ thi chung / thư khen thưởng đã hoàn tất → **KHÔNG bịa thành action item** và **KHÔNG bịa rủi ro giả**! Thay vào đó ghi rõ `[CC / Để biết]` hoặc `[Thông báo hệ thống]` trong `threadSummaries`.
            - Với **Ticket đã `Approved` / `Finished` / `Closed`**: chỉ ghi nhận đã hoàn tất, **TUYỆT ĐỐI KHÔNG** bịa rủi ro kiểu "nếu không giám sát sẽ trễ".
-        2. **Liên thông đa nguồn (bao gồm cả biên bản `GODA MiT` nếu có):**
-           - Nếu thấy cùng chủ đề giữa cuộc họp `GODA MiT` và chat/email (Zalo, FPT Chat, Outlook…), hãy đối chiếu và đưa ra **tư vấn hành động thông minh** trong `executiveSummary` (vd: nhắc việc đã chốt trong họp nhưng chưa thấy gửi qua mail/chat).
+        2. **Liên thông đa nguồn (bao gồm cả biên bản `GODA MiT` & dữ liệu số liệu nếu có):**
+           - Nếu thấy cùng chủ đề giữa cuộc họp `GODA MiT` và chat/email (Zalo, FPT Chat, Outlook…), hãy đối chiếu và đưa ra **tư vấn hành động & số liệu thông minh** trong `executiveSummary`.
         3. KHÔNG copy nguyên văn tin nhắn thô vào `actionItems.title`. Viết ngắn gọn 6-16 chữ bắt đầu bằng động từ hành động dễ hiểu.
         4. `dueDate` CHỈ ghi khi có ngày thực tế hợp lệ dạng YYYY-MM-DD (không được suy diễn phân số như 82/82 hay 3/3 thành ngày!). Nếu không rõ thì ghi null.
         5. BỎ QUA mã CSS/HTML, chúc mừng sinh nhật, bản tin quảng cáo, tin trùng lặp.
@@ -2187,7 +2205,7 @@ enum AIEngine {
         Trả về DUY NHẤT JSON hợp lệ theo schema:
         {
           "headline": "1 câu tiêu đề tóm gọn tình hình quan trọng nhất",
-          "executiveSummary": "2-3 câu ngắn giúp đọc 15 giây nắm trọn việc cần làm",
+          "executiveSummary": "2-3 câu ngắn giúp đọc 15 giây nắm trọn việc cần làm & số liệu chính",
           "threadSummaries": [
             { "accountName": "Tên tài khoản", "threadTitle": "Tên nhóm/hộp thư", "tldr": "Tóm tắt 1-2 câu dễ hiểu", "keyPoints": ["ý chính 1"], "needsReply": true }
           ],

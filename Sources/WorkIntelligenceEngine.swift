@@ -66,6 +66,45 @@ struct DecisionCard: Identifiable, Codable, Equatable {
     var meetingID: UUID? = nil
 }
 
+struct DailyWorkSnapshot: Identifiable, Codable, Equatable {
+    var id: String { dayKey }
+    var dayKey: String // yyyy-MM-dd
+    var workMessagesCount: Int = 0
+    var personalFilteredCount: Int = 0
+    var urgentActionsCount: Int = 0
+    var meetingsCount: Int = 0
+    var aiChatQueriesCount: Int = 0
+    var peakWorkHour: Int = 9
+    var topTopic: String = ""
+}
+
+struct AIChatInsight: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var providerName: String // ChatGPT / Gemini / Claude / Perplexity
+    var topic: String
+    var detail: String
+    var category: String = "Công việc"
+    var count: Int = 1
+    var lastSeenAt: Date = Date()
+}
+
+struct FilteredPersonalThread: Identifiable, Equatable {
+    let id: String // threadKey
+    let accountName: String
+    let threadTitle: String
+    let messageCount: Int
+    let reason: String
+}
+
+struct WorkHabitInsights: Equatable {
+    let peakHourRange: String          // e.g. "09:00 – 11:00"
+    let peakWeekdayLabel: String       // e.g. "Thứ 4"
+    let workloadDeltaPercent: Int      // e.g. +24 or -12 vs yesterday/7d avg
+    let shiftHighlights: [String]      // Daily behavioral & workload change highlights
+    let smartRecommendations: [String] // Concrete habit-based assistant recommendations
+    let aiChatSummary: String
+}
+
 struct WorkMemoryProfile: Codable, Equatable {
     var userRoleSummary: String = ""
     var dailyExecutiveBrief: String = ""
@@ -77,11 +116,42 @@ struct WorkMemoryProfile: Codable, Equatable {
     var dismissedActionKeys: [String] = []
     var boostedThreads: [String: Int] = [:]
     var mutedThreads: [String: Int] = [:]
+    var personalThreadKeys: [String] = [] // User-confirmed Personal threads (excluded from Work analytics)
+    var workThreadKeys: [String] = []     // User-confirmed Work threads (always included in Work analytics)
+    var personalAccountIDs: [String] = [] // Optional account-level Personal exclusion
+    var dailySnapshots: [DailyWorkSnapshot] = []
+    var aiChatInsights: [AIChatInsight] = []
     var daysTracked: [String] = []
     var completedDateKey: String = ""
     var completedCountToday: Int = 0
     var lastLearnedAt: Date? = nil
     var totalLearnCycles: Int = 0
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userRoleSummary = (try? c.decode(String.self, forKey: .userRoleSummary)) ?? ""
+        dailyExecutiveBrief = (try? c.decode(String.self, forKey: .dailyExecutiveBrief)) ?? ""
+        projects = (try? c.decode([TrackedProject].self, forKey: .projects)) ?? []
+        keyPeople = (try? c.decode([KeyPersonMemory].self, forKey: .keyPeople)) ?? []
+        learnedRules = (try? c.decode([LearnedWorkRule].self, forKey: .learnedRules)) ?? []
+        decisionAdvice = (try? c.decode([DecisionCard].self, forKey: .decisionAdvice)) ?? []
+        completedActionKeys = (try? c.decode([String].self, forKey: .completedActionKeys)) ?? []
+        dismissedActionKeys = (try? c.decode([String].self, forKey: .dismissedActionKeys)) ?? []
+        boostedThreads = (try? c.decode([String: Int].self, forKey: .boostedThreads)) ?? [:]
+        mutedThreads = (try? c.decode([String: Int].self, forKey: .mutedThreads)) ?? [:]
+        personalThreadKeys = (try? c.decode([String].self, forKey: .personalThreadKeys)) ?? []
+        workThreadKeys = (try? c.decode([String].self, forKey: .workThreadKeys)) ?? []
+        personalAccountIDs = (try? c.decode([String].self, forKey: .personalAccountIDs)) ?? []
+        dailySnapshots = (try? c.decode([DailyWorkSnapshot].self, forKey: .dailySnapshots)) ?? []
+        aiChatInsights = (try? c.decode([AIChatInsight].self, forKey: .aiChatInsights)) ?? []
+        daysTracked = (try? c.decode([String].self, forKey: .daysTracked)) ?? []
+        completedDateKey = (try? c.decode(String.self, forKey: .completedDateKey)) ?? ""
+        completedCountToday = (try? c.decode(Int.self, forKey: .completedCountToday)) ?? 0
+        lastLearnedAt = try? c.decode(Date?.self, forKey: .lastLearnedAt)
+        totalLearnCycles = (try? c.decode(Int.self, forKey: .totalLearnCycles)) ?? 0
+    }
 }
 
 // MARK: - Dashboard Analytics Models
@@ -132,6 +202,10 @@ struct UnifiedActionCard: Identifiable, Equatable {
 struct DashboardAnalytics: Equatable {
     let generatedAt: Date
     let totalMessages7d: Int
+    let filteredPersonalCount7d: Int
+    let filteredPersonalThreads: [FilteredPersonalThread]
+    let aiChatMessages7d: Int
+    let aiChatInsights: [AIChatInsight]
     let messagesToday: Int
     let needsReplyCount: Int
     let openActionsCount: Int
@@ -148,6 +222,7 @@ struct DashboardAnalytics: Equatable {
     let decisions: [DecisionCard]
     let hotProjects: [TrackedProject]
     let topPeople: [KeyPersonMemory]
+    let habitInsights: WorkHabitInsights
     let executiveSummary: String
 }
 
@@ -184,13 +259,260 @@ enum WorkIntelligenceEngine {
         return max(5, min(100, dayScore + projectScore + peopleScore + ruleScore + roleScore + meetingScore))
     }
 
+    static func threadClassificationKey(accountName: String, threadTitle: String) -> String {
+        "\(DatabaseStore.normalizeForSearch(accountName))::\(DatabaseStore.normalizeForSearch(threadTitle))"
+    }
+
+    /// Identifies whether an account or captured message originates from a logged-in AI Assistant (ChatGPT, Gemini, Claude, Perplexity, Copilot).
+    static func isAIChatAccount(_ account: ChatAccount) -> Bool {
+        if account.category == .ai { return true }
+        let hay = "\(account.serviceID) \(account.name) \(account.urlString)".lowercased()
+        return hay.contains("chatgpt") || hay.contains("openai.com") || hay.contains("gemini.google")
+            || hay.contains("claude.ai") || hay.contains("perplexity") || hay.contains("copilot.microsoft")
+    }
+
+    static func isAIChatMessage(_ msg: CapturedMessage, accountsByID: [UUID: ChatAccount]) -> Bool {
+        if let acc = accountsByID[msg.accountID], isAIChatAccount(acc) { return true }
+        let hay = "\(msg.accountName) \(msg.threadTitle)".lowercased()
+        return hay.contains("chatgpt") || hay.contains("gemini") || hay.contains("claude")
+            || hay.contains("perplexity") || hay.contains("copilot")
+    }
+
+    /// Classifies a message/thread strictly into **Work** vs **Personal** using user overrides, account category,
+    /// thread/sender signals and Vietnamese/English business vs personal-life semantics.
+    static func classifyWorkVsPersonal(
+        message: CapturedMessage,
+        account: ChatAccount?,
+        memory: WorkMemoryProfile
+    ) -> (isWork: Bool, confidence: Int, reason: String) {
+        let tKey = threadClassificationKey(accountName: message.accountName, threadTitle: message.threadTitle)
+        let normThread = DatabaseStore.normalizeForSearch(message.threadTitle)
+
+        // 1) Explicit user overrides always win (100% accuracy!)
+        if memory.personalThreadKeys.contains(tKey) || memory.personalThreadKeys.contains(normThread) {
+            return (false, 100, "Bạn đã đánh dấu là Cá nhân")
+        }
+        if memory.workThreadKeys.contains(tKey) || memory.workThreadKeys.contains(normThread) {
+            return (true, 100, "Bạn đã đánh dấu là Công việc")
+        }
+        if memory.personalAccountIDs.contains(message.accountID.uuidString) {
+            return (false, 95, "Tài khoản đặt là Cá nhân")
+        }
+
+        let accNameLow = (account?.name ?? message.accountName).lowercased()
+        let threadLow = message.threadTitle.lowercased()
+        let senderLow = message.sender.lowercased()
+        let contentLow = message.content.lowercased()
+        let combined = "\(threadLow) \(senderLow) \(contentLow)"
+
+        var workScore = 0
+        var personalScore = 0
+        var workHit = ""
+        var personalHit = ""
+
+        // 2) Account category baseline
+        if let acc = account {
+            switch acc.category {
+            case .work, .sales:
+                workScore += 55
+                workHit = "Kênh công việc (\(acc.name))"
+            case .ai:
+                workScore += 20
+            case .messaging, .custom:
+                if accNameLow.contains("fpt") || accNameLow.contains("agency") || accNameLow.contains("công việc") || accNameLow.contains("work") || accNameLow.contains("goda") || accNameLow.contains("oa") {
+                    workScore += 35
+                    workHit = "Tài khoản công việc"
+                } else if accNameLow.contains("cá nhân") || accNameLow.contains("personal") || acc.adapter == .messenger {
+                    personalScore += 18
+                }
+            }
+        } else if accNameLow.contains("fpt") || accNameLow.contains("outlook") || accNameLow.contains("slack") || accNameLow.contains("teams") || accNameLow.contains("goda mit") {
+            workScore += 55
+            workHit = "Kênh công việc"
+        }
+
+        // 3) Strong business/work semantic markers
+        let strongWorkTerms: [(String, Int)] = [
+            ("báo cáo", 28), ("kpi", 32), ("doanh thu", 30), ("hợp đồng", 30), ("báo giá", 30),
+            ("khách hàng", 26), ("dự án", 26), ("deadline", 28), ("phê duyệt", 28), ("duyệt", 20),
+            ("ngân sách", 28), ("tạm ứng", 28), ("thanh toán", 24), ("hóa đơn", 24), ("kế hoạch", 22),
+            ("chiến dịch", 26), ("biên bản", 30), ("lịch họp", 28), ("cuộc họp", 26), ("họp ", 20),
+            ("slide", 22), ("ticket", 28), ("phân quyền", 28), ("nhân sự", 26), ("tuyển dụng", 26),
+            ("chi nhánh", 26), ("phòng ban", 26), ("khối kinh doanh", 32), ("kỹ thuật viên", 26),
+            ("năng suất", 26), ("công tác", 24), ("quy trình", 24), ("chỉ tiêu", 26), ("doanh số", 28),
+            ("cskh", 28), ("bàn giao", 26), ("nghiệm thu", 28), ("đơn hàng", 22), ("tồn kho", 24),
+            ("proposal", 26), ("brief", 24), ("invoice", 26), ("sprint", 26), ("release", 22),
+            ("deploy", 24), ("roadmap", 26), ("meeting", 24), ("webex", 26), ("teams", 20),
+            ("goda", 26), ("fpt", 24), ("ftel", 26), ("yep", 24), ("ecom", 24), ("marketing", 22),
+            ("đối tác", 24), ("nhà cung cấp", 26), ("lương thưởng", 26), ("đào tạo", 22), ("tư vấn", 18)
+        ]
+        for (term, pts) in strongWorkTerms where combined.contains(term) {
+            workScore += pts
+            if workHit.isEmpty { workHit = "Từ khóa công việc: \(term.trimmingCharacters(in: .whitespaces))" }
+        }
+
+        // 4) Strong personal / family / social / casual markers
+        let strongPersonalThreadTerms: [(String, Int, String)] = [
+            ("gia đình", 60, "Nhóm gia đình"), ("nhà mình", 55, "Nhóm gia đình"), ("họ hàng", 60, "Nhóm gia đình"),
+            ("vợ yêu", 65, "Người thân"), ("chồng yêu", 65, "Người thân"), ("bà xã", 65, "Người thân"), ("ông xã", 65, "Người thân"),
+            ("mẹ ", 48, "Người thân"), ("mẹ yêu", 60, "Người thân"), ("ba ", 44, "Người thân"), ("bố ", 44, "Người thân"),
+            ("con gái", 50, "Gia đình"), ("con trai", 50, "Gia đình"), ("hội bạn", 52, "Bạn bè cá nhân"),
+            ("cấp 3", 55, "Bạn học cũ"), ("đại học", 35, "Bạn học"), ("đi nhậu", 55, "Sinh hoạt cá nhân"),
+            ("bóng đá", 42, "Thể thao cá nhân"), ("pickleball", 42, "Thể thao cá nhân"), ("cầu lông", 42, "Thể thao cá nhân"),
+            ("chạy bộ", 40, "Thể thao cá nhân"), ("du lịch", 36, "Du lịch cá nhân"), ("phụ huynh", 55, "Trường học/Phụ huynh"),
+            ("lớp con", 55, "Trường học/Phụ huynh"), ("chung cư", 48, "Cư dân/Nhà ở"), ("cư dân", 48, "Cư dân/Nhà ở")
+        ]
+        for (term, pts, reason) in strongPersonalThreadTerms where threadLow.contains(term) || senderLow.contains(term) {
+            personalScore += pts
+            if personalHit.isEmpty { personalHit = reason }
+        }
+
+        let casualContentTerms: [(String, Int, String)] = [
+            ("ăn cơm chưa", 48, "Trò chuyện cá nhân"), ("về chưa", 42, "Trò chuyện cá nhân"),
+            ("ngủ ngon", 48, "Trò chuyện cá nhân"), ("đi chợ", 48, "Sinh hoạt cá nhân"),
+            ("mua đồ ăn", 45, "Sinh hoạt cá nhân"), ("trà sữa", 38, "Ăn uống cá nhân"),
+            ("đi nhậu", 48, "Tụ tập cá nhân"), ("sinh nhật", 35, "Sự kiện cá nhân"),
+            ("đám cưới", 42, "Sự kiện cá nhân"), ("thiệp mời", 40, "Sự kiện cá nhân"),
+            ("grabfood", 45, "Đặt đồ cá nhân"), ("shopeefood", 45, "Đặt đồ cá nhân"),
+            ("tiền điện", 40, "Hóa đơn gia đình"), ("tiền nước", 40, "Hóa đơn gia đình"),
+            ("đón con", 55, "Gia đình"), ("học phí", 45, "Gia đình"),
+            ("chúc mừng năm mới", 32, "Lời chúc"), ("yêu quá", 45, "Tình cảm cá nhân"),
+            ("nhớ anh", 52, "Tình cảm cá nhân"), ("nhớ em", 52, "Tình cảm cá nhân"),
+            ("cuối tuần đi chơi", 48, "Giải trí cá nhân"), ("xem phim", 38, "Giải trí cá nhân")
+        ]
+        for (term, pts, reason) in casualContentTerms where contentLow.contains(term) {
+            personalScore += pts
+            if personalHit.isEmpty { personalHit = reason }
+        }
+
+        // Pure short chitchat on non-work messaging apps with 0 work terms
+        let trimmedLen = contentLow.trimmingCharacters(in: .whitespacesAndNewlines).count
+        if workScore == 0 && (account?.category == .messaging || accNameLow.contains("messenger")) {
+            let pureChitChat = ["ok", "oke", "okay", "haha", "hihi", "hehe", "uh", "ừ", "dạ", "vâng", "được", "👍", "❤️", "😂"]
+            if trimmedLen <= 14 || pureChitChat.contains(contentLow.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                personalScore += 24
+                if personalHit.isEmpty { personalHit = "Tin trò chuyện ngắn không chứa ngữ cảnh công việc" }
+            }
+        }
+
+        if personalScore > workScore && personalScore >= 24 {
+            let conf = min(98, 55 + (personalScore - workScore))
+            return (false, conf, personalHit.isEmpty ? "Nội dung cá nhân" : personalHit)
+        }
+        let conf = min(98, 55 + max(0, workScore - personalScore))
+        return (true, conf, workHit.isEmpty ? "Ngữ cảnh công việc" : workHit)
+    }
+
+    static func markThreadAsPersonal(accountName: String, threadTitle: String, in memory: inout WorkMemoryProfile) {
+        let key = threadClassificationKey(accountName: accountName, threadTitle: threadTitle)
+        memory.workThreadKeys.removeAll { $0 == key }
+        if !memory.personalThreadKeys.contains(key) {
+            memory.personalThreadKeys.append(key)
+        }
+    }
+
+    static func markThreadAsWork(accountName: String, threadTitle: String, in memory: inout WorkMemoryProfile) {
+        let key = threadClassificationKey(accountName: accountName, threadTitle: threadTitle)
+        memory.personalThreadKeys.removeAll { $0 == key }
+        if !memory.workThreadKeys.contains(key) {
+            memory.workThreadKeys.append(key)
+        }
+    }
+
+    /// Distills work-relevant insights & active research themes from logged-in ChatGPT / Gemini / Claude / Perplexity sessions.
+    static func extractAIChatInsights(
+        from aiMessages: [CapturedMessage],
+        existing: [AIChatInsight]
+    ) -> [AIChatInsight] {
+        var byKey: [String: AIChatInsight] = Dictionary(uniqueKeysWithValues: existing.map {
+            (DatabaseStore.normalizeForSearch("\($0.providerName)::\($0.topic)"), $0)
+        })
+
+        for msg in aiMessages where msg.isMe || msg.content.hasPrefix("[Chủ đề ") {
+            let raw = msg.content
+                .replacingOccurrences(of: "[Chủ đề ChatGPT gần đây]", with: "")
+                .replacingOccurrences(of: "[Chủ đề Gemini gần đây]", with: "")
+                .replacingOccurrences(of: "[Chủ đề Claude gần đây]", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard raw.count >= 6 else { continue }
+
+            // Skip purely personal/casual AI prompts (recipes, horoscopes, lyrics, love poems)
+            let low = raw.lowercased()
+            let personalAI = ["tử vi", "bói toán", "nấu ăn", "công thức nấu", "bài hát", "lời bài hát", "du lịch tự túc", "tỏ tình", "chúc sinh nhật"]
+            if personalAI.contains(where: { low.contains($0) }) { continue }
+
+            let provider: String = {
+                let a = msg.accountName.lowercased()
+                if a.contains("chatgpt") || msg.content.contains("ChatGPT") { return "ChatGPT" }
+                if a.contains("gemini") || msg.content.contains("Gemini") { return "Gemini" }
+                if a.contains("claude") || msg.content.contains("Claude") { return "Claude" }
+                if a.contains("perplexity") { return "Perplexity" }
+                return msg.accountName
+            }()
+
+            let topic: String
+            if !msg.threadTitle.isEmpty && !["chatgpt", "google gemini", "gemini", "claude ai", "claude"].contains(msg.threadTitle.lowercased()) && !msg.content.hasPrefix("[Chủ đề ") {
+                topic = String(msg.threadTitle.prefix(72))
+            } else {
+                topic = String(raw.prefix(72))
+            }
+            let detail = raw.count > 140 ? String(raw.prefix(137)) + "…" : raw
+            let cat: String = {
+                if low.contains("code") || low.contains("swift") || low.contains("api") || low.contains("agent") || low.contains("automation") || low.contains("tự động") {
+                    return "Công nghệ & AI"
+                }
+                if low.contains("kpi") || low.contains("doanh thu") || low.contains("kinh doanh") || low.contains("báo cáo") || low.contains("chiến lược") || low.contains("ngân sách") {
+                    return "Kinh doanh & Chiến lược"
+                }
+                if low.contains("marketing") || low.contains("content") || low.contains("meta") || low.contains("slide") || low.contains("kịch bản") {
+                    return "Marketing & Nội dung"
+                }
+                if low.contains("nhân sự") || low.contains("lương") || low.contains("đào tạo") || low.contains("quy trình") {
+                    return "Vận hành & Nhân sự"
+                }
+                return "Nghiên cứu công việc"
+            }()
+
+            let key = DatabaseStore.normalizeForSearch("\(provider)::\(topic)")
+            if var cur = byKey[key] {
+                cur.count += 1
+                if msg.capturedAt > cur.lastSeenAt {
+                    cur.lastSeenAt = msg.capturedAt
+                    cur.detail = detail
+                }
+                byKey[key] = cur
+            } else {
+                byKey[key] = AIChatInsight(
+                    providerName: provider,
+                    topic: topic,
+                    detail: detail,
+                    category: cat,
+                    count: 1,
+                    lastSeenAt: msg.capturedAt
+                )
+            }
+        }
+
+        return byKey.values
+            .sorted { lhs, rhs in
+                if lhs.lastSeenAt != rhs.lastSeenAt { return lhs.lastSeenAt > rhs.lastSeenAt }
+                return lhs.count > rhs.count
+            }
+            .prefix(14)
+            .map { $0 }
+    }
+
     /// Compact context block injected into GODA AI Digest, GODA MiT Minutes & Ask GODA RAG
     /// so EVERY AI call gets measurably sharper as days pass!
-    static func buildMemoryContextPrompt(from memory: WorkMemoryProfile) -> String {
+    static func buildMemoryContextPrompt(from memory: WorkMemoryProfile, userGreetingName: String = "") -> String {
         var parts: [String] = []
+        let cleanName = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanName.isEmpty {
+            parts.append("- Tên / danh xưng người dùng (hãy gọi trực tiếp bằng tên này, KHÔNG dùng từ chung chung 'người dùng'): \(cleanName)")
+        }
         let role = memory.userRoleSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         if !role.isEmpty {
-            parts.append("- Vai trò & trọng tâm người dùng: \(role)")
+            parts.append("- Vai trò & trọng tâm công việc: \(role)")
         }
         let activeProjects = memory.projects.filter { $0.status != .done }.prefix(8)
         if !activeProjects.isEmpty {
@@ -205,14 +527,19 @@ enum WorkIntelligenceEngine {
             let pStr = people.map { "\($0.name) (\($0.roleHint))" }.joined(separator: ", ")
             parts.append("- Nhân sự / đối tác thường liên hệ: \(pStr)")
         }
+        let aiTopics = memory.aiChatInsights.prefix(6)
+        if !aiTopics.isEmpty {
+            let aiStr = aiTopics.map { "[\($0.providerName) • \($0.category)] \($0.topic)" }.joined(separator: "; ")
+            parts.append("- Chủ đề công việc gần đây thường trao đổi trên ChatGPT/Gemini/Claude: \(aiStr)")
+        }
         let rules = memory.learnedRules.prefix(10)
         if !rules.isEmpty {
             let rStr = rules.map { "[\($0.kind.rawValue)] \($0.text)" }.joined(separator: "; ")
-            parts.append("- Quy tắc ưu tiên người dùng đã dạy: \(rStr)")
+            parts.append("- Quy tắc ưu tiên đã dạy: \(rStr)")
         }
         let muted = memory.mutedThreads.filter { $0.value >= 2 }.keys.sorted().prefix(6)
         if !muted.isEmpty {
-            parts.append("- Nhóm/chủ đề người dùng thường bỏ qua (xếp FYI): \(muted.joined(separator: ", "))")
+            parts.append("- Nhóm/chủ đề thường bỏ qua (xếp FYI): \(muted.joined(separator: ", "))")
         }
         let boosted = memory.boostedThreads.filter { $0.value >= 1 }.keys.sorted().prefix(6)
         if !boosted.isEmpty {
@@ -226,6 +553,7 @@ enum WorkIntelligenceEngine {
     }
 
     /// Deterministic local executive analytics engine: runs in <15ms on startup with ZERO API latency.
+    /// Separates Work vs Personal messages AND distills ChatGPT/Gemini/Claude knowledge streams automatically!
     static func computeDashboardAnalytics(
         messages: [CapturedMessage],
         meetings: [MeetingRecord],
@@ -233,15 +561,54 @@ enum WorkIntelligenceEngine {
         followUps: [FollowUpItem],
         accounts: [ChatAccount],
         memory: WorkMemoryProfile,
+        workOnly: Bool = true,
+        includeAIChatsLearning: Bool = true,
+        userGreetingName: String = "",
         now: Date = Date()
     ) -> DashboardAnalytics {
         let cal = Calendar(identifier: .gregorian)
         let todayStart = cal.startOfDay(for: now)
+        let yesterdayStart = cal.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart.addingTimeInterval(-86_400)
         let sevenDaysAgo = cal.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-6 * 86_400)
         let todayKey = isoDayKey(for: now)
+        let accountsByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
 
-        let recentMessages = messages.filter { $0.capturedAt >= sevenDaysAgo }
-        let todayMessages = messages.filter { $0.capturedAt >= todayStart }
+        // Partition messages into: (A) AI Assistant Chats, (B) Work Messages, (C) Personal Messages
+        var aiChatMessagesAll: [CapturedMessage] = []
+        var workMessagesAll: [CapturedMessage] = []
+        var filteredPersonal7dCount = 0
+        var filteredPersonalMap: [String: (acc: String, title: String, count: Int, reason: String)] = [:]
+
+        for m in messages {
+            if isAIChatMessage(m, accountsByID: accountsByID) {
+                aiChatMessagesAll.append(m)
+                continue
+            }
+            let cls = classifyWorkVsPersonal(message: m, account: accountsByID[m.accountID], memory: memory)
+            if workOnly && !cls.isWork {
+                if m.capturedAt >= sevenDaysAgo {
+                    filteredPersonal7dCount += 1
+                    let tKey = threadClassificationKey(accountName: m.accountName, threadTitle: m.threadTitle)
+                    var cur = filteredPersonalMap[tKey] ?? (m.accountName, m.threadTitle, 0, cls.reason)
+                    cur.count += 1
+                    filteredPersonalMap[tKey] = cur
+                }
+            } else {
+                workMessagesAll.append(m)
+            }
+        }
+
+        let filteredPersonalThreads = filteredPersonalMap
+            .map { FilteredPersonalThread(id: $0.key, accountName: $0.value.acc, threadTitle: $0.value.title, messageCount: $0.value.count, reason: $0.value.reason) }
+            .sorted { $0.messageCount > $1.messageCount }
+
+        let recentMessages = workMessagesAll.filter { $0.capturedAt >= sevenDaysAgo }
+        let todayMessages = workMessagesAll.filter { $0.capturedAt >= todayStart }
+        let yesterdayMessages = workMessagesAll.filter { $0.capturedAt >= yesterdayStart && $0.capturedAt < todayStart }
+        let recentAIMessages = includeAIChatsLearning ? aiChatMessagesAll.filter { $0.capturedAt >= sevenDaysAgo } : []
+        let distilledAIInsights = includeAIChatsLearning
+            ? extractAIChatInsights(from: recentAIMessages, existing: memory.aiChatInsights)
+            : []
         let recentMeetings = meetings.filter { $0.meetingDate >= sevenDaysAgo }
 
         let completedSet = Set(memory.completedActionKeys)
@@ -562,20 +929,102 @@ enum WorkIntelligenceEngine {
             meetingCount: meetings.count
         )
 
-        // 7) Executive Daily Headline
+        // 7) Daily Deep-Learning Habit & Shift Insights
+        var hourHistogram: [Int: Int] = [:]
+        var weekdayHistogram: [Int: Int] = [:]
+        for m in recentMessages {
+            let hr = cal.component(.hour, from: m.capturedAt)
+            let wd = cal.component(.weekday, from: m.capturedAt)
+            hourHistogram[hr, default: 0] += 1
+            weekdayHistogram[wd, default: 0] += 1
+        }
+        let peakHour = hourHistogram.max(by: { $0.value < $1.value })?.key ?? 9
+        let peakEnd = min(23, peakHour + 2)
+        let peakHourRange = String(format: "%02d:00 – %02d:00", peakHour, peakEnd)
+        let weekdayNames = [1: "Chủ nhật", 2: "Thứ 2", 3: "Thứ 3", 4: "Thứ 4", 5: "Thứ 5", 6: "Thứ 6", 7: "Thứ 7"]
+        let peakWD = weekdayHistogram.max(by: { $0.value < $1.value })?.key ?? cal.component(.weekday, from: now)
+        let peakWeekdayLabel = weekdayNames[peakWD] ?? "Thứ 4"
+
+        let baselineDaily = max(1, yesterdayMessages.count > 0 ? yesterdayMessages.count : (recentMessages.count / 7))
+        let workloadDeltaPercent = todayMessages.isEmpty && recentMessages.isEmpty
+            ? 0
+            : Int(round(Double(todayMessages.count - baselineDaily) / Double(baselineDaily) * 100.0))
+
+        let greetPrefix = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Bạn"
+            : userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var shiftHighlights: [String] = []
+        if workloadDeltaPercent >= 20 {
+            shiftHighlights.append("Khối lượng tin công việc hôm nay tăng +\(workloadDeltaPercent)% so với nhịp thường ngày — cần tập trung xử lý \(urgentCount) đầu việc ưu tiên cao trước.")
+        } else if workloadDeltaPercent <= -20 && !recentMessages.isEmpty {
+            shiftHighlights.append("Nhịp tin công việc hôm nay nhẹ hơn \(abs(workloadDeltaPercent))% — khung giờ lý tưởng để chốt các đầu việc sâu hoặc rà soát kế hoạch.")
+        } else if !recentMessages.isEmpty {
+            shiftHighlights.append("Nhịp công việc ổn định, tập trung cao nhất vào khung \(peakHourRange) (ngày bận nhất tuần: \(peakWeekdayLabel)).")
+        }
+        if filteredPersonal7dCount > 0 {
+            shiftHighlights.append("Bộ lọc Work-Only đã tự động tách \(filteredPersonal7dCount) tin nhắn cá nhân (\(filteredPersonalThreads.count) luồng) để chỉ số & biểu đồ phản ánh đúng 100% công việc.")
+        }
+        if let busiest = channelStats.first {
+            shiftHighlights.append("Kênh công việc chiếm tỷ trọng lớn nhất 7 ngày qua là \(busiest.accountName) (\(Int(round(busiest.sharePercent)))% • \(busiest.needsReplyCount) tin cần phản hồi).")
+        }
+        if !distilledAIInsights.isEmpty {
+            let providers = Array(Set(distilledAIInsights.map(\.providerName))).sorted().joined(separator: ", ")
+            let topCats = Array(Set(distilledAIInsights.prefix(5).map(\.category))).prefix(2).joined(separator: " & ")
+            shiftHighlights.append("Đã học từ \(providers): \(greetPrefix) đang tập trung nghiên cứu mạnh về \(topCats).")
+        }
+
+        var smartRecs: [String] = []
+        if latestReplyByThread.count >= 3 {
+            smartRecs.append("Nên dành 15 phút xử lý gọn \(latestReplyByThread.count) luồng đang chờ phản hồi trước khung cao điểm \(peakHourRange).")
+        }
+        if overdueFollowUpsCount > 0 {
+            smartRecs.append("Có \(overdueFollowUpsCount) lời nhắc việc đã quá hạn — ưu tiên mở nguồn kiểm tra & chốt tiến độ ngay.")
+        }
+        if recentMeetings.count > 0 && sortedActions.contains(where: { $0.source == .meeting }) {
+            let mitCount = sortedActions.filter { $0.source == .meeting }.count
+            smartRecs.append("Còn \(mitCount) đầu việc rút từ biên bản họp GODA MiT chưa đóng — bấm 'Xong' hoặc 'Nhắc 4h' ngay trên thẻ.")
+        }
+        if distilledAIInsights.isEmpty {
+            smartRecs.append("Đăng nhập ChatGPT / Gemini / Claude trong thanh bên để GODA AI hiểu thêm các chủ đề \(greetPrefix) đang nghiên cứu mỗi ngày.")
+        }
+
+        let aiChatSummary: String
+        if distilledAIInsights.isEmpty {
+            aiChatSummary = "Chưa có dữ liệu trao đổi công việc từ ChatGPT / Gemini / Claude. Mở tab trợ lý AI đã đăng nhập trong app rồi bấm 'Quét tri thức AI'."
+        } else {
+            let topTopic = distilledAIInsights.first?.topic ?? ""
+            aiChatSummary = "Đã tổng hợp \(distilledAIInsights.count) chủ đề công việc từ trợ lý AI đã đăng nhập — nổi bật gần nhất: \"\(topTopic)\"."
+        }
+
+        let habitInsights = WorkHabitInsights(
+            peakHourRange: peakHourRange,
+            peakWeekdayLabel: peakWeekdayLabel,
+            workloadDeltaPercent: workloadDeltaPercent,
+            shiftHighlights: shiftHighlights,
+            smartRecommendations: smartRecs,
+            aiChatSummary: aiChatSummary
+        )
+
+        // 8) Executive Daily Headline (personalized with user's configured name!)
         let execHeadline: String
         if !memory.dailyExecutiveBrief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             execHeadline = memory.dailyExecutiveBrief
         } else if sortedActions.isEmpty {
-            execHeadline = "Nhịp công việc đang gọn gàng! Bấm 'AI Học sâu & Phân tích' để GODA AI tổng hợp ngữ cảnh mới từ các kênh chat, email và biên bản họp."
+            execHeadline = "Nhịp công việc của \(greetPrefix) đang rất gọn gàng! Bấm 'AI Học sâu & Phân tích' để GODA AI cập nhật bối cảnh mới nhất từ kênh làm việc, họp GODA MiT và ChatGPT/Gemini."
         } else {
             let topTask = sortedActions.first?.title ?? ""
-            execHeadline = "Hôm nay có \(sortedActions.count) việc cần để ý (\(urgentCount) việc ưu tiên cao, \(latestReplyByThread.count) luồng chờ bạn trả lời). Ưu tiên số 1: \(topTask)"
+            let filterNote = filteredPersonal7dCount > 0 ? " (đã lọc bỏ \(filteredPersonal7dCount) tin cá nhân)" : ""
+            execHeadline = "Hôm nay \(greetPrefix) có \(sortedActions.count) việc công việc cần lưu ý\(filterNote): \(urgentCount) việc ưu tiên cao, \(latestReplyByThread.count) luồng chờ phản hồi. Ưu tiên số 1: \(topTask)"
         }
 
         return DashboardAnalytics(
             generatedAt: now,
             totalMessages7d: recentMessages.count,
+            filteredPersonalCount7d: filteredPersonal7dCount,
+            filteredPersonalThreads: filteredPersonalThreads,
+            aiChatMessages7d: recentAIMessages.count,
+            aiChatInsights: distilledAIInsights,
             messagesToday: todayMessages.count,
             needsReplyCount: latestReplyByThread.count,
             openActionsCount: sortedActions.count,
@@ -592,8 +1041,45 @@ enum WorkIntelligenceEngine {
             decisions: Array(decisions.prefix(6)),
             hotProjects: Array(hotProjects.prefix(8)),
             topPeople: Array(topPeople.prefix(8)),
+            habitInsights: habitInsights,
             executiveSummary: execHeadline
         )
+    }
+
+    /// Records today's daily snapshot into `WorkMemoryProfile.dailySnapshots` so multi-day trends & habit shifts compound over time.
+    static func recordDailySnapshot(
+        analytics: DashboardAnalytics,
+        in memory: inout WorkMemoryProfile,
+        now: Date = Date()
+    ) {
+        let dayKey = isoDayKey(for: now)
+        if !memory.daysTracked.contains(dayKey) {
+            memory.daysTracked.append(dayKey)
+            memory.daysTracked.sort()
+        }
+        let peakHour = Int(analytics.habitInsights.peakHourRange.prefix(2)) ?? 9
+        let snap = DailyWorkSnapshot(
+            dayKey: dayKey,
+            workMessagesCount: analytics.messagesToday,
+            personalFilteredCount: analytics.filteredPersonalCount7d,
+            urgentActionsCount: analytics.urgentActionsCount,
+            meetingsCount: analytics.meetings7dCount,
+            aiChatQueriesCount: analytics.aiChatMessages7d,
+            peakWorkHour: peakHour,
+            topTopic: analytics.hotProjects.first?.name ?? analytics.aiChatInsights.first?.topic ?? ""
+        )
+        if let idx = memory.dailySnapshots.firstIndex(where: { $0.dayKey == dayKey }) {
+            memory.dailySnapshots[idx] = snap
+        } else {
+            memory.dailySnapshots.append(snap)
+            memory.dailySnapshots.sort { $0.dayKey < $1.dayKey }
+            if memory.dailySnapshots.count > 60 {
+                memory.dailySnapshots.removeFirst(memory.dailySnapshots.count - 60)
+            }
+        }
+        if !analytics.aiChatInsights.isEmpty {
+            memory.aiChatInsights = analytics.aiChatInsights
+        }
     }
 
     // MARK: - Behavioral Feedback Learning Loop (1-click Done / Dismiss / Boost)
@@ -685,21 +1171,38 @@ enum WorkIntelligenceEngine {
         messages: [CapturedMessage],
         meetings: [MeetingRecord],
         reports: [DigestReport],
+        accounts: [ChatAccount] = [],
         settings: AISettings,
-        allowCloud: Bool
+        allowCloud: Bool,
+        workOnly: Bool = true,
+        includeAIChatsLearning: Bool = true,
+        userGreetingName: String = ""
     ) async -> (updated: WorkMemoryProfile, engineUsed: String) {
         var mem = currentMemory
         let todayKey = isoDayKey(for: Date())
         if !mem.daysTracked.contains(todayKey) {
             mem.daysTracked.append(todayKey)
         }
+        let accountsByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+
+        var workMsgs: [CapturedMessage] = []
+        var aiMsgs: [CapturedMessage] = []
         for m in messages {
             let k = isoDayKey(for: m.capturedAt)
             if !mem.daysTracked.contains(k) { mem.daysTracked.append(k) }
+            if isAIChatMessage(m, accountsByID: accountsByID) {
+                aiMsgs.append(m)
+            } else if !workOnly || classifyWorkVsPersonal(message: m, account: accountsByID[m.accountID], memory: mem).isWork {
+                workMsgs.append(m)
+            }
         }
         mem.daysTracked.sort()
 
-        let recentMsgs = messages.suffix(120)
+        if includeAIChatsLearning && !aiMsgs.isEmpty {
+            mem.aiChatInsights = extractAIChatInsights(from: aiMsgs, existing: mem.aiChatInsights)
+        }
+
+        let recentMsgs = workMsgs.suffix(120)
         let recentMtgs = meetings.prefix(6)
 
         var corpusLines: [String] = []
@@ -707,6 +1210,11 @@ enum WorkIntelligenceEngine {
         fmt.dateFormat = "dd/MM HH:mm"
         for m in recentMsgs {
             corpusLines.append("[\(fmt.string(from: m.capturedAt))][\(m.accountName) / \(m.threadTitle)] \(m.isMe ? "Tôi" : m.sender): \(String(m.content.prefix(240)))")
+        }
+        if includeAIChatsLearning {
+            for aiM in aiMsgs.suffix(35) {
+                corpusLines.append("[TRỢ LÝ AI \(aiM.accountName) • \(aiM.threadTitle)] \(aiM.isMe ? "Câu hỏi của tôi" : "Gợi ý AI"): \(String(aiM.content.prefix(220)))")
+            }
         }
         for mtg in recentMtgs {
             let snippet = mtg.minutesMarkdown.isEmpty ? String(mtg.transcript.prefix(700)) : String(mtg.minutesMarkdown.prefix(900))
@@ -722,23 +1230,28 @@ enum WorkIntelligenceEngine {
             return (mem, "Local (chưa có dữ liệu mới)")
         }
 
-        let existingContext = buildMemoryContextPrompt(from: mem)
+        let addressee = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "bạn"
+            : userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingContext = buildMemoryContextPrompt(from: mem, userGreetingName: userGreetingName)
         let systemPrompt = """
-        Bạn là Trợ lý Điều hành Công việc AI (Chief of Staff) của GODA Chat.
+        Bạn là Trợ lý Điều hành Công việc AI (Chief of Staff) của GODA Chat, phục vụ trực tiếp cho \(addressee).
         Ngày hôm nay: \(todayKey).
-        Nhiệm vụ: đọc dữ liệu chat, email & biên bản họp gần đây kết hợp với Trí nhớ công việc trước đó để:
-        1) Hiểu sâu vai trò, lĩnh vực và ưu tiên công việc của người dùng.
-        2) Tóm tắt ngắn gọn tình hình & trọng tâm cần tập trung HÔM NAY (2-3 câu súc tích, thực chiến).
+        QUY TẮC XƯNG HÔ: Luôn gọi trực tiếp là "\(addressee)" trong nhận định và gợi ý — TUYỆT ĐỐI KHÔNG dùng cụm từ xa cách "người dùng".
+        QUY TẮC PHẠM VI: Chỉ phân tích DỮ LIỆU CÔNG VIỆC (bỏ qua hoàn toàn chuyện đời tư, gia đình, ăn uống cá nhân nếu lọt vào). Kết hợp thêm chủ đề công việc \(addressee) đang trao đổi với ChatGPT / Gemini / Claude để hiểu sâu tư duy & trọng tâm hiện tại.
+        Nhiệm vụ:
+        1) Hiểu sâu vai trò, lĩnh vực và ưu tiên công việc của \(addressee).
+        2) Tóm tắt ngắn gọn tình hình & trọng tâm cần tập trung HÔM NAY (2-3 câu súc tích, thực chiến, gọi tên \(addressee)).
         3) Cập nhật danh sách Dự án / luồng việc đang hoạt động (tối đa 6 dự án thật sự có trong dữ liệu).
         4) Cập nhật Nhân sự / đối tác quan trọng & vai trò của họ (tối đa 6 người).
-        5) Đề xuất 2-4 Quyết định / hành động quan trọng nhất người dùng nên chốt hôm nay kèm gợi ý cụ thể.
+        5) Đề xuất 2-4 Quyết định / hành động quan trọng nhất \(addressee) nên chốt hôm nay kèm gợi ý cụ thể.
 
         \(existingContext)
 
         Trả về DUY NHẤT JSON hợp lệ:
         {
-          "userRoleSummary": "1-2 câu mô tả vai trò và trọng tâm công việc của người dùng",
-          "dailyExecutiveBrief": "2-3 câu tổng quan ngắn gọn điều quan trọng nhất cần làm hôm nay",
+          "userRoleSummary": "1-2 câu mô tả vai trò và trọng tâm công việc của \(addressee)",
+          "dailyExecutiveBrief": "2-3 câu tổng quan ngắn gọn điều quan trọng nhất \(addressee) cần làm hôm nay",
           "projects": [
             { "name": "Tên dự án/nhóm việc", "status": "Gấp|Đang chạy|Chờ phản hồi|Hoàn thành", "summary": "Tình trạng hiện tại", "nextAction": "Bước tiếp theo ngắn gọn", "relatedPeople": ["Tên A"] }
           ],

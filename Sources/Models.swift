@@ -319,10 +319,13 @@ struct DigestReport: Identifiable, Codable, Hashable {
 }
 
 enum ScheduleFrequency: String, Codable, CaseIterable, Identifiable {
+    case everyHours = "Mỗi N giờ"
     case dailyMorning = "Đầu ngày"
     case dailyEvening = "Cuối ngày"
     case weeklyMonday = "Đầu tuần (Thứ 2)"
-    case everyHours = "Mỗi N giờ"
+    case weeklyCustom = "Hàng tuần (chọn thứ)"
+    case monthly = "Hàng tháng"
+    case yearly = "Hàng năm"
 
     var id: String { rawValue }
 }
@@ -335,11 +338,142 @@ struct DigestSchedule: Identifiable, Codable, Hashable {
     var hour: Int = 8
     var minute: Int = 0
     var intervalHours: Int = 4
+    var weekdays: [Int] = [2] // Calendar weekday: 1=CN, 2=T2 ... 7=T7
+    var dayOfMonth: Int = 1   // 1...31 (clamped to month's last day automatically)
+    var monthOfYear: Int = 12 // 1...12 for yearly tasks
     var lookbackHours: Int = 24
     var includeOnlyPinned: Bool = false
     var accountIDs: [UUID] = []
+    var customPrompt: String = "" // Custom automation goal (e.g. weekly sales report, monthly KPI summary)
+    var includeMeetings: Bool = true
+    var includeAIChats: Bool = false
+    var workOnly: Bool = true
+    var deliveryTargetAccountID: UUID? = nil
     var lastRunAt: Date?
+    var lastStatusSummary: String = ""
     var notifyWhenDone: Bool = true
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        enabled: Bool = true,
+        frequency: ScheduleFrequency,
+        hour: Int = 8,
+        minute: Int = 0,
+        intervalHours: Int = 4,
+        weekdays: [Int] = [2],
+        dayOfMonth: Int = 1,
+        monthOfYear: Int = 12,
+        lookbackHours: Int = 24,
+        includeOnlyPinned: Bool = false,
+        accountIDs: [UUID] = [],
+        customPrompt: String = "",
+        includeMeetings: Bool = true,
+        includeAIChats: Bool = false,
+        workOnly: Bool = true,
+        deliveryTargetAccountID: UUID? = nil,
+        lastRunAt: Date? = nil,
+        lastStatusSummary: String = "",
+        notifyWhenDone: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.frequency = frequency
+        self.hour = hour
+        self.minute = minute
+        self.intervalHours = intervalHours
+        self.weekdays = weekdays
+        self.dayOfMonth = dayOfMonth
+        self.monthOfYear = monthOfYear
+        self.lookbackHours = lookbackHours
+        self.includeOnlyPinned = includeOnlyPinned
+        self.accountIDs = accountIDs
+        self.customPrompt = customPrompt
+        self.includeMeetings = includeMeetings
+        self.includeAIChats = includeAIChats
+        self.workOnly = workOnly
+        self.deliveryTargetAccountID = deliveryTargetAccountID
+        self.lastRunAt = lastRunAt
+        self.lastStatusSummary = lastStatusSummary
+        self.notifyWhenDone = notifyWhenDone
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        name = (try? c.decode(String.self, forKey: .name)) ?? "Nhiệm vụ tự động"
+        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
+        frequency = (try? c.decode(ScheduleFrequency.self, forKey: .frequency)) ?? .dailyMorning
+        hour = (try? c.decode(Int.self, forKey: .hour)) ?? 8
+        minute = (try? c.decode(Int.self, forKey: .minute)) ?? 0
+        intervalHours = (try? c.decode(Int.self, forKey: .intervalHours)) ?? 4
+        weekdays = (try? c.decode([Int].self, forKey: .weekdays)) ?? [2]
+        dayOfMonth = (try? c.decode(Int.self, forKey: .dayOfMonth)) ?? 1
+        monthOfYear = (try? c.decode(Int.self, forKey: .monthOfYear)) ?? 12
+        lookbackHours = (try? c.decode(Int.self, forKey: .lookbackHours)) ?? 24
+        includeOnlyPinned = (try? c.decode(Bool.self, forKey: .includeOnlyPinned)) ?? false
+        accountIDs = (try? c.decode([UUID].self, forKey: .accountIDs)) ?? []
+        customPrompt = (try? c.decode(String.self, forKey: .customPrompt)) ?? ""
+        includeMeetings = (try? c.decode(Bool.self, forKey: .includeMeetings)) ?? true
+        includeAIChats = (try? c.decode(Bool.self, forKey: .includeAIChats)) ?? false
+        workOnly = (try? c.decode(Bool.self, forKey: .workOnly)) ?? true
+        deliveryTargetAccountID = try? c.decode(UUID?.self, forKey: .deliveryTargetAccountID)
+        lastRunAt = try? c.decode(Date?.self, forKey: .lastRunAt)
+        lastStatusSummary = (try? c.decode(String.self, forKey: .lastStatusSummary)) ?? ""
+        notifyWhenDone = (try? c.decode(Bool.self, forKey: .notifyWhenDone)) ?? true
+    }
+}
+
+enum DashboardWidgetID: String, Codable, CaseIterable, Identifiable {
+    case kpiStrip = "kpi_strip"
+    case workPulseChart = "work_pulse_chart"
+    case channelDonut = "channel_donut"
+    case priorityActions = "priority_actions"
+    case decisionRadar = "decision_radar"
+    case aiDeepLearning = "ai_deep_learning"
+    case automationHub = "automation_hub"
+    case keyPeople = "key_people"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .kpiStrip: return "Chỉ số Điều hành (KPI)"
+        case .workPulseChart: return "Biểu đồ Nhịp công việc & Xu hướng"
+        case .channelDonut: return "Phân bổ Khối lượng theo Kênh"
+        case .priorityActions: return "Hành động ưu tiên & Quyết định nhanh"
+        case .decisionRadar: return "Radar Quyết định & Dự án nóng"
+        case .aiDeepLearning: return "Học sâu Thói quen & Tri thức ChatGPT/Gemini"
+        case .automationHub: return "Tự động hóa Công việc theo lịch"
+        case .keyPeople: return "Nhân sự & Đối tác trọng tâm"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .kpiStrip: return "gauge.with.dots.needle.67percent"
+        case .workPulseChart: return "chart.xyaxis.line"
+        case .channelDonut: return "chart.pie.fill"
+        case .priorityActions: return "bolt.circle.fill"
+        case .decisionRadar: return "scale.3d"
+        case .aiDeepLearning: return "brain.head.profile"
+        case .automationHub: return "clock.badge.checkmark.fill"
+        case .keyPeople: return "person.2.fill"
+        }
+    }
+
+    var defaultSpan: Int {
+        switch self {
+        case .kpiStrip, .keyPeople: return 2
+        case .workPulseChart, .channelDonut, .priorityActions, .decisionRadar, .aiDeepLearning, .automationHub: return 1
+        }
+    }
+
+    static var defaultOrder: [String] { allCases.map(\.rawValue) }
+    static var defaultSpans: [String: Int] {
+        Dictionary(uniqueKeysWithValues: allCases.map { ($0.rawValue, $0.defaultSpan) })
+    }
 }
 
 enum AIProviderMode: String, Codable, CaseIterable, Identifiable {
@@ -738,6 +872,23 @@ struct AppConfig: Codable {
     var aiSettings: AISettings = AISettings()
     var quickReplies: [QuickReplySnippet] = QuickReplySnippet.defaults
 
+    // User Profile & Personalization (used in Greetings, Dashboard, GODA AI & GODA MiT)
+    var userHonorific: String = "" // e.g. "Anh", "Chị", "Bạn"
+    var userDisplayName: String = "" // e.g. "Nhật", "Phan Nhật"
+
+    // Dashboard & GODA MiT Desktop Layout / Typography / Animation Controls
+    var dashboardFontScale: Double = 1.0 // 0.90 ... 1.30
+    var enableDashboardAnimations: Bool = true
+    var dashboardWorkOnlyFilter: Bool = true
+    var learnFromAIChatAccounts: Bool = true
+    var dashboardWidgetOrder: [String] = DashboardWidgetID.defaultOrder
+    var dashboardHiddenWidgets: [String] = []
+    var dashboardWidgetSpans: [String: Int] = DashboardWidgetID.defaultSpans
+    var mitFontScale: Double = 1.0 // 0.90 ... 1.30
+    var mitSidebarWidth: Double = 260
+    var mitRecorderPanelWidth: Double = 360
+    var mitSwapRecorderSide: Bool = false
+
     // General & Window UX
     var defaultAutoSleepMinutes: Int = 15
     var maxAwakeAccounts: Int = 3 // Lazy + auto-sleep keeps RAM lean on 16GB Macs! (0 = unlimited)
@@ -831,6 +982,19 @@ struct AppConfig: Codable {
         watchedThreads = (try? c.decode([WatchedThread].self, forKey: .watchedThreads)) ?? []
         aiSettings = (try? c.decode(AISettings.self, forKey: .aiSettings)) ?? AISettings()
         quickReplies = (try? c.decode([QuickReplySnippet].self, forKey: .quickReplies)) ?? QuickReplySnippet.defaults
+        userHonorific = (try? c.decode(String.self, forKey: .userHonorific)) ?? ""
+        userDisplayName = (try? c.decode(String.self, forKey: .userDisplayName)) ?? ""
+        dashboardFontScale = (try? c.decode(Double.self, forKey: .dashboardFontScale)) ?? 1.0
+        enableDashboardAnimations = (try? c.decode(Bool.self, forKey: .enableDashboardAnimations)) ?? true
+        dashboardWorkOnlyFilter = (try? c.decode(Bool.self, forKey: .dashboardWorkOnlyFilter)) ?? true
+        learnFromAIChatAccounts = (try? c.decode(Bool.self, forKey: .learnFromAIChatAccounts)) ?? true
+        dashboardWidgetOrder = (try? c.decode([String].self, forKey: .dashboardWidgetOrder)) ?? DashboardWidgetID.defaultOrder
+        dashboardHiddenWidgets = (try? c.decode([String].self, forKey: .dashboardHiddenWidgets)) ?? []
+        dashboardWidgetSpans = (try? c.decode([String: Int].self, forKey: .dashboardWidgetSpans)) ?? DashboardWidgetID.defaultSpans
+        mitFontScale = (try? c.decode(Double.self, forKey: .mitFontScale)) ?? 1.0
+        mitSidebarWidth = (try? c.decode(Double.self, forKey: .mitSidebarWidth)) ?? 260
+        mitRecorderPanelWidth = (try? c.decode(Double.self, forKey: .mitRecorderPanelWidth)) ?? 360
+        mitSwapRecorderSide = (try? c.decode(Bool.self, forKey: .mitSwapRecorderSide)) ?? false
         defaultAutoSleepMinutes = (try? c.decode(Int.self, forKey: .defaultAutoSleepMinutes)) ?? 25
         maxAwakeAccounts = (try? c.decode(Int.self, forKey: .maxAwakeAccounts)) ?? 0
         enableSleepWakeSchedule = (try? c.decode(Bool.self, forKey: .enableSleepWakeSchedule)) ?? false
@@ -881,6 +1045,43 @@ struct AppConfig: Codable {
         autoJoinBotEmail = (try? c.decode(String.self, forKey: .autoJoinBotEmail)) ?? ""
         autoJoinUseBuiltInBot = (try? c.decode(Bool.self, forKey: .autoJoinUseBuiltInBot)) ?? true
         autoJoinKeepMacAwake = (try? c.decode(Bool.self, forKey: .autoJoinKeepMacAwake)) ?? true
+    }
+
+    /// Resolves the personalized user name from Settings (Honorific + Display Name),
+    /// falling back to connected Google profile name or clean macOS full name.
+    func resolvedGreetingName(googleAccountName: String = "", macFullName: String = NSFullUserName()) -> String {
+        let name = userDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let honor = userHonorific.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            if !honor.isEmpty && !name.lowercased().hasPrefix(honor.lowercased() + " ") {
+                return "\(honor) \(name)"
+            }
+            return name
+        }
+        let gName = googleAccountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !gName.isEmpty {
+            return honor.isEmpty ? gName : "\(honor) \(gName)"
+        }
+        let cleanMac = macFullName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let looksLikeDomainOrHandle = cleanMac.contains(".") || cleanMac.contains("@") || cleanMac.lowercased() == "admin" || cleanMac.lowercased() == "user"
+        if !cleanMac.isEmpty && !looksLikeDomainOrHandle {
+            return honor.isEmpty ? cleanMac : "\(honor) \(cleanMac)"
+        }
+        return ""
+    }
+
+    /// Normalized visible dashboard widget order with any newly introduced widgets appended automatically.
+    var normalizedDashboardWidgets: [DashboardWidgetID] {
+        var out: [DashboardWidgetID] = []
+        for raw in dashboardWidgetOrder {
+            if let wid = DashboardWidgetID(rawValue: raw), !out.contains(wid) {
+                out.append(wid)
+            }
+        }
+        for wid in DashboardWidgetID.allCases where !out.contains(wid) {
+            out.append(wid)
+        }
+        return out
     }
 }
 

@@ -266,6 +266,64 @@ struct SettingsView: View {
 
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 14) {
+            GroupBox("Hồ sơ cá nhân & Hiển thị Desktop") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Text("Cách GODA AI gọi bạn:")
+                            .font(.subheadline.bold())
+                        Picker("", selection: $app.config.userHonorific) {
+                            Text("(Không danh xưng)").tag("")
+                            Text("Anh").tag("Anh")
+                            Text("Chị").tag("Chị")
+                            Text("Bạn").tag("Bạn")
+                        }
+                        .labelsHidden()
+                        .frame(width: 120)
+                        .onChange(of: app.config.userHonorific) { _, _ in app.saveConfig() }
+
+                        TextField("Tên hiển thị (vd: Nhật, Phan Nhật…)", text: $app.config.userDisplayName)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: app.config.userDisplayName) { _, _ in app.saveConfig() }
+                    }
+                    Text("Hiển thị hiện tại: \"\(app.userGreetingName.isEmpty ? "Chưa đặt tên (sẽ lấy tên máy/Google)" : "Chào buổi sáng, \(app.userGreetingName)")\"")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    Divider()
+
+                    HStack {
+                        Text("Cỡ chữ Dashboard: \(Int(round(app.config.dashboardFontScale * 100)))%")
+                            .font(.caption.bold())
+                            .frame(width: 170, alignment: .leading)
+                        Slider(value: $app.config.dashboardFontScale, in: 0.90...1.30, step: 0.05)
+                            .onChange(of: app.config.dashboardFontScale) { _, _ in app.saveConfig() }
+                        Button("100%") { app.config.dashboardFontScale = 1.0; app.saveConfig() }
+                            .controlSize(.mini)
+                    }
+
+                    HStack {
+                        Text("Cỡ chữ GODA MiT: \(Int(round(app.config.mitFontScale * 100)))%")
+                            .font(.caption.bold())
+                            .frame(width: 170, alignment: .leading)
+                        Slider(value: $app.config.mitFontScale, in: 0.88...1.30, step: 0.05)
+                            .onChange(of: app.config.mitFontScale) { _, _ in app.saveConfig() }
+                        Button("100%") { app.config.mitFontScale = 1.0; app.saveConfig() }
+                            .controlSize(.mini)
+                    }
+
+                    Toggle("Bật hiệu ứng vẽ đồ thị & mọc cột biểu đồ trên Dashboard", isOn: $app.config.enableDashboardAnimations)
+                        .font(.caption)
+                        .onChange(of: app.config.enableDashboardAnimations) { _, _ in app.saveConfig() }
+                    Toggle("Chỉ phân tích tin Công việc (tự lọc bỏ tin cá nhân/gia đình khỏi KPI)", isOn: $app.config.dashboardWorkOnlyFilter)
+                        .font(.caption)
+                        .onChange(of: app.config.dashboardWorkOnlyFilter) { _, _ in app.saveConfig() }
+                    Toggle("Học sâu chủ đề công việc từ ChatGPT / Gemini / Claude đã đăng nhập", isOn: $app.config.learnFromAIChatAccounts)
+                        .font(.caption)
+                        .onChange(of: app.config.learnFromAIChatAccounts) { _, _ in app.saveConfig() }
+                }
+                .padding(8)
+            }
+
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Mở GODA Chat khi đăng nhập máy", isOn: Binding(

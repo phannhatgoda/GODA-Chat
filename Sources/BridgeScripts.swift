@@ -879,6 +879,78 @@ enum BridgeScripts {
               const sEl = n.querySelector('[data-tid="message-author-name"]');
               pushMsg(i, cleanNodeText(sEl) || 'Thành viên', false, cleanNodeText(n), n);
             });
+          } else {
+            const host = (location.hostname || '').toLowerCase();
+            // Deep AI Assistant extractors (ChatGPT, Gemini, Claude, Perplexity, Copilot)
+            if (host.includes('chatgpt.com') || host.includes('openai.com')) {
+              const cleanTitle = clean(document.title.replace(/\\s*[-|•]\\s*ChatGPT.*$/i, ''));
+              threadTitle = (!isBadTitle(cleanTitle) && cleanTitle.toLowerCase() !== 'chatgpt') ? cleanTitle : 'ChatGPT';
+              const turns = document.querySelectorAll('[data-message-author-role]');
+              turns.forEach((n, i) => {
+                const role = (n.getAttribute('data-message-author-role') || '').toLowerCase();
+                const isUser = role === 'user';
+                const txt = cleanNodeText(n).slice(0, isUser ? 1400 : 800);
+                if (txt.length >= 4) pushMsg(i, isUser ? 'Tôi' : 'ChatGPT', isUser, txt, n);
+              });
+              // Also extract recent sidebar conversation topics so GODA AI understands ongoing research/work themes!
+              const sideLinks = document.querySelectorAll('nav a[href*="/c/"], aside a[href*="/c/"]');
+              let topicIdx = 500;
+              sideLinks.forEach(a => {
+                if (topicIdx >= 524) return;
+                const topic = cleanNodeText(a);
+                if (topic.length >= 4 && topic.length <= 140 && topic.toLowerCase() !== 'new chat') {
+                  pushMsg(topicIdx++, 'Tôi', true, '[Chủ đề ChatGPT gần đây] ' + topic, a);
+                }
+              });
+            } else if (host.includes('gemini.google.com')) {
+              const cleanTitle = clean(document.title.replace(/\\s*[-|•]\\s*Google Gemini.*$/i, '').replace(/^Gemini\\s*[-|•]?\\s*/i, ''));
+              threadTitle = !isBadTitle(cleanTitle) ? cleanTitle : 'Google Gemini';
+              const queries = document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"], message-content, model-response');
+              queries.forEach((n, i) => {
+                const tag = (n.tagName || '').toLowerCase();
+                const isUser = tag === 'user-query' || (n.className || '').toString().includes('user-query') || n.getAttribute('data-test-id') === 'user-query';
+                const txt = cleanNodeText(n).slice(0, isUser ? 1400 : 800);
+                if (txt.length >= 4) pushMsg(i, isUser ? 'Tôi' : 'Gemini', isUser, txt, n);
+              });
+              const sideItems = document.querySelectorAll('[data-test-id="conversation"], a[href*="/app/"], .conversation-title');
+              let topicIdx = 500;
+              sideItems.forEach(el => {
+                if (topicIdx >= 524) return;
+                const topic = cleanNodeText(el);
+                if (topic.length >= 4 && topic.length <= 140 && !/^(new chat|cuộc trò chuyện mới|gemini)$/i.test(topic)) {
+                  pushMsg(topicIdx++, 'Tôi', true, '[Chủ đề Gemini gần đây] ' + topic, el);
+                }
+              });
+            } else if (host.includes('claude.ai')) {
+              const cleanTitle = clean(document.title.replace(/\\s*[-|•]\\s*Claude.*$/i, ''));
+              threadTitle = (!isBadTitle(cleanTitle) && cleanTitle.toLowerCase() !== 'claude') ? cleanTitle : 'Claude AI';
+              const userMsgs = document.querySelectorAll('[data-testid="user-message"], .font-user-message');
+              userMsgs.forEach((n, i) => {
+                const txt = cleanNodeText(n).slice(0, 1400);
+                if (txt.length >= 4) pushMsg(i, 'Tôi', true, txt, n);
+              });
+              const assistantMsgs = document.querySelectorAll('[data-testid="chat-message-content"], .font-claude-message');
+              assistantMsgs.forEach((n, i) => {
+                const txt = cleanNodeText(n).slice(0, 800);
+                if (txt.length >= 4) pushMsg(200 + i, 'Claude', false, txt, n);
+              });
+              const sideLinks = document.querySelectorAll('nav a[href*="/chat/"], aside a[href*="/chat/"]');
+              let topicIdx = 500;
+              sideLinks.forEach(a => {
+                if (topicIdx >= 524) return;
+                const topic = cleanNodeText(a);
+                if (topic.length >= 4 && topic.length <= 140) {
+                  pushMsg(topicIdx++, 'Tôi', true, '[Chủ đề Claude gần đây] ' + topic, a);
+                }
+              });
+            } else if (host.includes('perplexity.ai') || host.includes('copilot.microsoft.com')) {
+              const aiLabel = host.includes('perplexity') ? 'Perplexity' : 'Copilot';
+              threadTitle = clean(document.title.replace(/\\s*[-|•]\\s*(Perplexity|Copilot).*$/i, '')) || aiLabel;
+              document.querySelectorAll('h1, [data-testid="query"], [role="main"] article, [class*="query" i]').forEach((n, i) => {
+                const txt = cleanNodeText(n).slice(0, 900);
+                if (txt.length >= 6) pushMsg(i, n.tagName === 'H1' ? 'Tôi' : aiLabel, n.tagName === 'H1', txt, n);
+              });
+            }
           }
 
           if (messages.length === 0) {
@@ -948,10 +1020,28 @@ enum BridgeScripts {
               if (title) pushItem(title, 0);
             });
           } else {
-            document.querySelectorAll('[role="navigation"] a, [role="listitem"]').forEach(el => {
-              const t = el.textContent || '';
-              if (t.length > 2 && t.length < 60) pushItem(t, 0);
-            });
+            const host = (location.hostname || '').toLowerCase();
+            if (host.includes('chatgpt.com') || host.includes('openai.com')) {
+              document.querySelectorAll('nav a[href*="/c/"], aside a[href*="/c/"]').forEach(el => {
+                const t = el.textContent || '';
+                if (t.length > 2 && t.length < 90) pushItem(t, 0);
+              });
+            } else if (host.includes('gemini.google.com')) {
+              document.querySelectorAll('[data-test-id="conversation"], a[href*="/app/"], .conversation-title').forEach(el => {
+                const t = el.textContent || '';
+                if (t.length > 2 && t.length < 90) pushItem(t, 0);
+              });
+            } else if (host.includes('claude.ai')) {
+              document.querySelectorAll('nav a[href*="/chat/"], aside a[href*="/chat/"]').forEach(el => {
+                const t = el.textContent || '';
+                if (t.length > 2 && t.length < 90) pushItem(t, 0);
+              });
+            } else {
+              document.querySelectorAll('[role="navigation"] a, [role="listitem"]').forEach(el => {
+                const t = el.textContent || '';
+                if (t.length > 2 && t.length < 60) pushItem(t, 0);
+              });
+            }
           }
           return JSON.stringify(items.slice(0, 60));
         })();

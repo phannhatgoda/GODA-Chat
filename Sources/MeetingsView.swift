@@ -291,10 +291,15 @@ struct MeetingsView: View {
                     .padding(10)
                 }
             }
-            .frame(width: 255)
+            .frame(width: CGFloat(app.config.mitSidebarWidth))
             .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
 
-            Divider()
+            VerticalDragDivider(
+                value: $app.config.mitSidebarWidth,
+                range: 210...390,
+                resetValue: 260,
+                onEnded: { app.saveConfig() }
+            )
 
             if app.openMeetingsScheduleTab {
                 MeetingScheduleView()
@@ -609,7 +614,7 @@ struct MeetingsView: View {
                     .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                // Clean tab bar + quick hint chip
+                // Clean tab bar + desktop typography & layout controls
                 HStack(spacing: 10) {
                     Picker("", selection: $vm.activeTab) {
                         Text("Ghi âm & Ghi chú").tag(0)
@@ -629,6 +634,59 @@ struct MeetingsView: View {
                             .padding(.vertical, 3)
                             .background(GodaTheme.goldTint, in: Capsule())
                     }
+
+                    if vm.activeTab == 0 {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                app.config.mitSwapRecorderSide.toggle()
+                                app.saveConfig()
+                            }
+                        } label: {
+                            Label("Đổi bên", systemImage: "arrow.left.arrow.right")
+                                .font(.caption2.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("Đổi vị trí cột Ghi âm & cột Transcript (kéo vách ngăn giữa để co giãn độ rộng)")
+                    }
+
+                    // GODA MiT Desktop Font Size Stepper (A- | 100% | A+)
+                    HStack(spacing: 2) {
+                        Button {
+                            app.config.mitFontScale = max(0.88, round((app.config.mitFontScale - 0.08) * 100) / 100)
+                            app.saveConfig()
+                        } label: {
+                            Text("A-").font(.system(size: 10, weight: .bold)).frame(width: 22, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Thu nhỏ cỡ chữ GODA MiT")
+
+                        Button {
+                            app.config.mitFontScale = 1.0
+                            app.saveConfig()
+                        } label: {
+                            Text("\(Int(round(app.config.mitFontScale * 100)))%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(GodaTheme.navy)
+                                .frame(minWidth: 32)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Đưa cỡ chữ GODA MiT về 100%")
+
+                        Button {
+                            app.config.mitFontScale = min(1.30, round((app.config.mitFontScale + 0.08) * 100) / 100)
+                            app.saveConfig()
+                        } label: {
+                            Text("A+").font(.system(size: 10.5, weight: .bold)).frame(width: 22, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Phóng to cỡ chữ GODA MiT (Transcript, Ghi chú & Biên bản Docs)")
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.18)))
+
                     Text("⌘⇧R: Ghi/Dừng")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -683,11 +741,34 @@ struct MeetingsView: View {
         }
     }
 
-    // MARK: - Tab 0 (FIRST): Big Tactile Recorder + Realtime Fireflies-style Transcript!
+    // MARK: - Tab 0 (FIRST): Big Tactile Recorder + Realtime Fireflies-style Transcript (Resizable & Swappable!)
     private var audioRecorderAndRealtimeTab: some View {
         HStack(spacing: 0) {
-            // Left control column
-            ScrollView {
+            if app.config.mitSwapRecorderSide {
+                liveTranscriptColumn
+                VerticalDragDivider(
+                    value: $app.config.mitRecorderPanelWidth,
+                    range: 290...520,
+                    resetValue: 360,
+                    onEnded: { app.saveConfig() }
+                )
+                recorderControlColumn
+            } else {
+                recorderControlColumn
+                VerticalDragDivider(
+                    value: $app.config.mitRecorderPanelWidth,
+                    range: 290...520,
+                    resetValue: 360,
+                    onEnded: { app.saveConfig() }
+                )
+                liveTranscriptColumn
+            }
+        }
+    }
+
+    private var recorderControlColumn: some View {
+        // Recorder control column
+        ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     // Hero Recorder Card
                     VStack(alignment: .leading, spacing: 14) {
@@ -1106,12 +1187,12 @@ struct MeetingsView: View {
                 }
                 .padding(16)
             }
-            .frame(minWidth: 320, idealWidth: 370, maxWidth: 430)
+            .frame(width: CGFloat(app.config.mitRecorderPanelWidth))
             .background(Color(NSColor.controlBackgroundColor).opacity(0.4))
+    }
 
-            Divider()
-
-            // Right column: Realtime Speaker Transcript Feed (inspired by Fireflies screenshot!)
+    private var liveTranscriptColumn: some View {
+            // Realtime Speaker Transcript Feed (inspired by Fireflies screenshot!)
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Label("Transcript trực tiếp", systemImage: "text.bubble.fill")
@@ -1247,7 +1328,6 @@ struct MeetingsView: View {
             }
             .frame(maxWidth: .infinity)
             .background(Color(NSColor.windowBackgroundColor))
-        }
     }
 
     private func segmentEditKey(for seg: TranscriptSegment, index: Int) -> String {
@@ -1338,7 +1418,7 @@ struct MeetingsView: View {
                     }
                 } else {
                     Text(seg.text)
-                        .font(.system(size: 13))
+                        .font(.system(size: round(13.0 * CGFloat(app.config.mitFontScale) * 10) / 10))
                         .foregroundColor(.primary.opacity(0.92))
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(seg.isLive ? 8 : 0)
@@ -1660,7 +1740,7 @@ struct MeetingsView: View {
                     .font(.caption2).foregroundColor(.secondary)
             }
             TextEditor(text: binding(\.transcript))
-                .font(.system(size: 13))
+                .font(.system(size: round(13.0 * CGFloat(app.config.mitFontScale) * 10) / 10))
                 .padding(8)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
                 .onChange(of: vm.draft?.transcript) { _, _ in
@@ -1892,6 +1972,7 @@ struct MeetingsView: View {
                             interactiveEditor: true
                         ),
                         reloadToken: vm.docsReloadToken,
+                        zoomScale: app.config.mitFontScale,
                         bridge: vm.docsBridge,
                         onDirectEdit: { newTitle, newMarkdown in
                             applyDirectDocsEdit(title: newTitle, markdown: newMarkdown)
@@ -1899,7 +1980,7 @@ struct MeetingsView: View {
                     )
                 case .markdown:
                     TextEditor(text: binding(\.minutesMarkdown))
-                        .font(.system(size: 13.5, design: .monospaced))
+                        .font(.system(size: round(13.5 * CGFloat(app.config.mitFontScale) * 10) / 10, design: .monospaced))
                         .padding(14)
                         .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
                             vm.draft?.minutesUpdatedAt = Date()
@@ -3393,6 +3474,7 @@ private final class WeakDocsScriptHandler: NSObject, WKScriptMessageHandler {
 private struct MinutesDocsPreviewWebView: NSViewRepresentable {
     let html: String
     let reloadToken: UUID
+    let zoomScale: Double
     let bridge: DocsWebEditorBridge
     let onDirectEdit: (String, String) -> Void
 
@@ -3425,6 +3507,7 @@ private struct MinutesDocsPreviewWebView: NSViewRepresentable {
         cfg.userContentController.add(WeakDocsScriptHandler(context.coordinator), name: "godaDocsEditor")
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.setValue(false, forKey: "drawsBackground")
+        wv.pageZoom = max(0.85, min(1.35, zoomScale))
         bridge.webView = wv
         context.coordinator.lastReloadToken = reloadToken
         wv.loadHTMLString(html, baseURL: nil)
@@ -3434,6 +3517,10 @@ private struct MinutesDocsPreviewWebView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onDirectEdit = onDirectEdit
         bridge.webView = webView
+        let targetZoom = max(0.85, min(1.35, zoomScale))
+        if abs(webView.pageZoom - targetZoom) > 0.005 {
+            webView.pageZoom = targetZoom
+        }
         guard context.coordinator.lastReloadToken != reloadToken else { return }
         context.coordinator.lastReloadToken = reloadToken
         webView.loadHTMLString(html, baseURL: nil)
