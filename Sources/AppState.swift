@@ -35,6 +35,7 @@ final class AppState: ObservableObject {
     @Published var showAskGodaSheet: Bool = false
     @Published var showTriageSheet: Bool = false
     @Published var showOnboardingSheet: Bool = false
+    @Published var onboardingPreviewSandbox: Bool = false
     @Published var followUps: [FollowUpItem] = []
     @Published var scheduledMeetings: [ScheduledMeeting] = []
     @Published var activeUpcomingBanner: ScheduledMeeting? = nil
@@ -120,7 +121,11 @@ final class AppState: ObservableObject {
         if config.enableLocalMCP {
             LocalMCPServer.shared.start(port: config.localMCPPort)
         }
-        if !config.hasCompletedOnboarding && DatabaseStore.shared.fetchRecentMessages(limit: 1).isEmpty && DatabaseStore.shared.fetchMeetings(limit: 1).isEmpty {
+        if CommandLine.arguments.contains("--preview-onboarding") {
+            onboardingPreviewSandbox = true
+            showOnboardingSheet = true
+        } else if !config.hasCompletedOnboarding && DatabaseStore.shared.fetchRecentMessages(limit: 1).isEmpty && DatabaseStore.shared.fetchMeetings(limit: 1).isEmpty {
+            onboardingPreviewSandbox = false
             showOnboardingSheet = true
         }
 

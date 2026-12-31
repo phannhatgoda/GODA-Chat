@@ -249,13 +249,30 @@ struct SettingsView: View {
                 .padding(8)
             }
 
-            GroupBox("Hướng dẫn & Phím tắt năng suất") {
+            GroupBox("Khảo sát Mở đầu & Phím tắt năng suất") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Button("Xem lại hướng dẫn thiết lập nhanh 3 bước (Onboarding)") {
-                        app.showOnboardingSheet = true
+                    HStack(spacing: 8) {
+                        Button {
+                            app.onboardingPreviewSandbox = true
+                            app.showOnboardingSheet = true
+                        } label: {
+                            Label("Xem thử màn hình Người mới (Chế độ Test)", systemImage: "flask.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(GodaTheme.goldBronze)
+                        .controlSize(.small)
+                        .help("Trải nghiệm đúng 100% khảo sát khởi đầu dành cho người mới cài — KHÔNG ghi đè dữ liệu & cài đặt thật của bạn")
+
+                        Button {
+                            app.onboardingPreviewSandbox = false
+                            app.showOnboardingSheet = true
+                        } label: {
+                            Label("Chạy lại Khảo sát & Cập nhật hồ sơ thật", systemImage: "person.text.rectangle")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
-                    Text("• `⌘J`: Ask GODA (hỏi đáp toàn bộ dữ liệu local)\n• `⌘⇧U`: Hộp thư cần xử lý & Theo dõi rep\n• `⌘⇧R`: Ghi âm / Dừng ghi GODA MiT từ mọi màn hình\n• `⌘⇧F`: Chế độ tập trung (tắt thông báo & ngủ tab nền)")
+                    Text("• Màn hình khảo sát mở đầu chỉ tự bật 1 lần cho người mới cài. Hai nút trên giúp bạn test an toàn (Chế độ Test) hoặc cập nhật lại hồ sơ cá nhân bất cứ lúc nào.\n• `⌘J`: Ask GODA  •  `⌘⇧U`: Cần xử lý  •  `⌘⇧R`: Ghi âm GODA MiT  •  `⌘⇧F`: Focus Mode")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }

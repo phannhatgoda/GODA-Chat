@@ -1111,14 +1111,20 @@ final class MeetingRecorder: NSObject, ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isRecording else { return }
-                self.elapsedSeconds += 0.25
-                self.audioLevel = self.wavMixer.consumePeakLevel()
-                if self.audioLevel > 0.035 {
+                self.hfpPollTick += 1
+                // Publish elapsedSeconds once per whole second (avoids 4x/sec full MeetingsView SwiftUI redraws!)
+                if self.hfpPollTick % 4 == 0 {
+                    self.elapsedSeconds += 1.0
+                }
+                let peak = self.wavMixer.consumePeakLevel()
+                if abs(peak - self.audioLevel) >= 0.025 || (peak == 0 && self.audioLevel > 0) {
+                    self.audioLevel = peak
+                }
+                if peak > 0.035 {
                     self.continuousSilentSeconds = 0
                 } else {
                     self.continuousSilentSeconds += 0.25
                 }
-                self.hfpPollTick += 1
                 if self.hfpPollTick % 4 == 0 {
                     self.micCapture?.checkHealthAndRecoverIfNeeded()
                     self.checkBluetoothHFPGuardTick()

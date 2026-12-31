@@ -153,6 +153,59 @@ final class WorkDashboardViewModel: ObservableObject {
     @Published var newProjectName: String = ""
     @Published var newProjectNextAction: String = ""
 
+    // Adaptive Periodic Micro-Pulse Check-in State
+    @Published var activePulseQuestion: PulseQuestion? = nil
+    @Published var pulseSelectedOptionID: String? = nil
+    @Published var pulseFreeText: String = ""
+    @Published var pulseUsedVoice: Bool = false
+
+    func refreshDuePulseQuestion(forceNext: Bool = false) {
+        let days = max(1, analytics?.memoryDaysCount ?? memory.daysTracked.count)
+        let q = UserProfileSurveyEngine.nextDuePulseQuestion(
+            memory: memory,
+            daysActive: days,
+            forceNext: forceNext
+        )
+        activePulseQuestion = q
+        pulseSelectedOptionID = nil
+        pulseFreeText = ""
+        pulseUsedVoice = false
+    }
+
+    func submitPulseAnswer(option: PulseQuestionOption?, freeText: String, viaVoice: Bool, app: AppState) {
+        guard let q = activePulseQuestion else { return }
+        let msg = UserProfileSurveyEngine.applyPulseAnswer(
+            question: q,
+            selectedOption: option,
+            freeTextOrVoice: freeText,
+            answeredViaVoice: viaVoice,
+            userName: app.userGreetingName,
+            to: &memory
+        )
+        DatabaseStore.shared.saveWorkMemory(memory)
+        activePulseQuestion = nil
+        pulseSelectedOptionID = nil
+        pulseFreeText = ""
+        pulseUsedVoice = false
+        recompute(app: app)
+        app.showToast(msg)
+    }
+
+    func snoozePulse(app: AppState) {
+        UserProfileSurveyEngine.snoozePulse(in: &memory, days: 2)
+        DatabaseStore.shared.saveWorkMemory(memory)
+        activePulseQuestion = nil
+        app.showToast("Đã hẹn lại câu hỏi hiểu sâu sau 2 ngày")
+    }
+
+    func skipPulse(app: AppState) {
+        guard let q = activePulseQuestion else { return }
+        UserProfileSurveyEngine.skipPulseQuestion(q.id, in: &memory)
+        DatabaseStore.shared.saveWorkMemory(memory)
+        activePulseQuestion = nil
+        app.showToast("Đã bỏ qua câu hỏi này")
+    }
+
     func reload(app: AppState) {
         let loaded = DatabaseStore.shared.loadWorkMemory()
         memory = loaded
@@ -162,10 +215,13 @@ final class WorkDashboardViewModel: ObservableObject {
         honorificDraft = app.config.userHonorific
         displayNameDraft = app.config.userDisplayName
         recompute(app: app)
+        if activePulseQuestion == nil {
+            refreshDuePulseQuestion(forceNext: false)
+        }
     }
 
     func recompute(app: AppState) {
-        let messages = DatabaseStore.shared.fetchMessages(since: Date().addingTimeInterval(-14 * 86_400), limit: 1200)
+        let messages = DatabaseStore.shared.fetchMessages(since: Date().addingTimeInterval(-14 * 86_400), limit: 4500)
         let meetings = DatabaseStore.shared.fetchMeetings()
         let reports = app.digest.reports
         let followUps = app.followUps
@@ -658,6 +714,10 @@ struct WorkDashboardContentView: View {
         VStack(alignment: .leading, spacing: 16) {
             desktopControlsBar(data)
             heroCommandCard(data)
+
+            if let pulseQ = vm.activePulseQuestion {
+                PeriodicPulseCardView(question: pulseQ, vm: vm)
+            }
 
             if vm.isEditingLayout {
                 layoutCustomizerBanner
@@ -2824,6 +2884,100 @@ struct WorkMemoryStudioView: View {
             .background(GodaTheme.goldTint.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(GodaTheme.gold.opacity(0.5)))
 
+            // 0. Adaptive Persona & Periodic Check-in Studio (with Safe New-User Sandbox Test!)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.badge.shield.checkmark.fill")
+                        .foregroundColor(GodaTheme.royalBlue)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Hồ sơ Khảo sát & Hỏi nhanh Định kỳ (\(vm.memory.pulseAnswers.count) lần trả lời)")
+                            .font(.subheadline.bold())
+                            .foregroundColor(GodaTheme.navy)
+                        Text("AI định kỳ hỏi 1 câu dễ chọn (hỗ trợ nói giọng nói tiếng Việt) để hiểu sâu gu quyết định & vai trò của \(userName).")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            vm.refreshDuePulseQuestion(forceNext: true)
+                        }
+                    } label: {
+                        Label("Hỏi thử 1 câu ngay", systemImage: "mic.badge.plus")
+                            .font(.caption2.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(GodaTheme.royalBlue)
+                    .controlSize(.small)
+
+                    Button {
+                        app.onboardingPreviewSandbox = true
+                        app.showOnboardingSheet = true
+                    } label: {
+                        Label("Xem thử Người mới", systemImage: "flask.fill")
+                            .font(.caption2.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Mở mô phỏng 100% màn hình khảo sát dành cho người dùng mới cài (không ghi đè dữ liệu thật)")
+
+                    Button {
+                        app.onboardingPreviewSandbox = false
+                        app.showOnboardingSheet = true
+                    } label: {
+                        Text("Làm lại khảo sát")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if let activeQ = vm.activePulseQuestion {
+                    PeriodicPulseCardView(question: activeQ, vm: vm)
+                }
+
+                let p = vm.memory.persona
+                if p.isPopulated || !p.decisionStyle.isEmpty || !p.managementStyle.isEmpty || !p.minutesStyle.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 195), spacing: 8)], spacing: 8) {
+                        if !p.roleCategory.isEmpty { personaTag("Vai trò", p.roleCategory, "briefcase.fill") }
+                        if !p.assistantStyle.isEmpty { personaTag("Gu trợ lý", p.assistantStyle, "sparkles") }
+                        if !p.decisionStyle.isEmpty { personaTag("Kiểu quyết định", p.decisionStyle, "scale.3d") }
+                        if !p.managementStyle.isEmpty { personaTag("Vận hành", p.managementStyle, "person.3.fill") }
+                        if !p.minutesStyle.isEmpty { personaTag("Chuẩn biên bản", p.minutesStyle, "doc.richtext") }
+                        if !p.peakFocusWindow.isEmpty { personaTag("Giờ tập trung", p.peakFocusWindow, "clock.fill") }
+                    }
+                }
+
+                if !vm.memory.pulseAnswers.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Lịch sử trả lời gần đây:")
+                            .font(.caption2.bold())
+                            .foregroundColor(.secondary)
+                        ForEach(vm.memory.pulseAnswers.prefix(4)) { ans in
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: ans.answeredViaVoice ? "mic.fill" : "checkmark.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(ans.answeredViaVoice ? GodaTheme.goldBronze : .green)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("[\(ans.dimension)] \(ans.selectedOptionLabel ?? "")\(ans.freeTextOrVoice.isEmpty ? "" : (ans.selectedOptionLabel == nil ? ans.freeTextOrVoice : " — \(ans.freeTextOrVoice)"))")
+                                        .font(.caption)
+                                        .foregroundColor(.primary)
+                                    Text(ans.questionText)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(14)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+
             // 1. User Role Summary
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -2988,5 +3142,198 @@ struct WorkMemoryStudioView: View {
             }
         }
         .padding(20)
+    }
+
+    private func personaTag(_ label: String, _ value: String, _ icon: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+                .foregroundColor(GodaTheme.royalBlue)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Text(value)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(GodaTheme.navy)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.14)))
+    }
+}
+
+// MARK: - Periodic Adaptive Micro-Pulse Card (1-Click Choice + Vietnamese Voice Input)
+
+struct PeriodicPulseCardView: View {
+    @EnvironmentObject var app: AppState
+    let question: PulseQuestion
+    @ObservedObject var vm: WorkDashboardViewModel
+    @StateObject private var voice = QuickVoiceDictationController()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: question.icon)
+                        .font(.system(size: 11, weight: .bold))
+                    Text("Hỏi nhanh hiểu sâu • \(question.dimension)")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+                .foregroundColor(GodaTheme.royalBlue)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color(hex: "#EFF6FF"), in: Capsule())
+
+                Spacer()
+
+                Button("Để sau (2 ngày)") {
+                    voice.stop()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        vm.snoozePulse(app: app)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+
+                Button {
+                    voice.stop()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        vm.skipPulse(app: app)
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Bỏ qua câu hỏi này")
+            }
+
+            Text(question.renderedPrompt(userName: app.userGreetingName))
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundColor(GodaTheme.navy)
+
+            Text(question.hint)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+
+            // Quick 1-click choice chips
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], spacing: 8) {
+                ForEach(question.options) { opt in
+                    let isSelected = vm.pulseSelectedOptionID == opt.id
+                    Button {
+                        if vm.pulseFreeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !voice.isListening {
+                            // Instant 1-tap answer!
+                            voice.stop()
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                vm.submitPulseAnswer(option: opt, freeText: "", viaVoice: false, app: app)
+                            }
+                        } else {
+                            vm.pulseSelectedOptionID = (isSelected ? nil : opt.id)
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: opt.icon)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(isSelected ? .white : GodaTheme.royalBlue)
+                            Text(opt.label)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(isSelected ? .white : .primary)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            isSelected ? GodaTheme.royalBlue : Color(NSColor.windowBackgroundColor),
+                            in: RoundedRectangle(cornerRadius: 9)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9)
+                                .stroke(isSelected ? GodaTheme.royalBlue : GodaTheme.royalBlue.opacity(0.22), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Optional Voice or Custom Text Input Row
+            if question.allowVoiceFreeText {
+                HStack(spacing: 8) {
+                    TextField("Hoặc gõ / bấm 🎙 Nói nhanh ý riêng của bạn…", text: $vm.pulseFreeText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                        .onSubmit { submitCustom() }
+
+                    Button {
+                        voice.toggle(
+                            existingText: vm.pulseFreeText,
+                            isMeetingRecording: app.meetingRecorder.isRecording
+                        ) { spoken in
+                            vm.pulseFreeText = spoken
+                            vm.pulseUsedVoice = true
+                        }
+                    } label: {
+                        Label(voice.isListening ? "Dừng nói" : "Nói", systemImage: voice.isListening ? "stop.circle.fill" : "mic.fill")
+                            .font(.caption2.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(voice.isListening ? .red : GodaTheme.goldBronze)
+                    .controlSize(.small)
+                    .help("Trả lời nhanh bằng giọng nói tiếng Việt")
+
+                    Button("Lưu câu trả lời") {
+                        submitCustom()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(GodaTheme.royalBlue)
+                    .controlSize(.small)
+                    .disabled(vm.pulseFreeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && vm.pulseSelectedOptionID == nil)
+                }
+
+                if !voice.statusNote.isEmpty {
+                    HStack(spacing: 5) {
+                        if voice.isListening {
+                            Circle().fill(Color.red).frame(width: 6, height: 6)
+                        }
+                        Text(voice.statusNote)
+                            .font(.caption2)
+                            .foregroundColor(voice.isListening ? .red : .secondary)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            LinearGradient(
+                colors: [Color(hex: "#F8FAFF"), GodaTheme.goldTint.opacity(0.45)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(GodaTheme.royalBlue.opacity(0.24), lineWidth: 1)
+        )
+        .onDisappear {
+            voice.stop()
+        }
+    }
+
+    private func submitCustom() {
+        voice.stop()
+        let selectedOpt = question.options.first(where: { $0.id == vm.pulseSelectedOptionID })
+        let clean = vm.pulseFreeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard selectedOpt != nil || !clean.isEmpty else { return }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            vm.submitPulseAnswer(option: selectedOpt, freeText: clean, viaVoice: vm.pulseUsedVoice, app: app)
+        }
     }
 }

@@ -2185,38 +2185,26 @@ enum AIEngine {
             return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: markdown, actionItems: actions)
         }
 
-        // Clean Offline fallback for meetings
+        // Clean Offline fallback for meetings:
+        // NEVER dump raw "[00:00] Bạn: ..." spoken transcript lines into `meeting.actionItems` (pollutes Dashboard!).
         let sentences = cleanTranscript
             .components(separatedBy: CharacterSet(charactersIn: ".\n!?"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.count > 12 }
-        let actionKw = ["cần", "sẽ", "gửi", "làm", "xử lý", "chốt", "kiểm tra", "duyệt", "deadline", "hạn", "nhờ", "phụ trách"]
-        var actions: [MeetingActionItem] = []
-        for s in sentences where actionKw.contains(where: { s.lowercased().contains($0) }) {
-            actions.append(MeetingActionItem(task: String(s.prefix(140)), owner: "Cần xác nhận", dueDate: extractSimpleDate(from: s)))
-            if actions.count >= 8 { break }
-        }
         var md: [String] = [
             "# BIÊN BẢN CUỘC HỌP: \(meeting.title)",
             headerMeta,
             "",
-            "## 1. Tóm tắt nhanh",
+            "## 1. Tóm tắt nhanh (Chế độ dự phòng Offline)",
             sentences.prefix(3).joined(separator: ". "),
             "",
-            "## 2. Các ý chính từ transcript",
+            "## 2. Một số đoạn trích từ transcript",
         ]
         for s in sentences.prefix(8) { md.append("- \(s)") }
         md.append("")
         md.append("## 3. Đầu việc dự kiến")
-        if actions.isEmpty {
-            md.append("- (Hãy bổ sung đầu việc hoặc bật Ollama qwen2.5:7b để AI bóc tách sâu hơn)")
-        } else {
-            for a in actions {
-                let due = a.dueDate.map { " | Hạn: \($0)" } ?? ""
-                md.append("- [ ] \(a.task) — **Phụ trách:** \(a.owner)\(due)")
-            }
-        }
-        return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: md.joined(separator: "\n"), actionItems: actions)
+        md.append("- *(Đang ở chế độ dự phòng Offline nên không tự trích đầu việc từ câu thoại thô. Hãy bật **Cloud OK** hoặc chạy **Ollama** rồi bấm **AI Viết biên bản** để AI phân tích đầu việc chính xác.)*")
+        return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: md.joined(separator: "\n"), actionItems: [])
     }
 
     // MARK: - Offline Shared-Mic AI Speaker Diarization & Vietnamese Context Polish

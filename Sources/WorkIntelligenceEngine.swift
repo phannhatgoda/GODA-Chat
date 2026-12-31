@@ -126,6 +126,11 @@ struct WorkMemoryProfile: Codable, Equatable {
     var completedCountToday: Int = 0
     var lastLearnedAt: Date? = nil
     var totalLearnCycles: Int = 0
+    var persona: UserPersonaProfile = UserPersonaProfile()
+    var pulseAnswers: [PulseAnswerRecord] = []
+    var lastPulsePromptedAt: Date? = nil
+    var pulseSnoozedUntil: Date? = nil
+    var skippedPulseQuestionIDs: [String] = []
 
     init() {}
 
@@ -151,6 +156,11 @@ struct WorkMemoryProfile: Codable, Equatable {
         completedCountToday = (try? c.decode(Int.self, forKey: .completedCountToday)) ?? 0
         lastLearnedAt = try? c.decode(Date?.self, forKey: .lastLearnedAt)
         totalLearnCycles = (try? c.decode(Int.self, forKey: .totalLearnCycles)) ?? 0
+        persona = (try? c.decode(UserPersonaProfile.self, forKey: .persona)) ?? UserPersonaProfile()
+        pulseAnswers = (try? c.decode([PulseAnswerRecord].self, forKey: .pulseAnswers)) ?? []
+        lastPulsePromptedAt = try? c.decode(Date?.self, forKey: .lastPulsePromptedAt)
+        pulseSnoozedUntil = try? c.decode(Date?.self, forKey: .pulseSnoozedUntil)
+        skippedPulseQuestionIDs = (try? c.decode([String].self, forKey: .skippedPulseQuestionIDs)) ?? []
     }
 }
 
@@ -282,6 +292,8 @@ enum WorkIntelligenceEngine {
         let coverageScore = min(25, channelPts + msgPts + mtgPts)
 
         // Pillar 3: Direct user training & feedback signals (max 25 pts — strongest accuracy signal!)
+        let surveyBonus = memory.persona.isPopulated ? 2 : 0
+        let pulsePts = min(5, memory.pulseAnswers.count) // Answering periodic micro-pulse questions sharpens AI understanding!
         let rulePts = min(10, memory.learnedRules.count * 2) // 5+ explicit rules -> 10 pts
         let labeledThreads = Set(memory.personalThreadKeys)
             .union(memory.workThreadKeys)
@@ -290,7 +302,7 @@ enum WorkIntelligenceEngine {
         let labelPts = min(8, labeledThreads) // 8+ classified threads -> 8 pts
         let actionFeedback = memory.completedActionKeys.count + memory.dismissedActionKeys.count
         let feedbackPts = min(7, actionFeedback / 4) // 28+ real user confirmations/dismissals -> 7 pts
-        let trainingScore = min(25, rulePts + labelPts + feedbackPts)
+        let trainingScore = min(25, rulePts + labelPts + feedbackPts + surveyBonus + pulsePts)
 
         // Pillar 4: Verified recurring projects, people & role context (max 15 pts)
         let repeatedProjects = memory.projects.filter { $0.mentionsCount >= 2 }.count
@@ -709,6 +721,16 @@ enum WorkIntelligenceEngine {
         if !cleanName.isEmpty {
             parts.append("- Tên / danh xưng người dùng (hãy gọi trực tiếp bằng tên này, KHÔNG dùng từ chung chung 'người dùng'): \(cleanName)")
         }
+        // Always include user's explicit persona preferences (style, decision mode, minutes depth) — these are static preferences, NOT stale tasks!
+        let p = memory.persona
+        var styleBits: [String] = []
+        if !p.assistantStyle.isEmpty { styleBits.append("phong cách: \(p.assistantStyle)") }
+        if !p.decisionStyle.isEmpty { styleBits.append("kiểu quyết định: \(p.decisionStyle)") }
+        if !p.managementStyle.isEmpty { styleBits.append("vai trò vận hành: \(p.managementStyle)") }
+        if !p.minutesStyle.isEmpty { styleBits.append("chuẩn biên bản MiT: \(p.minutesStyle)") }
+        if !styleBits.isEmpty {
+            parts.append("- Sở thích & phong cách trợ lý của chủ tài khoản: \(styleBits.joined(separator: "; "))")
+        }
         if !forDigest {
             let role = memory.userRoleSummary.trimmingCharacters(in: .whitespacesAndNewlines)
             if !role.isEmpty {
@@ -753,6 +775,24 @@ enum WorkIntelligenceEngine {
         """
     }
 
+    /// Detects raw spoken transcript fragments accidentally saved as meeting action items by legacy offline fallback
+    /// (e.g. `"[00:00] Bạn: rất là hay luôn..."` or `"Em nghĩ là sẽ có 3 việc"`).
+    static func isRawTranscriptNoiseAction(_ task: String, owner: String = "") -> Bool {
+        let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 8 else { return true }
+        // Starts with transcript timestamp `[00:00]` or speaker prefix `Bạn:` / `Người bên kia:`
+        if trimmed.range(of: #"^\[\d{1,2}:\d{2}(?::\d{2})?\]"#, options: .regularExpression) != nil { return true }
+        if trimmed.hasPrefix("Bạn:") || trimmed.hasPrefix("Người bên kia:") || trimmed.hasPrefix("Người nói ") { return true }
+        let low = trimmed.lowercased()
+        let chatterStarts = ["em nghĩ là", "chị nghĩ là", "anh nghĩ là", "rất là hay", "vậy thì cái này", "đấy thì cái", "nên là cái", "tức là", "thì là"]
+        if chatterStarts.contains(where: { low.hasPrefix($0) }) { return true }
+        // Legacy offline fallback stamped owner == "Cần xác nhận" on raw long spoken sentences
+        if owner == "Cần xác nhận" && (trimmed.contains("Bạn:") || trimmed.contains("Người bên kia:") || trimmed.count > 125) {
+            return true
+        }
+        return false
+    }
+
     /// Deterministic local executive analytics engine: runs in <15ms on startup with ZERO API latency.
     /// Separates Work vs Personal messages AND distills ChatGPT/Gemini/Claude knowledge streams automatically!
     static func computeDashboardAnalytics(
@@ -774,9 +814,10 @@ enum WorkIntelligenceEngine {
         let todayKey = isoDayKey(for: now)
         let accountsByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
 
-        // Partition messages into: (A) AI Assistant Chats, (B) Work Messages, (C) Personal Messages
+        // Partition messages into: (A) AI Assistant Chats, (B) Work Messages (deduplicated per day/thread/prefix), (C) Personal Messages
         var aiChatMessagesAll: [CapturedMessage] = []
         var workMessagesAll: [CapturedMessage] = []
+        var seenWorkDedupKeys = Set<String>()
         var filteredPersonal7dCount = 0
         var filteredPersonalMap: [String: (acc: String, title: String, count: Int, reason: String)] = [:]
 
@@ -796,6 +837,14 @@ enum WorkIntelligenceEngine {
                     filteredPersonalMap[tKey] = cur
                 }
             } else {
+                // Deduplicate identical DOM scrollback re-captures within the same day & thread so charts never double-count!
+                let dayKey = isoDayKey(for: m.capturedAt)
+                let normPrefix = DatabaseStore.normalizeForSearch(String(m.content.prefix(65)))
+                let dedupKey = "\(dayKey)|\(m.accountID.uuidString)|\(m.threadTitle.lowercased().prefix(36))|\(normPrefix)"
+                if !normPrefix.isEmpty && seenWorkDedupKeys.contains(dedupKey) {
+                    continue
+                }
+                if !normPrefix.isEmpty { seenWorkDedupKeys.insert(dedupKey) }
                 workMessagesAll.append(m)
             }
         }
@@ -931,9 +980,17 @@ enum WorkIntelligenceEngine {
             ))
         }
 
-        // 3B) GODA MiT Meeting Action Items (recent 14 days)
+        // 3B) GODA MiT Meeting Action Items (recent 14 days — filter out legacy raw transcript noise & cap per meeting!)
         for mtg in meetings.prefix(8) {
-            for item in mtg.actionItems where !item.isDone {
+            let cleanItems = mtg.actionItems
+                .filter { !$0.isDone && !isRawTranscriptNoiseAction($0.task, owner: $0.owner) }
+                .sorted { lhs, rhs in
+                    let lScore = (lhs.priority.lowercased() == "high" ? 2 : 0) + (lhs.dueDate != nil ? 1 : 0)
+                    let rScore = (rhs.priority.lowercased() == "high" ? 2 : 0) + (rhs.dueDate != nil ? 1 : 0)
+                    return lScore > rScore
+                }
+                .prefix(5)
+            for item in cleanItems {
                 let key = "mtg:\(mtg.id.uuidString):\(DatabaseStore.normalizeForSearch(item.task).prefix(48))"
                 let high = item.priority.lowercased() == "high"
                 let boosted = boostedLower.contains(mtg.title.lowercased()) ? 8 : 0

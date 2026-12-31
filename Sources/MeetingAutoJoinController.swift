@@ -894,9 +894,80 @@ enum MeetingAutoJoinEngine {
         """
     }
 
+    /// Ultra-lightweight (<0.2ms) in-meeting heartbeat check used AFTER the meeting has already been joined.
+    /// Avoids `querySelectorAll('*')`, `getComputedStyle()`, and `getBoundingClientRect()` completely so
+    /// WebKit WebRTC video calls (Webex/Meet/Teams) stay cool without layout/repaint thrashing!
+    static func buildLightweightInMeetingCheckJS(platform: BotMeetingPlatform) -> String {
+        let safePlatform = jsStringLiteral(platform.rawValue)
+        return """
+        (function() {
+          const PLATFORM = \(safePlatform);
+          const LEAVE_SEL = [
+            'button[aria-label*="Leave" i]',
+            'button[aria-label*="End" i]',
+            'button[aria-label*="Hang up" i]',
+            'button[aria-label*="Rời" i]',
+            'button[aria-label*="Kết thúc" i]',
+            '[data-test*="leave" i]',
+            '[data-tid*="hangup" i]',
+            '[data-tooltip*="Leave" i]',
+            'button[aria-label*="Mute" i]',
+            'button[aria-label*="Unmute" i]',
+            'button[aria-label*="Tắt tiếng" i]',
+            'button[aria-label*="Bật tiếng" i]',
+            '[data-test*="mute" i]'
+          ].join(', ');
+
+          function hasMeetingControls(doc, depth) {
+            if (!doc || depth > 2) return false;
+            try {
+              if (doc.querySelector(LEAVE_SEL)) return true;
+              const frames = doc.querySelectorAll('iframe');
+              for (let i = 0; i < frames.length; i++) {
+                try {
+                  if (frames[i].contentDocument && hasMeetingControls(frames[i].contentDocument, depth + 1)) {
+                    return true;
+                  }
+                } catch (_) {}
+              }
+            } catch (_) {}
+            return false;
+          }
+
+          if (hasMeetingControls(document, 0)) {
+            return JSON.stringify({
+              phase: 'in_meeting',
+              inMeeting: true,
+              ended: false,
+              participantCount: null,
+              detail: 'Đã vào phòng họp (' + PLATFORM + ')'
+            });
+          }
+
+          // Only check ended-meeting markers when controls disappear
+          const txt = ((document.body && document.body.textContent) || '').slice(0, 3000).toLowerCase();
+          const endedPhrases = [
+            'meeting has ended', 'the meeting ended', 'you left the meeting', 'you have left',
+            'call ended', 'cuộc họp đã kết thúc', 'bạn đã rời khỏi cuộc họp', 'đã kết thúc cuộc họp',
+            'host ended the meeting', 'chủ trì đã kết thúc'
+          ];
+          const isEnded = endedPhrases.some(p => txt.includes(p));
+          return JSON.stringify({
+            phase: isEnded ? 'ended' : 'loading',
+            inMeeting: false,
+            ended: isEnded,
+            participantCount: null,
+            detail: isEnded ? 'Cuộc họp đã kết thúc' : 'Đang kiểm tra trạng thái phòng họp…'
+          });
+        })();
+        """
+    }
+
     /// Injected into ALL frames (`forMainFrameOnly: false`) so cross-origin Webex iframes
     /// (e.g. `web.webex.com` embedded inside `ftimeeting.webex.com`) run the exact same state machine
     /// and leave handler, reporting directly to Swift via `window.webkit.messageHandlers.godaBotFrame`.
+    /// Automatically throttles from 2.5s full-join scan -> 10s ultra-lightweight heartbeat once inside the meeting
+    /// to prevent WebKit CPU/GPU heat during long Webex/Meet video calls!
     static func buildCrossOriginFrameAgentJS(
         platform: BotMeetingPlatform,
         displayName: String,
@@ -911,6 +982,8 @@ enum MeetingAutoJoinEngine {
             absentMode: absentMode,
             autoMuteAV: autoMuteAV
         ).trimmingCharacters(in: CharacterSet(charactersIn: " \n\r\t;"))
+        let lightBody = buildLightweightInMeetingCheckJS(platform: platform)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \n\r\t;"))
         let leaveBody = buildLeaveMeetingJS()
             .trimmingCharacters(in: CharacterSet(charactersIn: " \n\r\t;"))
         return """
@@ -919,25 +992,52 @@ enum MeetingAutoJoinEngine {
           if (window.__GODA_SUBFRAME_AGENT__) return;
           window.__GODA_SUBFRAME_AGENT__ = true;
 
-          function runSubframeStep() {
+          let settledInMeetingAt = 0;
+          let timerId = null;
+
+          function scheduleNext(ms) {
+            if (timerId) clearTimeout(timerId);
+            timerId = setTimeout(runSubframeStep, ms);
+          }
+
+          function runSubframeStep(forceFull) {
+            let nextMs = 2500;
             try {
-              const raw = \(stepBody);
-              if (raw && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.godaBotFrame) {
-                window.webkit.messageHandlers.godaBotFrame.postMessage(String(raw));
+              const useLight = !forceFull && settledInMeetingAt > 0 && (Date.now() - settledInMeetingAt) >= 12000;
+              const raw = useLight ? (\(lightBody)) : (\(stepBody));
+              if (raw) {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.godaBotFrame) {
+                  window.webkit.messageHandlers.godaBotFrame.postMessage(String(raw));
+                }
+                try {
+                  const parsed = JSON.parse(String(raw));
+                  if (parsed && parsed.inMeeting) {
+                    if (!settledInMeetingAt) settledInMeetingAt = Date.now();
+                    if ((Date.now() - settledInMeetingAt) >= 12000) nextMs = 10000;
+                  } else if (parsed && parsed.ended) {
+                    settledInMeetingAt = 0;
+                    nextMs = 4000;
+                  } else if (useLight) {
+                    // Controls disappeared — confirm on next fast tick
+                    settledInMeetingAt = 0;
+                    nextMs = 2500;
+                  }
+                } catch (_) {}
               }
             } catch (_) {}
+            scheduleNext(nextMs);
           }
 
           window.addEventListener('message', function(ev) {
             if (ev && ev.data && ev.data.__godaBotCmd === 'leave') {
+              if (timerId) clearTimeout(timerId);
               try { \(leaveBody); } catch (_) {}
             } else if (ev && ev.data && ev.data.__godaBotCmd === 'step') {
-              runSubframeStep();
+              runSubframeStep(true);
             }
           });
 
-          setInterval(runSubframeStep, 2500);
-          setTimeout(runSubframeStep, 1200);
+          scheduleNext(1200);
         })();
         """
     }
@@ -989,6 +1089,7 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     private var notifiedEntered: Bool = false
     private var aloneSince: Date? = nil
     private var endedConfirmCount: Int = 0
+    private var inMeetingPollCounter: Int = 0
     private var stepRunning: Bool = false
     private var isClosingProgrammatically: Bool = false
 
@@ -1087,7 +1188,7 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     func triggerRetryJoinNow() {
         guard isActive, !isSetupLoginMode else { return }
         Task { @MainActor in
-            await runAutoJoinTick()
+            await runAutoJoinTick(forceFull: true)
         }
     }
 
@@ -1232,18 +1333,34 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
         applyStepResult(res, fromSubframe: true)
     }
 
-    private func runAutoJoinTick() async {
+    private func runAutoJoinTick(forceFull: Bool = false) async {
         guard isActive, !isSetupLoginMode, !stepRunning, let wv = webView else { return }
+
+        // CPU-Cooling Optimization: once settled inside the meeting for >= 15s, throttle from 2.5s -> 10s
+        // and run the <0.2ms lightweight check (ZERO querySelectorAll('*') / getBoundingClientRect() layout thrashing!).
+        let isSettledInMeeting: Bool = {
+            guard !forceFull, phase == .inMeeting, let entered = enteredMeetingAt else { return false }
+            return Date().timeIntervalSince(entered) >= 15.0
+        }()
+        if isSettledInMeeting {
+            inMeetingPollCounter += 1
+            if inMeetingPollCounter % 4 != 0 { return } // 4 * 2.5s = 10s heartbeat
+        } else {
+            inMeetingPollCounter = 0
+        }
+
         stepRunning = true
         defer { stepRunning = false }
 
-        let js = MeetingAutoJoinEngine.buildAutoJoinStepJS(
-            platform: currentPlatform,
-            displayName: activeBotDisplayName,
-            email: activeBotEmail,
-            absentMode: isAbsentMode,
-            autoMuteAV: isAbsentMode
-        )
+        let js: String = isSettledInMeeting
+            ? MeetingAutoJoinEngine.buildLightweightInMeetingCheckJS(platform: currentPlatform)
+            : MeetingAutoJoinEngine.buildAutoJoinStepJS(
+                platform: currentPlatform,
+                displayName: activeBotDisplayName,
+                email: activeBotEmail,
+                absentMode: isAbsentMode,
+                autoMuteAV: isAbsentMode
+            )
 
         guard let raw = try? await wv.evaluateJavaScript(js) as? String,
               let data = raw.data(using: .utf8),

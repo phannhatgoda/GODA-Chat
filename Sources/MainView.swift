@@ -279,7 +279,7 @@ struct MainView: View {
                 .environmentObject(app)
         }
         .sheet(isPresented: $app.showOnboardingSheet) {
-            OnboardingView()
+            OnboardingView(isSandboxPreview: app.onboardingPreviewSandbox)
                 .environmentObject(app)
         }
     }

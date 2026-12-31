@@ -703,8 +703,8 @@ enum BridgeScripts {
             const isInsideSidebar = (el) => Boolean(el.closest('#conversationListId, .conv-item, [id*="conv-list" i], [class*="conv-list" i], [data-id="div_Conv_List"], .leftbar, nav, aside'));
             const SIDEBAR_CONCAT_RE = /(?:\\d+\\s*(?:phút|giờ|ngày|tuần)|hôm qua|vừa xong)\\s*(?:Bạn:|[^:]{2,32}:)/i;
             const nodes = msgPane
-              ? msgPane.querySelectorAll('[data-id^="div_Msg_"], .chat-item, .card, .message-view__scroll .msg-item')
-              : document.querySelectorAll('[data-id^="div_Msg_"], .message-view__scroll .chat-item, .message-view__scroll .card');
+              ? msgPane.querySelectorAll('[data-id^="div_Msg_"], .chat-item, .msg-item, .card')
+              : document.querySelectorAll('[data-id^="div_Msg_"], .message-view__scroll .chat-item, .message-view__scroll .msg-item, .message-view__scroll .card');
             let lastSender = 'Thành viên';
             nodes.forEach((n, i) => {
               if (isInsideSidebar(n)) return;
