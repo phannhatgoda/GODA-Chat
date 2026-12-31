@@ -95,6 +95,37 @@ enum BridgeScripts {
             } catch (_) {}
           };
 
+          // 0b) Disable native macOS inline autocorrect/autocapitalize popover on search & text inputs
+          //     so clicking a search result (e.g. Zalo contact list) opens on the 1st click instead of
+          //     having the 1st click swallowed by macOS "[ Word | x ]" correction bubble.
+          const disableInputAutocorrect = (el) => {
+            try {
+              if (!el || el.nodeType !== 1) return;
+              const tag = (el.tagName || '').toUpperCase();
+              if (tag === 'INPUT') {
+                const t = (el.getAttribute('type') || 'text').toLowerCase();
+                if (t === 'text' || t === 'search' || t === 'email' || t === 'url' || t === 'tel' || t === '') {
+                  el.setAttribute('autocorrect', 'off');
+                  el.setAttribute('autocapitalize', 'off');
+                  el.setAttribute('spellcheck', 'false');
+                  el.spellcheck = false;
+                }
+              } else if (el.getAttribute && (el.getAttribute('role') === 'searchbox' || el.getAttribute('role') === 'combobox')) {
+                el.setAttribute('autocorrect', 'off');
+                el.setAttribute('autocapitalize', 'off');
+                el.setAttribute('spellcheck', 'false');
+                el.spellcheck = false;
+              }
+            } catch (_) {}
+          };
+          document.addEventListener('focusin', (e) => disableInputAutocorrect(e.target), true);
+          document.addEventListener('mousedown', (e) => disableInputAutocorrect(e.target), true);
+          document.addEventListener('DOMContentLoaded', () => {
+            try {
+              document.querySelectorAll('input, [role="searchbox"], [role="combobox"]').forEach(disableInputAutocorrect);
+            } catch (_) {}
+          });
+
           const toText = (v) => {
             if (typeof v === 'string') return v;
             if (v == null) return '';
@@ -664,25 +695,36 @@ enum BridgeScripts {
           };
 
           if (ad === 'zalo') {
-            const tEl = document.querySelector('.header-title') || document.querySelector('[data-id="div_Main_TabName"]') || document.querySelector('#header .title');
+            const tEl = document.querySelector('.header-title, [data-id="div_Main_TabName"], #header .title, .threadChat__title');
             threadTitle = cleanNodeText(tEl);
-            const nodes = document.querySelectorAll('[data-id^="div_Msg_"], .chat-item, .message-view__scroll .card, .msg-item');
+            // CRITICAL: Scope strictly to the active RIGHT message pane! Never scrape left sidebar `.conv-item` / `.msg-item`
+            // rows under the currently open chat's title (causes cross-thread misattribution like "Thịnh Metta" getting another group's text!).
+            const msgPane = document.querySelector('#messageViewContainer, #messageView, #messageViewScroll, .message-view__scroll, [data-id="div_MessageView"]');
+            const isInsideSidebar = (el) => Boolean(el.closest('#conversationListId, .conv-item, [id*="conv-list" i], [class*="conv-list" i], [data-id="div_Conv_List"], .leftbar, nav, aside'));
+            const SIDEBAR_CONCAT_RE = /(?:\\d+\\s*(?:phút|giờ|ngày|tuần)|hôm qua|vừa xong)\\s*(?:Bạn:|[^:]{2,32}:)/i;
+            const nodes = msgPane
+              ? msgPane.querySelectorAll('[data-id^="div_Msg_"], .chat-item, .card, .message-view__scroll .msg-item')
+              : document.querySelectorAll('[data-id^="div_Msg_"], .message-view__scroll .chat-item, .message-view__scroll .card');
             let lastSender = 'Thành viên';
             nodes.forEach((n, i) => {
+              if (isInsideSidebar(n)) return;
               const sEl = n.querySelector('.message-sender-name, .sender-name, [data-id="lbl_SenderName"]');
               const sTxt = cleanNodeText(sEl);
               if (sTxt && sTxt.length <= 40) lastSender = sTxt;
               const txtEl = n.querySelector('.text, .message-content, [data-id="lbl_MsgContent"]') || n;
+              const rawTxt = cleanNodeText(txtEl);
+              if (SIDEBAR_CONCAT_RE.test(rawTxt)) return;
               const isMe = n.classList.contains('me') || Boolean(n.closest('.me'));
-              pushMsg(i, isMe ? 'Tôi' : lastSender, isMe, cleanNodeText(txtEl), n);
+              pushMsg(i, isMe ? 'Tôi' : lastSender, isMe, rawTxt, n);
             });
-            // Fallback: read conversation list preview rows so Zalo never returns 0 tin when sitting on chat list
-            if (messages.length === 0) {
-              threadTitle = threadTitle || 'Danh sách hội thoại Zalo';
+            // Only fall back to left conversation list if NO open chat pane exists at all — and never stamp another open chat's title!
+            if (messages.length === 0 && !msgPane) {
+              threadTitle = 'Danh sách hội thoại Zalo';
               document.querySelectorAll('.conv-item, [id^="friend-item-"]').forEach((r, i) => {
                 const name = cleanNodeText(r.querySelector('.conv-item-title__name, .truncate')) || 'Hội thoại Zalo';
                 const snip = cleanNodeText(r.querySelector('.conv-item-body__main, .last-msg, .truncate-2'));
-                if (snip) pushMsg(i, name, false, name + ': ' + snip, r);
+                if (!snip || /^Bạn:/i.test(snip)) return;
+                pushMsg(i, name, false, name + ': ' + snip, r);
               });
             }
           } else if (ad === 'telegram') {
@@ -1258,7 +1300,9 @@ enum BridgeScripts {
           }
 
           // 2) Index visible month-grid day cells AND standalone day-number headers (e.g. "30 Thg11", "02", "07", "28", "1 Thg1")
-          //    so even absolute-positioned OWA week overlays map 100% accurately to the day right above them!
+          //    CRITICAL: On Outlook Web, day numbers are often RIGHT-aligned inside each cell while event pills start at the LEFT edge!
+          //    So we MUST hit-test the pill's horizontal CENTER against real `[role="gridcell"]` rects, or match the same column's day header —
+          //    NEVER bias toward the left (which previously shifted Monday pills onto Sunday!).
           const dayCells = [];
           document.querySelectorAll('[role="gridcell"], [data-date]').forEach(cell => {
             const r = cell.getBoundingClientRect();
@@ -1276,28 +1320,42 @@ enum BridgeScripts {
             if (!/^\\d{1,2}(\\s*thg\\s*\\d{1,2})?$/i.test(t)) return;
             const r = el.getBoundingClientRect();
             // Exclude the left mini-calendar (left < 245) — only index the main month grid!
-            if (r.left < 245 || r.top < 110 || r.width < 8 || r.width > 95 || r.height < 10 || r.height > 36) return;
-            dayHeaders.push({ x: r.left, y: r.top, w: r.width, label: t });
+            if (r.left < 245 || r.top < 110 || r.width < 8 || r.width > 120 || r.height < 10 || r.height > 38) return;
+            // Anchor to parent column cell if present so right-aligned day numbers still cover the full cell width!
+            const hostCell = el.closest('[role="gridcell"], [data-date]') || el.parentElement;
+            const hr = hostCell ? hostCell.getBoundingClientRect() : r;
+            const useCellBounds = hr.width >= 55 && hr.width <= 320 && hr.left >= 200;
+            dayHeaders.push({
+              x: useCellBounds ? hr.left : r.left,
+              right: useCellBounds ? hr.right : (r.left + Math.max(r.width, 80)),
+              cx: useCellBounds ? (hr.left + hr.width / 2) : (r.left + r.width / 2),
+              y: r.top,
+              label: t
+            });
           });
 
-          const findCellDateByPoint = (x, y) => {
+          const findCellDateByRect = (pillRect) => {
+            const cx = pillRect.left + Math.min(pillRect.width * 0.5, 65);
+            const cy = pillRect.top + pillRect.height * 0.5;
+            // 1) Exact strict hit inside [role="gridcell"] (no +/-4 border bleed into previous column!)
             for (const c of dayCells) {
-              if (x >= c.rect.left - 4 && x <= c.rect.right + 4 && y >= c.rect.top - 4 && y <= c.rect.bottom + 4) {
+              if (cx >= c.rect.left + 1 && cx <= c.rect.right - 1 && cy >= c.rect.top + 1 && cy <= c.rect.bottom - 1) {
                 return c.label;
               }
             }
-            // Nearest day-number header above & slightly left of this event pill
+            // 2) Match day header whose cell column horizontally encloses cx (and sits above cy in the same week row)
             let best = null;
             let bestScore = Infinity;
             for (const h of dayHeaders) {
-              const dy = y - h.y;
-              const dx = x - h.x;
-              if (dy >= -4 && dy <= 165 && dx >= -18 && dx <= 240) {
-                const score = dy * 2 + Math.abs(dx);
-                if (score < bestScore) {
-                  bestScore = score;
-                  best = h.label;
-                }
+              const dy = cy - h.y;
+              if (dy < -4 || dy > 180) continue;
+              const insideX = (cx >= h.x - 2 && cx <= h.right + 2);
+              const horizDist = Math.abs(cx - h.cx);
+              if (!insideX && horizDist > 90) continue;
+              const score = dy * 1.5 + (insideX ? 0 : 1000) + horizDist;
+              if (score < bestScore) {
+                bestScore = score;
+                best = h.label;
               }
             }
             return best || '';
@@ -1339,7 +1397,7 @@ enum BridgeScripts {
               cellDateText = cell.getAttribute('data-date') || cell.getAttribute('aria-label') || (cell.innerText || '').split('\\n')[0] || '';
             }
             if (!cellDateText || cellDateText.length > 60) {
-              const geo = findCellDateByPoint(r.left + 10, r.top + r.height / 2);
+              const geo = findCellDateByRect(r);
               if (geo) cellDateText = geo;
             }
 

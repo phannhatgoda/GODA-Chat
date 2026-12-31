@@ -785,7 +785,16 @@ final class AppState: ObservableObject {
             return 0
         }
 
-        let merged = MeetingScheduleEngine.mergeSyncedMeetings(existing: scheduledMeetings, incoming: parsed)
+        // Purge stale OWA entries from the same synced month/calendar before merging so previously misdated rows are cleanly replaced!
+        let cal = Calendar.current
+        let syncedMonths = Set(parsed.map { cal.dateComponents([.year, .month], from: $0.startAt) })
+        let owaPrefix = "owa:\(outlookAcc.name):"
+        let cleanedExisting = scheduledMeetings.filter { item in
+            guard let uid = item.externalUID, uid.hasPrefix(owaPrefix) else { return true }
+            let ym = cal.dateComponents([.year, .month], from: item.startAt)
+            return !syncedMonths.contains(ym)
+        }
+        let merged = MeetingScheduleEngine.mergeSyncedMeetings(existing: cleanedExisting, incoming: parsed)
         scheduledMeetings = merged
         DatabaseStore.shared.saveScheduledMeetings(merged)
         showToast("Đã đồng bộ \(parsed.count) lịch họp trực tiếp từ tab \(outlookAcc.name) (\(extracted.monthHeader.isEmpty ? "Tháng hiện tại" : extracted.monthHeader))!")

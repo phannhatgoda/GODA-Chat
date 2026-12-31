@@ -903,57 +903,98 @@ enum MeetingScheduleEngine {
         return (defMonth, year)
     }
 
+    /// Resolves exact calendar day from Outlook Web `aria-label` FIRST (authoritative date from Outlook!)
+    /// and ONLY falls back to `cellDateText` if `aria-label` lacks a date. Supports Vietnamese spelled-out months
+    /// (e.g. `"21 tháng Mười Hai 2026"`), numeric months (`"21 tháng 12 năm 2026"`), ISO & English dates.
     private static func parseOutlookCellOrAriaDate(aria: String, cellDateText: String, baseMonth: Int, baseYear: Int) -> Date? {
+        if let fromAria = parseSingleOutlookDateString(aria, baseMonth: baseMonth, baseYear: baseYear) {
+            return fromAria
+        }
+        return parseSingleOutlookDateString(cellDateText, baseMonth: baseMonth, baseYear: baseYear, allowBareDay: true)
+    }
+
+    private static func parseSingleOutlookDateString(_ raw: String, baseMonth: Int, baseYear: Int, allowBareDay: Bool = false) -> Date? {
         let cal = Calendar.current
-        let combined = "\(aria) \(cellDateText)"
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
 
         // 1) Explicit ISO YYYY-MM-DD (e.g. data-date or aria)
         if let rx = try? NSRegularExpression(pattern: #"\b(202\d)-(\d{1,2})-(\d{1,2})\b"#),
-           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
-           let yr = Range(m.range(at: 1), in: combined).flatMap({ Int(combined[$0]) }),
-           let mo = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }),
-           let dy = Range(m.range(at: 3), in: combined).flatMap({ Int(combined[$0]) }) {
+           let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           let yr = Range(m.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
+           let mo = Range(m.range(at: 2), in: text).flatMap({ Int(text[$0]) }),
+           let dy = Range(m.range(at: 3), in: text).flatMap({ Int(text[$0]) }) {
             return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
         }
 
-        // 2) Vietnamese full date: "ngày 28 tháng 12 năm 2026" or "28 tháng 12, 2026" or "28 Thg 12 2026"
+        // 2) Vietnamese numeric date: "ngày 28 tháng 12 năm 2026" or "28 tháng 12, 2026" or "28 Thg 12 2026"
         if let rx = try? NSRegularExpression(pattern: #"(?:ngày\s*)?(\d{1,2})\s*(?:tháng|thg)\s*(\d{1,2})(?:[\s,]+(?:năm\s*)?(202\d))?"#, options: [.caseInsensitive]),
-           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
-           let dy = Range(m.range(at: 1), in: combined).flatMap({ Int(combined[$0]) }),
-           let mo = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }),
+           let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           let dy = Range(m.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
+           let mo = Range(m.range(at: 2), in: text).flatMap({ Int(text[$0]) }),
            (1...31).contains(dy), (1...12).contains(mo) {
-            var yr = Range(m.range(at: 3), in: combined).flatMap { Int(combined[$0]) } ?? baseYear
-            if Range(m.range(at: 3), in: combined) == nil {
+            var yr = Range(m.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? baseYear
+            if Range(m.range(at: 3), in: text) == nil {
                 if baseMonth == 12 && mo == 1 { yr = baseYear + 1 }
                 else if baseMonth == 1 && mo == 12 { yr = baseYear - 1 }
             }
             return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
         }
 
+        // 2b) Vietnamese SPELLED-OUT months used by Outlook Web aria-labels:
+        // e.g. "Thứ Hai, 21 tháng Mười Hai 2026" or "ngày 21 tháng mười hai, năm 2026"
+        let vnSpelledMonths: [(String, Int)] = [
+            ("mười hai", 12), ("mười một", 11), ("mười", 10),
+            ("chín", 9), ("tám", 8), ("bảy", 7), ("sáu", 6),
+            ("năm", 5), ("tư", 4), ("ba", 3), ("hai", 2), ("giêng", 1), ("một", 1)
+        ]
+        let lowText = text.lowercased()
+        for (word, mo) in vnSpelledMonths {
+            let pat = #"(?:ngày\s*)?(\d{1,2})\s*tháng\s*"# + NSRegularExpression.escapedPattern(for: word) + #"(?:[\s,]+(?:năm\s*)?(202\d))?"#
+            if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+               let m = rx.firstMatch(in: lowText, range: NSRange(lowText.startIndex..<lowText.endIndex, in: lowText)),
+               let dy = Range(m.range(at: 1), in: lowText).flatMap({ Int(lowText[$0]) }),
+               (1...31).contains(dy) {
+                var yr = Range(m.range(at: 2), in: lowText).flatMap { Int(lowText[$0]) } ?? baseYear
+                if Range(m.range(at: 2), in: lowText) == nil {
+                    if baseMonth == 12 && mo == 1 { yr = baseYear + 1 }
+                    else if baseMonth == 1 && mo == 12 { yr = baseYear - 1 }
+                }
+                return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
+            }
+        }
+
         // 3) dd/MM/yyyy or dd/MM
         if let rx = try? NSRegularExpression(pattern: #"\b(\d{1,2})/(\d{1,2})(?:/(202\d))?\b"#),
-           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
-           let dy = Range(m.range(at: 1), in: combined).flatMap({ Int(combined[$0]) }),
-           let mo = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }),
+           let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           let dy = Range(m.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
+           let mo = Range(m.range(at: 2), in: text).flatMap({ Int(text[$0]) }),
            (1...31).contains(dy), (1...12).contains(mo) {
-            let yr = Range(m.range(at: 3), in: combined).flatMap { Int(combined[$0]) } ?? baseYear
+            let yr = Range(m.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? baseYear
             return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
         }
 
-        // 4) English: "December 28, 2026"
+        // 4) English: "December 28, 2026" or "28 December 2026"
         let enMonths = ["january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12]
-        if let rx = try? NSRegularExpression(pattern: #"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,\s*(202\d))?"#, options: [.caseInsensitive]),
-           let m = rx.firstMatch(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)),
-           let moStr = Range(m.range(at: 1), in: combined).map({ String(combined[$0]).lowercased() }),
+        if let rx = try? NSRegularExpression(pattern: #"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,?\s*(202\d))?"#, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           let moStr = Range(m.range(at: 1), in: text).map({ String(text[$0]).lowercased() }),
            let mo = enMonths[moStr],
-           let dy = Range(m.range(at: 2), in: combined).flatMap({ Int(combined[$0]) }) {
-            let yr = Range(m.range(at: 3), in: combined).flatMap { Int(combined[$0]) } ?? baseYear
+           let dy = Range(m.range(at: 2), in: text).flatMap({ Int(text[$0]) }) {
+            let yr = Range(m.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? baseYear
+            return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
+        }
+        if let rx = try? NSRegularExpression(pattern: #"\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December)(?:,?\s*(202\d))?"#, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           let dy = Range(m.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
+           let moStr = Range(m.range(at: 2), in: text).map({ String(text[$0]).lowercased() }),
+           let mo = enMonths[moStr] {
+            let yr = Range(m.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? baseYear
             return cal.date(from: DateComponents(year: yr, month: mo, day: dy))
         }
 
-        // 5) Bare day number inside month cell (e.g. "03", "28", "1 Thg1")
-        let cellTrim = cellDateText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let dy = Int(cellTrim), (1...31).contains(dy) {
+        // 5) Bare day number inside month cell (e.g. "03", "28")
+        if allowBareDay, let dy = Int(text), (1...31).contains(dy) {
             return cal.date(from: DateComponents(year: baseYear, month: baseMonth, day: dy))
         }
         return nil

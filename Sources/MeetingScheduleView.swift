@@ -138,51 +138,97 @@ struct MeetingScheduleView: View {
         }
     }
 
-    // MARK: - Clean Single-Row Executive Header & Grouped Sync Menu
+    // MARK: - Unified Notion/Apple-Calendar Top Toolbar (Month Nav + Compact Actions in ONE clean bar)
 
     private var headerAndSyncBar: some View {
-        HStack(alignment: .center, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Lịch họp")
+        let cal = Calendar.current
+        return HStack(alignment: .center, spacing: 10) {
+            if vm.viewMode == .month {
+                HStack(spacing: 6) {
+                    HStack(spacing: 2) {
+                        Button {
+                            if let prev = cal.date(byAdding: .month, value: -1, to: vm.displayedMonth) {
+                                vm.displayedMonth = prev
+                            }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: fs(12), weight: .semibold))
+                                .foregroundColor(GodaTheme.navy)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Divider().frame(height: 14)
+
+                        Button {
+                            if let next = cal.date(byAdding: .month, value: 1, to: vm.displayedMonth) {
+                                vm.displayedMonth = next
+                            }
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: fs(12), weight: .semibold))
+                                .foregroundColor(GodaTheme.navy)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.2)))
+
+                    Button("Hôm nay") {
+                        vm.displayedMonth = Date()
+                        vm.selectedDay = cal.startOfDay(for: Date())
+                    }
+                    .font(.system(size: fs(11.5), weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Text(formatMonthTitle(vm.displayedMonth))
+                        .font(.system(size: fs(19), weight: .bold))
+                        .foregroundColor(GodaTheme.navy)
+                        .padding(.leading, 4)
+                }
+            } else {
+                Text("Lịch họp sắp tới")
                     .font(.system(size: fs(19), weight: .bold))
                     .foregroundColor(GodaTheme.navy)
+            }
+
+            if upcomingMeetings.count > 0 {
                 Text("\(upcomingMeetings.count) sắp tới")
-                    .font(.system(size: fs(11), weight: .semibold))
+                    .font(.system(size: fs(10.5), weight: .semibold))
                     .foregroundColor(GodaTheme.royalBlue)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color(hex: "#EFF6FF"), in: Capsule())
-                if conflictMeetingCount > 0 {
-                    Label("\(conflictMeetingCount) trùng lịch", systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: fs(11), weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(Color.red, in: Capsule())
-                }
-                if sleepGuard.isPreventingSleep {
-                    Label(sleepGuard.activeReasonLabel, systemImage: "bolt.shield.fill")
-                        .font(.system(size: fs(10.5), weight: .semibold))
-                        .foregroundColor(GodaTheme.goldText)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(GodaTheme.goldTint, in: Capsule())
-                        .overlay(Capsule().stroke(GodaTheme.goldHover.opacity(0.45), lineWidth: 0.7))
-                        .lineLimit(1)
-                }
-                if app.isSyncingCalendars || vm.isParsing {
-                    HStack(spacing: 5) {
-                        ProgressView().scaleEffect(0.55).frame(width: 13, height: 13)
-                        Text(vm.isParsing ? "Đang phân tích…" : "Đang đồng bộ…")
-                            .font(.system(size: fs(11)))
-                            .foregroundColor(.secondary)
-                    }
-                }
+            }
+            if conflictMeetingCount > 0 {
+                Label("\(conflictMeetingCount) trùng", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: fs(10.5), weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.red, in: Capsule())
+            }
+            if sleepGuard.isPreventingSleep {
+                Label("Chống ngủ", systemImage: "bolt.shield.fill")
+                    .font(.system(size: fs(10.5), weight: .semibold))
+                    .foregroundColor(GodaTheme.goldText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(GodaTheme.goldTint, in: Capsule())
+                    .overlay(Capsule().stroke(GodaTheme.goldHover.opacity(0.45), lineWidth: 0.7))
+                    .help(sleepGuard.activeReasonLabel)
+            }
+            if app.isSyncingCalendars || vm.isParsing {
+                ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
             }
 
             Spacer(minLength: 8)
 
-            // Grouped Calendar Sync Menu (replaces 5 noisy stacked buttons!)
+            // Grouped Calendar Sync Menu
             Menu {
                 Button {
                     Task { _ = await app.syncOutlookWebCalendar() }
@@ -210,17 +256,17 @@ struct MeetingScheduleView: View {
                 Toggle("Tự đồng bộ mỗi 15 phút", isOn: $app.config.enableAppleCalendarSync)
                     .onChange(of: app.config.enableAppleCalendarSync) { _, _ in app.saveConfig() }
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: fs(11), weight: .semibold))
                     Text("Đồng bộ")
                         .font(.system(size: fs(11.5), weight: .semibold))
                 }
                 .foregroundColor(GodaTheme.navy)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.2)))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -231,18 +277,18 @@ struct MeetingScheduleView: View {
             Button {
                 vm.showAutoJoinPopover.toggle()
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "person.wave.2.fill")
-                        .font(.system(size: fs(11)))
+                        .font(.system(size: fs(10.5)))
                         .foregroundColor(GodaTheme.goldBronze)
                     Text("Bot họp")
                         .font(.system(size: fs(11.5), weight: .semibold))
                         .foregroundColor(GodaTheme.navy)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(GodaTheme.goldTint.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(GodaTheme.gold.opacity(0.5)))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(GodaTheme.goldTint.opacity(0.75), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(GodaTheme.gold.opacity(0.5)))
             }
             .buttonStyle(.plain)
             .popover(isPresented: $vm.showAutoJoinPopover) {
@@ -257,20 +303,20 @@ struct MeetingScheduleView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: fs(11)))
+                        .font(.system(size: fs(10.5)))
                     Text("Dán / Ảnh")
                         .font(.system(size: fs(11.5), weight: .semibold))
                 }
                 .foregroundColor(vm.showQuickIngestEditor ? .white : GodaTheme.navy)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(vm.showQuickIngestEditor ? GodaTheme.goldBronze : Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(vm.showQuickIngestEditor ? GodaTheme.goldBronze : Color.secondary.opacity(0.2)))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(vm.showQuickIngestEditor ? GodaTheme.goldBronze : Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(vm.showQuickIngestEditor ? GodaTheme.goldBronze : Color.secondary.opacity(0.2)))
             }
             .buttonStyle(.plain)
             .help("Dán đoạn chat, link họp, ảnh chụp màn hình hoặc file .ics để AI tự tạo lịch")
 
-            // Desktop Typography Scaler (A- | 100% | A+) synced with GODA MiT!
+            // Desktop Typography Scaler (A- | 100% | A+)
             HStack(spacing: 2) {
                 Button {
                     app.config.mitFontScale = max(0.88, round((app.config.mitFontScale - 0.08) * 100) / 100)
@@ -297,12 +343,12 @@ struct MeetingScheduleView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.2)))
 
-            // Segmented View Mode Switcher: Lịch tháng | Danh sách
+            // Segmented View Mode Switcher: Tháng | Danh sách
             HStack(spacing: 2) {
                 ForEach([MeetingScheduleVM.ViewMode.month, .list], id: \.self) { mode in
                     let selected = vm.viewMode == mode
@@ -311,24 +357,19 @@ struct MeetingScheduleView: View {
                             vm.viewMode = mode
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: mode == .month ? "calendar" : "list.bullet")
-                                .font(.system(size: fs(10.5)))
-                            Text(mode.rawValue)
-                                .font(.system(size: fs(11.5), weight: .semibold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(selected ? GodaTheme.navy : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                        .foregroundColor(selected ? .white : .primary)
+                        Text(mode == .month ? "Tháng" : "Danh sách")
+                            .font(.system(size: fs(11.5), weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(selected ? GodaTheme.navy : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                            .foregroundColor(selected ? .white : .primary)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(2)
-            .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
+            .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
 
-            // Single Crisp Primary CTA
             Button {
                 var comps = Calendar.current.dateComponents([.year, .month, .day], from: vm.selectedDay)
                 comps.hour = 9; comps.minute = 0
@@ -340,12 +381,12 @@ struct MeetingScheduleView: View {
                     remindBeforeMinutes: app.config.defaultMeetingRemindMinutes
                 )
             } label: {
-                Label("Thêm lịch", systemImage: "plus")
+                Label("Thêm", systemImage: "plus")
                     .font(.system(size: fs(11.5), weight: .bold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(GodaTheme.royalBlue, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.vertical, 5.5)
+                    .background(GodaTheme.royalBlue, in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain)
         }
@@ -462,132 +503,88 @@ struct MeetingScheduleView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(GodaTheme.gold.opacity(0.48), lineWidth: 1))
     }
 
-    // MARK: - 2-Column Executive Monthly Calendar Workspace (Left Month Grid | Right Day Detail Sidebar)
+    // MARK: - Full-Bleed Edge-to-Edge Apple/Notion-Calendar Month Workspace (ZERO dead whitespace!)
 
     private var monthTwoColumnWorkspace: some View {
-        let cal = Calendar.current
-        let monthTitle = formatMonthTitle(vm.displayedMonth)
         let days = buildMonthGridDays(for: vm.displayedMonth)
-        let monthMeetings = app.scheduledMeetings.filter {
-            cal.isDate($0.startAt, equalTo: vm.displayedMonth, toGranularity: .month)
-        }
-        let weekdays = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "CN"]
+        let weekCount = max(1, days.count / 7)
+        let weekdays = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ nhật"]
 
         return HStack(spacing: 0) {
-            // LEFT COLUMN: Crisp Executive Monthly Calendar Card
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // Month Navigation Header
-                    HStack(spacing: 10) {
-                        HStack(spacing: 4) {
-                            Button {
-                                if let prev = cal.date(byAdding: .month, value: -1, to: vm.displayedMonth) {
-                                    vm.displayedMonth = prev
+            // LEFT COLUMN: Full-bleed edge-to-edge hairline Calendar filling 100% height!
+            GeometryReader { geo in
+                let headerH: CGFloat = 34
+                let footerH: CGFloat = 30
+                let rowH = max(92, floor((geo.size.height - headerH - footerH) / CGFloat(weekCount)))
+
+                VStack(spacing: 0) {
+                    // Crisp Weekday Header Strip
+                    HStack(spacing: 0) {
+                        ForEach(Array(weekdays.enumerated()), id: \.offset) { idx, wd in
+                            let isWeekend = idx >= 5
+                            Text(wd)
+                                .font(.system(size: fs(11.5), weight: .semibold))
+                                .foregroundColor(isWeekend ? GodaTheme.goldText : Color(hex: "#64748B"))
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                                .padding(.trailing, 10)
+                                .frame(height: headerH)
+                                .background(isWeekend ? Color(hex: "#FAF9F6") : Color(NSColor.windowBackgroundColor))
+                                .overlay(alignment: .trailing) {
+                                    if idx < 6 { Rectangle().fill(Color(hex: "#E2E8F0")).frame(width: 0.5) }
                                 }
-                            } label: {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: fs(12), weight: .semibold))
-                                    .frame(width: 28, height: 28)
-                                    .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.18)))
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                if let next = cal.date(byAdding: .month, value: 1, to: vm.displayedMonth) {
-                                    vm.displayedMonth = next
-                                }
-                            } label: {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: fs(12), weight: .semibold))
-                                    .frame(width: 28, height: 28)
-                                    .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.18)))
-                            }
-                            .buttonStyle(.plain)
                         }
-
-                        Text(monthTitle)
-                            .font(.system(size: fs(18), weight: .bold))
-                            .foregroundColor(GodaTheme.navy)
-
-                        Button("Hôm nay") {
-                            vm.displayedMonth = Date()
-                            vm.selectedDay = cal.startOfDay(for: Date())
-                        }
-                        .font(.system(size: fs(11.5), weight: .semibold))
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Spacer()
-
-                        Text("\(monthMeetings.count) cuộc họp trong tháng")
-                            .font(.system(size: fs(11.5), weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color(NSColor.windowBackgroundColor), in: Capsule())
-                            .overlay(Capsule().stroke(Color.secondary.opacity(0.14)))
+                    }
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(Color(hex: "#CBD5E1")).frame(height: 0.75)
                     }
 
-                    // Calendar Grid Card
+                    // Full-Height Edge-to-Edge Hairline Week Rows
                     VStack(spacing: 0) {
-                        // Weekday Headers
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
-                            ForEach(Array(weekdays.enumerated()), id: \.offset) { idx, wd in
-                                let isWeekend = idx >= 5
-                                Text(wd)
-                                    .font(.system(size: fs(11.5), weight: .semibold))
-                                    .foregroundColor(isWeekend ? GodaTheme.goldText : .secondary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .background(isWeekend ? GodaTheme.goldTint.opacity(0.32) : Color(hex: "#F8FAFC"))
+                        ForEach(0..<weekCount, id: \.self) { wk in
+                            HStack(spacing: 0) {
+                                ForEach(0..<7, id: \.self) { col in
+                                    let idx = wk * 7 + col
+                                    if idx < days.count {
+                                        monthDayCell(day: days[idx], cellHeight: rowH, isLastCol: col == 6, isLastRow: wk == weekCount - 1)
+                                    }
+                                }
                             }
                         }
-
-                        Divider()
-
-                        // Day Cells
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 7), spacing: 5) {
-                            ForEach(days, id: \.self) { day in
-                                monthDayCell(day: day)
-                            }
-                        }
-                        .padding(8)
                     }
-                    .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.secondary.opacity(0.14), lineWidth: 1))
-                    .shadow(color: Color(hex: "#132248").opacity(0.05), radius: 12, y: 3)
 
-                    // Compact Legend
+                    // Ultra-clean slim bottom status legend
                     HStack(spacing: 16) {
                         legendDot(color: GodaTheme.royalBlue, label: "Họp Online (Meet / Teams / Zoom / Webex)")
                         legendDot(color: GodaTheme.goldBronze, label: "Trực tiếp / Zalo / Khác")
                         legendDot(color: .red, label: "Trùng lịch")
                         Spacer()
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 14)
+                    .frame(height: footerH)
+                    .background(Color(hex: "#F8FAFC"))
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(Color(hex: "#E2E8F0")).frame(height: 0.5)
+                    }
                 }
-                .padding(20)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(hex: "#F8FAFC"))
+            .background(Color(NSColor.windowBackgroundColor))
 
             VerticalDragDivider(
                 value: $app.config.mitCalendarSidebarWidth,
-                range: 320...540,
+                range: 330...540,
                 resetValue: 395,
                 onEnded: { app.saveConfig() }
             )
 
-            // RIGHT COLUMN: Dedicated Resizable Selected-Day Agenda Sidebar
+            // RIGHT COLUMN: Clean Apple-Calendar-style Day Agenda Inspector
             selectedDayDetailSidebar
                 .frame(width: CGFloat(app.config.mitCalendarSidebarWidth))
                 .background(Color(NSColor.windowBackgroundColor))
         }
     }
 
-    private func monthDayCell(day: Date) -> some View {
+    private func monthDayCell(day: Date, cellHeight: CGFloat, isLastCol: Bool, isLastRow: Bool) -> some View {
         let cal = Calendar.current
         let inMonth = cal.isDate(day, equalTo: vm.displayedMonth, toGranularity: .month)
         let isToday = cal.isDateInToday(day)
@@ -598,39 +595,40 @@ struct MeetingScheduleView: View {
             .filter { cal.isDate($0.startAt, inSameDayAs: day) }
             .sorted { $0.startAt < $1.startAt }
         let hasDayConflict = dayEvents.contains { !(conflictsMap[$0.id] ?? []).isEmpty }
+        let maxVisibleEvents = cellHeight >= 135 ? 4 : (cellHeight >= 110 ? 3 : 2)
 
         return Button {
             vm.selectedDay = day
             if !inMonth { vm.displayedMonth = day }
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
+                // Top-Right Date Numeral (Apple Calendar / Notion Calendar layout!)
                 HStack(spacing: 4) {
-                    Text("\(cal.component(.day, from: day))")
-                        .font(.system(size: fs(13), weight: isToday || isSelected ? .bold : .semibold))
-                        .foregroundColor(isToday ? .white : (inMonth ? (isWeekend ? GodaTheme.goldText : GodaTheme.navy) : .secondary.opacity(0.38)))
-                        .frame(width: 26, height: 26)
-                        .background(
-                            isToday
-                                ? AnyShapeStyle(LinearGradient(colors: [GodaTheme.navy, GodaTheme.royalBlue], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                : AnyShapeStyle(Color.clear),
-                            in: Circle()
-                        )
-                    Spacer()
                     if hasDayConflict {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: fs(10)))
+                            .font(.system(size: fs(9.5)))
                             .foregroundColor(.red)
-                    } else if dayEvents.count > 0 {
-                        Text("\(dayEvents.count)")
-                            .font(.system(size: fs(10), weight: .bold))
-                            .foregroundColor(GodaTheme.royalBlue)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color(hex: "#EFF6FF"), in: Capsule())
                     }
+                    Spacer()
+                    let dayNum = cal.component(.day, from: day)
+                    let labelStr = (dayNum == 1 && !inMonth) ? "1 Thg \(cal.component(.month, from: day))" : "\(dayNum)"
+                    Text(labelStr)
+                        .font(.system(size: fs(12.5), weight: isToday || isSelected ? .bold : .medium))
+                        .foregroundColor(
+                            isToday ? .white : (inMonth ? (isWeekend ? GodaTheme.goldText : GodaTheme.navy) : Color(hex: "#94A3B8").opacity(0.65))
+                        )
+                        .padding(.horizontal, dayNum == 1 && !inMonth ? 6 : 0)
+                        .frame(minWidth: 25, minHeight: 25)
+                        .background(
+                            isToday
+                                ? AnyShapeStyle(GodaTheme.royalBlue)
+                                : AnyShapeStyle(Color.clear),
+                            in: Capsule()
+                        )
                 }
+                .padding(.bottom, 1)
 
-                ForEach(dayEvents.prefix(2)) { ev in
+                ForEach(dayEvents.prefix(maxVisibleEvents)) { ev in
                     let evConflict = !(conflictsMap[ev.id] ?? []).isEmpty
                     let tint: Color = evConflict
                         ? .red
@@ -640,46 +638,51 @@ struct MeetingScheduleView: View {
                             .fill(tint)
                             .frame(width: 3, height: 14)
                         Text(formatTime(ev.startAt))
-                            .font(.system(size: fs(10), weight: .bold, design: .monospaced))
+                            .font(.system(size: fs(10.5), weight: .semibold, design: .monospaced))
                             .foregroundColor(tint)
                         Text(ev.title)
-                            .font(.system(size: fs(10.5), weight: .medium))
+                            .font(.system(size: fs(11), weight: .medium))
                             .foregroundColor(GodaTheme.navy)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 5)
                     .padding(.vertical, 3)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
                 }
 
-                if dayEvents.count > 2 {
-                    Text("+\(dayEvents.count - 2) cuộc họp")
-                        .font(.system(size: fs(9.5), weight: .semibold))
+                if dayEvents.count > maxVisibleEvents {
+                    Text("+\(dayEvents.count - maxVisibleEvents) nữa")
+                        .font(.system(size: fs(10), weight: .semibold))
                         .foregroundColor(.secondary)
                         .padding(.leading, 4)
                 }
 
                 Spacer(minLength: 0)
             }
-            .padding(7)
-            .frame(maxWidth: .infinity, minHeight: max(92, 92 * fontScale), alignment: .topLeading)
+            .padding(.horizontal, 6)
+            .padding(.top, 5)
+            .padding(.bottom, 4)
+            .frame(maxWidth: .infinity, minHeight: cellHeight, maxHeight: cellHeight, alignment: .topLeading)
             .background(
                 isSelected
-                    ? Color(hex: "#EFF6FF")
+                    ? Color(hex: "#EFF6FF").opacity(0.75)
                     : (inMonth
-                        ? (isWeekend ? GodaTheme.goldTint.opacity(0.20) : Color(NSColor.windowBackgroundColor))
-                        : Color(hex: "#F8FAFC").opacity(0.6)),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        ? (isWeekend ? Color(hex: "#FAF9F6") : Color(NSColor.windowBackgroundColor))
+                        : Color(hex: "#F8FAFC"))
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(
-                        isSelected ? GodaTheme.royalBlue : (isToday ? GodaTheme.royalBlue.opacity(0.45) : Color.secondary.opacity(0.12)),
-                        lineWidth: isSelected ? 1.8 : 0.8
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .top) {
+                if isSelected {
+                    Rectangle().fill(GodaTheme.royalBlue).frame(height: 2.5)
+                }
+            }
+            .overlay(alignment: .trailing) {
+                if !isLastCol { Rectangle().fill(Color(hex: "#E2E8F0")).frame(width: 0.5) }
+            }
+            .overlay(alignment: .bottom) {
+                if !isLastRow { Rectangle().fill(Color(hex: "#E2E8F0")).frame(height: 0.5) }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -995,13 +998,23 @@ struct MeetingScheduleView: View {
                 }
             }
         }
-        .padding(14)
-        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 13))
+        .padding(.vertical, 13)
+        .padding(.trailing, 14)
+        .padding(.leading, 16)
+        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(alignment: .leading) {
+            let railColor: Color = hasConflict ? .red : (isLiveNow ? .red : ((item.platform == .msTeams || item.platform == .googleMeet || item.platform == .zoom || item.platform == .webex) ? GodaTheme.royalBlue : GodaTheme.goldBronze))
+            RoundedRectangle(cornerRadius: 2)
+                .fill(railColor)
+                .frame(width: 4)
+                .padding(.vertical, 8)
+                .padding(.leading, 5)
+        }
         .overlay(
-            RoundedRectangle(cornerRadius: 13)
-                .stroke(hasConflict ? Color.red.opacity(0.55) : (isLiveNow ? GodaTheme.goldBronze.opacity(0.8) : Color.secondary.opacity(0.16)), lineWidth: hasConflict || isLiveNow ? 1.5 : 1)
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(hasConflict ? Color.red.opacity(0.45) : (isLiveNow ? GodaTheme.goldBronze.opacity(0.75) : Color(hex: "#E2E8F0")), lineWidth: hasConflict || isLiveNow ? 1.4 : 1)
         )
-        .shadow(color: Color(hex: "#132248").opacity(0.04), radius: 6, y: 2)
+        .shadow(color: Color(hex: "#132248").opacity(0.03), radius: 5, y: 1)
         .opacity(isPast ? 0.72 : 1.0)
     }
 

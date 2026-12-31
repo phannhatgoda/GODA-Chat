@@ -27,6 +27,7 @@ struct AIActionPayload: Codable {
     var priority: String?
     var sourceThread: String?
     var accountName: String?
+    var evidence: String?
 }
 
 struct AIRiskPayload: Codable {
@@ -239,14 +240,16 @@ enum AIEngine {
     }
 
     /// Deduplicates messages whose sanitized content starts identically (e.g. FPT Chat preview rows repeated).
+    /// Also repairs legacy misattributed Zalo sidebar preview rows BEFORE feeding into AI/offline analysis.
     private static func cleanAndDedupMessages(_ messages: [CapturedMessage]) -> [CapturedMessage] {
         var seen = Set<String>()
         var result: [CapturedMessage] = []
-        for m in messages {
+        for rawMsg in messages {
+            let m = rawMsg.adapter == "zalo" ? repairMisattributedSidebarPreview(rawMsg) : rawMsg
             let cleanContent = sanitizeText(m.content)
             guard cleanContent.count >= 4 else { continue }
             if cleanContent.contains("margin-top:") || cleanContent.contains("font-family:") { continue }
-            let key = "\(m.accountID.uuidString)|\(cleanContent.lowercased().prefix(55))"
+            let key = "\(m.accountID.uuidString)|\(m.threadTitle.lowercased().prefix(40))|\(cleanContent.lowercased().prefix(55))"
             if seen.contains(key) { continue }
             seen.insert(key)
             var copy = m
@@ -441,18 +444,11 @@ enum AIEngine {
                         messageCount: threadMapCount["\(t.accountName ?? "")||\(title)"] ?? 0
                     )
                 }
-                let actions = (payload.actionItems ?? []).compactMap { a -> DigestActionItem? in
-                    guard let title = a.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
-                    let validDue = validateDueDate(a.dueDate)
-                    return DigestActionItem(
-                        title: title,
-                        owner: a.owner ?? "Tôi",
-                        dueDate: validDue,
-                        priority: (a.priority ?? "medium").lowercased(),
-                        sourceThread: a.sourceThread ?? "Chat",
-                        accountName: a.accountName ?? (accountNames.first ?? "Chat")
-                    )
-                }
+                let actions = verifyAndGroundActionItems(
+                    payload.actionItems ?? [],
+                    against: cleaned,
+                    fallbackAccountName: accountNames.first ?? "Chat"
+                )
                 let risks = (payload.risks ?? []).compactMap { rk -> DigestRiskItem? in
                     guard let t = rk.title, !t.isEmpty else { return nil }
                     return DigestRiskItem(title: t, detail: rk.detail ?? "", sourceThread: rk.sourceThread ?? "Chat")
@@ -517,28 +513,233 @@ enum AIEngine {
         let engineUsed: String
     }
 
+    /// Detects pure short social acknowledgments (e.g. `"Phan Nhat: @Trần Tuấn Sơn okei e"`, `"ok em"`, `"dạ cảm ơn"`)
+    /// that NEVER represent an actionable task.
+    static func isPureAcknowledgment(_ raw: String) -> Bool {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return true }
+        // Strip leading speaker label "Name: "
+        if let colonRange = s.range(of: ": "), s.distance(from: s.startIndex, to: colonRange.lowerBound) <= 40 {
+            s = String(s[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Strip @mentions (up to 4 capitalized words after @)
+        if let rx = try? NSRegularExpression(pattern: #"@[\p{L}0-9._-]+(?:\s+[\p{Lu}][\p{L}0-9._-]*){0,3}"#, options: []) {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: " ")
+        }
+        let norm = DatabaseStore.normalizeForSearch(s)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if norm.isEmpty { return true }
+        let ackPhrases: Set<String> = [
+            "ok", "oke", "okei", "okey", "okay", "okie",
+            "ok e", "ok em", "ok a", "ok anh", "ok chi", "ok c", "ok ban", "ok b", "ok nha", "ok nhe", "ok a nha", "ok a nhe",
+            "oke e", "oke em", "oke a", "oke anh", "oke chi", "oke nha", "oke nhe",
+            "okei e", "okei em", "okei a", "okei anh", "okei nha", "okei nhe",
+            "da", "da v", "da vang", "da ok", "da oke", "da okei", "da a", "da em", "da cam on", "da em cam on", "da em cam on a", "da em cam on anh",
+            "vang", "vang a", "yes", "yup", "done", "noted", "got it", "roi", "roi a", "roi e", "roi em", "da nhan", "da ro",
+            "thanks", "thank you", "tks", "tk", "cam on", "cam on anh", "cam on chi", "cam on em", "cam on a", "cam on ban"
+        ]
+        if ackPhrases.contains(norm) { return true }
+        return norm.count <= 4
+    }
+
+    /// Meaningful domain/content tokens used for strict evidence grounding between an AI action item and real messages.
+    static func meaningfulGroundingTokens(_ text: String) -> Set<String> {
+        let stopWords: Set<String> = [
+            "gui", "cho", "anh", "chi", "em", "toi", "ban", "cua", "voi", "cac", "nay", "kia",
+            "nhom", "viec", "can", "lam", "de", "va", "la", "co", "khong", "da", "se", "duoc",
+            "trong", "ve", "tu", "den", "sau", "truoc", "hom", "mot", "nhung", "nguoi", "dung",
+            "xu", "ly", "theo", "doi", "phan", "bo", "them", "lai", "nhe", "nha", "roi", "chua",
+            "ngay", "gio", "phut", "luc", "khi", "neu", "thi", "cung", "con", "dang", "nhu",
+            "tat", "ca", "moi", "hay", "hoac", "nhieu", "hon", "nhat", "rat", "qua", "xong",
+            "chat", "mail", "tin", "nhan", "hoat", "dong", "thong", "lien", "quan", "nhanh"
+        ]
+        let norm = DatabaseStore.normalizeForSearch(text)
+        let parts = norm.components(separatedBy: CharacterSet.alphanumerics.inverted)
+        var out = Set<String>()
+        for p in parts where p.count >= 2 {
+            if stopWords.contains(p) { continue }
+            // Keep 2-char tokens only when alphabetic domain codes (it, hr, qa, ai, mr, ck, ok) or 3+ chars
+            if p.count == 2 && p.allSatisfy(\.isNumber) { continue }
+            out.insert(p)
+        }
+        return out
+    }
+
+    /// Finds the single real message in `messages` that genuinely supports an action item (title + optional evidence).
+    /// Returns `nil` when NO real actionable message matches — eliminating LLM hallucinations from stale memory!
+    static func findBestGroundedSource(
+        title: String,
+        evidence: String?,
+        accountName: String,
+        sourceThread: String,
+        in messages: [CapturedMessage]
+    ) -> CapturedMessage? {
+        let titleTokens = meaningfulGroundingTokens(title)
+        let evidenceTokens = meaningfulGroundingTokens(evidence ?? "")
+        let combinedQueryTokens = titleTokens.union(evidenceTokens)
+        guard !combinedQueryTokens.isEmpty else { return nil }
+
+        let normEvidence = DatabaseStore.normalizeForSearch(evidence ?? "")
+        let evidenceNeedle: String? = normEvidence.count >= 12 ? String(normEvidence.prefix(24)) : nil
+        let targetAccLow = accountName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetThreadLow = sourceThread.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var bestMsg: CapturedMessage?
+        var bestScore: Int = 0
+
+        for rawMsg in messages {
+            let m = rawMsg.adapter == "zalo" ? repairMisattributedSidebarPreview(rawMsg) : rawMsg
+            let isMeeting = (m.accountName == "GODA MiT")
+            if !isMeeting {
+                if isPureAcknowledgment(m.content) { continue }
+                let cls = classifyNeedsReply(content: m.content, title: m.threadTitle, isMe: false)
+                if cls.reason == "Thông báo / CC" { continue }
+            }
+
+            let haystack = "\(m.threadTitle) \(m.sender) \(m.content)"
+            let msgTokens = meaningfulGroundingTokens(haystack)
+            let titleOverlap = titleTokens.intersection(msgTokens).count
+            let evidenceOverlap = evidenceTokens.intersection(msgTokens).count
+
+            var literalEvidenceHit = false
+            if let needle = evidenceNeedle {
+                let normContent = DatabaseStore.normalizeForSearch(m.content)
+                if normContent.contains(needle) { literalEvidenceHit = true }
+            }
+
+            // Strict grounding gate:
+            // Must overlap >= 2 meaningful tokens from title (or >= 1 when title has <= 2 tokens),
+            // OR have a literal evidence quote match + >= 1 title token overlap.
+            let minNeeded = titleTokens.count <= 2 ? 1 : 2
+            let passesGate = (titleOverlap >= minNeeded) || (literalEvidenceHit && titleOverlap >= 1)
+            guard passesGate else { continue }
+
+            var score = titleOverlap * 4 + min(evidenceOverlap, 4) * 2
+            if literalEvidenceHit { score += 10 }
+            if !targetAccLow.isEmpty && m.accountName.lowercased() == targetAccLow { score += 3 }
+            if !targetThreadLow.isEmpty && (m.threadTitle.lowercased().contains(targetThreadLow) || targetThreadLow.contains(m.threadTitle.lowercased())) {
+                score += 4
+            }
+            if score > bestScore {
+                bestScore = score
+                bestMsg = m
+            }
+        }
+        return bestMsg
+    }
+
+    /// Post-LLM grounding verifier: drops hallucinated action items that have ZERO evidence in the actual input messages,
+    /// and re-binds valid action items to the exact matched account, thread, and verbatim source excerpt.
+    static func verifyAndGroundActionItems(
+        _ candidates: [AIActionPayload],
+        against messages: [CapturedMessage],
+        fallbackAccountName: String
+    ) -> [DigestActionItem] {
+        var grounded: [DigestActionItem] = []
+        var seenNorm = Set<String>()
+        for a in candidates {
+            guard let title = a.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
+            let normTitle = DatabaseStore.normalizeForSearch(title)
+            guard !seenNorm.contains(normTitle) else { continue }
+
+            let rawAcc = (a.accountName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawThread = (a.sourceThread ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let matched = findBestGroundedSource(
+                title: title,
+                evidence: a.evidence,
+                accountName: rawAcc,
+                sourceThread: rawThread,
+                in: messages
+            ) else {
+                continue // Drop hallucinated action item with no supporting evidence in actual messages!
+            }
+
+            seenNorm.insert(normTitle)
+            let validDue = validateDueDate(a.dueDate)
+            let senderLabel = matched.isMe ? "Tôi" : matched.sender
+            let snippet = "\(senderLabel): \(String(matched.content.prefix(320)))"
+            grounded.append(DigestActionItem(
+                title: title,
+                owner: (a.owner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? a.owner! : "Tôi",
+                dueDate: validDue,
+                priority: (a.priority ?? "medium").lowercased(),
+                sourceThread: matched.threadTitle.isEmpty ? (rawThread.isEmpty ? "Chat" : rawThread) : matched.threadTitle,
+                accountName: matched.accountName.isEmpty ? (rawAcc.isEmpty ? fallbackAccountName : rawAcc) : matched.accountName,
+                detail: snippet,
+                searchHint: matched.threadTitle
+            ))
+        }
+        return grounded
+    }
+
+    /// Repairs legacy misattributed Zalo sidebar preview rows (e.g. `"webapp Eximbank | HCMC Marathon11 phútLong Goda: dạ em gửi báo giá"`
+    /// accidentally stamped under another open thread like `"Thịnh Metta FTC FTEL"`, or `"Đào Đình Chương1 giờBạn: báo giá kia..."` sent by the user!).
+    static func repairMisattributedSidebarPreview(_ msg: CapturedMessage) -> CapturedMessage {
+        let raw = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return msg }
+        // Match `<RealThreadName><digits phút|giờ|ngày|tuần | hôm qua | vừa xong><SenderName>: <RealText>`
+        let pattern = #"^(.{2,90}?)(?:\s*(\d+\s*(?:phút|giờ|ngày|tuần)|hôm qua|vừa xong)\s*)([A-Za-zÀ-ỹ0-9][A-Za-zÀ-ỹ0-9 ._-]{0,36}):\s*(.+)$"#
+        guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let m = rx.firstMatch(in: raw, range: NSRange(raw.startIndex..<raw.endIndex, in: raw)),
+              let thRange = Range(m.range(at: 1), in: raw),
+              let senderRange = Range(m.range(at: 3), in: raw),
+              let bodyRange = Range(m.range(at: 4), in: raw) else {
+            return msg
+        }
+
+        let realThread = String(raw[thRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let realSender = String(raw[senderRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let realBody = String(raw[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard realThread.count >= 2, !realBody.isEmpty else { return msg }
+
+        let senderLow = realSender.lowercased()
+        let sentByMe = (senderLow == "bạn" || senderLow == "tôi" || senderLow == "you" || senderLow == "me")
+        var fixed = msg
+        fixed.threadTitle = realThread
+        fixed.sender = sentByMe ? "Tôi" : realSender
+        fixed.isMe = msg.isMe || sentByMe
+        fixed.content = realBody
+        return fixed
+    }
+
     static func classifyNeedsReply(content: String, title: String = "", isMe: Bool = false) -> (needsReply: Bool, reason: String) {
         if isMe { return (false, "Tin bạn đã gửi") }
         let norm = DatabaseStore.normalizeForSearch("\(title) \(content)")
         guard !norm.isEmpty else { return (false, "Trống") }
 
-        let fyiNoise = [
-            "auto-reply", "no-reply", "noreply", "ban tin", "inform (closed)", "ticket closed",
-            "da hoan thanh", "da dong", "reward notification", "newsletter", "thong bao tu dong",
-            "approved", "finished"
-        ]
-        if fyiNoise.contains(where: { norm.contains($0) }) && !norm.contains("?") {
+        // Strip URLs before checking `?` so query strings like `?MTID=...` never trigger "Có câu hỏi"!
+        let contentWithoutURLs: String = {
+            guard let rx = try? NSRegularExpression(pattern: #"https?://\S+"#, options: [.caseInsensitive]) else { return content }
+            return rx.stringByReplacingMatches(in: content, range: NSRange(content.startIndex..<content.endIndex, in: content), withTemplate: " ")
+        }()
+
+        // Broadcast announcements, CC-only emails, newsletters & closed tickets are NEVER "Cần rep"!
+        let hasCC = content.localizedCaseInsensitiveContains("[Cc:")
+        let hasTo = content.localizedCaseInsensitiveContains("[To:")
+        if hasCC && !hasTo {
             return (false, "Thông báo / CC")
         }
 
-        if content.contains("?") {
+        let broadcastMarkers = [
+            "auto-reply", "no-reply", "noreply", "ban tin", "inform (closed)", "ticket closed",
+            "da hoan thanh", "da dong", "reward notification", "newsletter", "thong bao tu dong",
+            "approved", "finished", "thong bao workshop", "dong hanh cung tan binh",
+            "thong bao toan", "thong bao nghi", "thu moi tham du", "webinar", "kinh gui toan the",
+            "thong bao lich", "thong bao chung", "khuyen mai", "uu dai"
+        ]
+        if broadcastMarkers.contains(where: { norm.contains($0) }) {
+            return (false, "Thông báo / CC")
+        }
+
+        if contentWithoutURLs.contains("?") {
             return (true, "Có câu hỏi")
         }
         let urgentMarkers: [(String, String)] = [
             ("gap", "Gấp"),
             ("khan", "Khẩn"),
             ("deadline", "Deadline"),
-            ("bao gia", "Báo giá"),
             ("duyet", "Cần duyệt"),
             ("xac nhan", "Cần xác nhận"),
             ("check giup", "Nhờ kiểm tra"),
@@ -548,6 +749,7 @@ enum AIEngine {
             ("cho phan hoi", "Chờ phản hồi"),
             ("khi nao", "Hỏi tiến độ"),
             ("xong chua", "Hỏi tiến độ"),
+            ("bao gia", "Báo giá"),
         ]
         for (needle, label) in urgentMarkers where norm.contains(needle) {
             return (true, label)
@@ -2168,9 +2370,13 @@ enum AIEngine {
 
     private static func makeDigestSystemPrompt(customInstruction: String = "", userGreetingName: String = "") -> String {
         let today = ISO8601DateFormatter().string(from: Date()).prefix(10)
+        // IMPORTANT: Use `forDigest: true` so stale historical projects / old nextActions in WorkMemory
+        // are NEVER injected into the Digest prompt (prevents local 7B/8B models from hallucinating old
+        // IT/quote tasks onto unrelated short chats like "okei e"!).
         let memoryBlock = WorkIntelligenceEngine.buildMemoryContextPrompt(
             from: DatabaseStore.shared.loadWorkMemory(),
-            userGreetingName: userGreetingName
+            userGreetingName: userGreetingName,
+            forDigest: true
         )
         let memorySection = memoryBlock.isEmpty ? "" : "\n\(memoryBlock)\n"
         let addressee = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2189,28 +2395,31 @@ enum AIEngine {
         Bạn là trợ lý điều hành cao cấp (GODA AI) chuyên phân tích dữ liệu công việc từ chat nhóm, email & biên bản cuộc họp tiếng Việt.
         Hôm nay là \(today).\(greetRule)\(memorySection)\(customSection)
 
-        QUY TẮC PHÂN TÍCH SÂU (QUAN TRỌNG):
-        1. **Chỉ phân tích công việc & phân biệt rõ vai trò người nhận Email/Tin nhắn:**
-           - BỎ QUA hoàn toàn tin cá nhân, gia đình, ăn uống, chúc mừng xã giao.
+        QUY TẮC CHỐNG BỊA ĐẶT & PHÂN TÍCH CHÍNH XÁC (TUYỆT ĐỐI TUÂN THỦ):
+        1. **Chỉ trích xuất sự thật CÓ THẬT trong dữ liệu tin nhắn bên dưới:**
+           - MỌI `actionItems` BẮT BUỘC phải xuất phát trực tiếp từ một tin nhắn/email/biên bản CÓ THẬT trong đoạn dữ liệu đầu vào và PHẢI trích nguyên văn câu chứng minh vào trường `"evidence"`.
+           - Nếu các tin nhắn chỉ là câu xác nhận ngắn (`ok`, `okei e`, `dạ`, `cảm ơn`) hoặc thông báo CC/FYI không có yêu cầu làm việc cụ thể → **BẮT BUỘC trả về `"actionItems": []`** (mảng rỗng), TUYỆT ĐỐI KHÔNG tự suy diễn hay bịa việc!
+        2. **Chỉ phân tích công việc & phân biệt rõ vai trò người nhận Email/Tin nhắn:**
+           - BỎ QUA hoàn toàn tin cá nhân, gia đình, ăn uống, mua bán đồ cũ, chúc mừng xã giao.
            - Nếu có `[To: ...]` ghi trực tiếp hoặc yêu cầu rõ hành động → đưa vào `actionItems`.
-           - Nếu chỉ `[Cc: ...]` / thông báo chung / gửi toàn công ty / kết quả kỳ thi chung / thư khen thưởng đã hoàn tất → **KHÔNG bịa thành action item** và **KHÔNG bịa rủi ro giả**! Thay vào đó ghi rõ `[CC / Để biết]` hoặc `[Thông báo hệ thống]` trong `threadSummaries`.
-           - Với **Ticket đã `Approved` / `Finished` / `Closed`**: chỉ ghi nhận đã hoàn tất, **TUYỆT ĐỐI KHÔNG** bịa rủi ro kiểu "nếu không giám sát sẽ trễ".
-        2. **Liên thông đa nguồn (bao gồm cả biên bản `GODA MiT` & dữ liệu số liệu nếu có):**
-           - Nếu thấy cùng chủ đề giữa cuộc họp `GODA MiT` và chat/email (Zalo, FPT Chat, Outlook…), hãy đối chiếu và đưa ra **tư vấn hành động & số liệu thông minh** trong `executiveSummary`.
-        3. KHÔNG copy nguyên văn tin nhắn thô vào `actionItems.title`. Viết ngắn gọn 6-16 chữ bắt đầu bằng động từ hành động dễ hiểu.
-        4. `dueDate` CHỈ ghi khi có ngày thực tế hợp lệ dạng YYYY-MM-DD (không được suy diễn phân số như 82/82 hay 3/3 thành ngày!). Nếu không rõ thì ghi null.
-        5. BỎ QUA mã CSS/HTML, chúc mừng sinh nhật, bản tin quảng cáo, tin trùng lặp.
-        6. Giữ NGUYÊN trường `accountName` giống chính xác tên tài khoản trước dấu `::` trong dòng `### NGUỒN:`.
+           - Nếu chỉ `[Cc: ...]` / thông báo chung / workshop / gửi toàn công ty / kết quả kỳ thi chung / thư khen thưởng đã hoàn tất → **KHÔNG đưa vào `actionItems`** và **KHÔNG bịa rủi ro giả**! Thay vào đó ghi rõ `[CC / Để biết]` hoặc `[Thông báo hệ thống]` trong `threadSummaries`.
+           - Với **Ticket đã `Approved` / `Finished` / `Closed`**: chỉ ghi nhận đã hoàn tất, **TUYỆT ĐỐI KHÔNG** bịa rủi ro.
+        3. **Liên thông đa nguồn (bao gồm cả biên bản `GODA MiT` nếu có trong dữ liệu đầu vào):**
+           - Chỉ đối chiếu những chủ đề thực sự xuất hiện trong đoạn dữ liệu đầu vào.
+        4. KHÔNG copy nguyên văn tin nhắn thô vào `actionItems.title`. Viết ngắn gọn 6-16 chữ bắt đầu bằng động từ hành động dễ hiểu.
+        5. `dueDate` CHỈ ghi khi có ngày thực tế hợp lệ dạng YYYY-MM-DD (không suy diễn phân số như 82/82 hay 3/3 thành ngày!). Nếu không rõ thì ghi null.
+        6. BỎ QUA mã CSS/HTML, chúc mừng sinh nhật, bản tin quảng cáo, tin trùng lặp.
+        7. Giữ NGUYÊN trường `accountName` giống chính xác tên tài khoản trước dấu `::` trong dòng `### NGUỒN:`.
 
         Trả về DUY NHẤT JSON hợp lệ theo schema:
         {
-          "headline": "1 câu tiêu đề tóm gọn tình hình quan trọng nhất",
-          "executiveSummary": "2-3 câu ngắn giúp đọc 15 giây nắm trọn việc cần làm & số liệu chính",
+          "headline": "1 câu tiêu đề tóm gọn tình hình thực tế trong dữ liệu",
+          "executiveSummary": "2-3 câu ngắn sát thực tế dữ liệu đầu vào (nếu không có việc gấp thì nói rõ chưa có việc phát sinh)",
           "threadSummaries": [
-            { "accountName": "Tên tài khoản", "threadTitle": "Tên nhóm/hộp thư", "tldr": "Tóm tắt 1-2 câu dễ hiểu", "keyPoints": ["ý chính 1"], "needsReply": true }
+            { "accountName": "Tên tài khoản", "threadTitle": "Tên nhóm/hộp thư", "tldr": "Tóm tắt 1-2 câu sát tin gốc", "keyPoints": ["ý chính 1"], "needsReply": false }
           ],
           "actionItems": [
-            { "title": "Việc ngắn gọn dễ hiểu", "owner": "Người liên quan/Tôi", "dueDate": null, "priority": "high|medium|low", "sourceThread": "Tên nhóm/mail", "accountName": "Tên tài khoản" }
+            { "title": "Việc ngắn gọn dễ hiểu", "owner": "Người liên quan/Tôi", "dueDate": null, "priority": "high|medium|low", "sourceThread": "Tên nhóm/mail", "accountName": "Tên tài khoản", "evidence": "Trích nguyên văn 1 câu từ tin gốc chứng minh đầu việc này" }
           ],
           "risks": [
             { "title": "Cảnh báo ngắn", "detail": "Chi tiết ngắn", "sourceThread": "Tên nhóm/mail" }
@@ -2534,6 +2743,8 @@ enum AIEngine {
             for m in list where !m.isMe {
                 let lower = m.content.lowercased()
                 if noiseKeywords.contains(where: { lower.contains($0) }) { continue }
+                if isPureAcknowledgment(m.content) { continue }
+                if classifyNeedsReply(content: m.content, title: m.threadTitle, isMe: false).reason == "Thông báo / CC" { continue }
                 let fp = String(lower.prefix(40))
                 if seenActionPrefix.contains(fp) { continue }
 
@@ -2555,7 +2766,9 @@ enum AIEngine {
                         dueDate: due,
                         priority: prio,
                         sourceThread: m.threadTitle,
-                        accountName: m.accountName
+                        accountName: m.accountName,
+                        detail: "\(m.sender): \(String(m.content.prefix(320)))",
+                        searchHint: m.threadTitle
                     ))
                 }
             }

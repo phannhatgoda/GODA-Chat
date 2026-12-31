@@ -134,7 +134,6 @@ final class WorkDashboardViewModel: ObservableObject {
 
     // Layout, Animation & Popover Controls
     @Published var chartProgress: CGFloat = 0.0
-    @Published var canvasWidth: CGFloat = 1040
     @Published var isEditingLayout: Bool = false
     @Published var draggingWidget: DashboardWidgetID? = nil
     @Published var showProfilePopover: Bool = false
@@ -519,17 +518,54 @@ private struct TrendCurveShape: Shape {
     }
 }
 
-private struct DashboardCanvasWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 1040
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 300 { value = next }
+/// Native SwiftUI `Layout` that always spans 100% of the available desktop width inside any `ScrollView`
+/// with exact proportional Left / Handle / Right column sizing — ZERO `GeometryReader` lag & ZERO right-side gap!
+private struct ProportionalMasonrySplitLayout: Layout {
+    var ratio: Double
+    var dividerWidth: CGFloat = 14
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let totalW = max(520, proposal.width ?? 1000)
+        guard subviews.count == 3 else {
+            let h = subviews.map { $0.sizeThatFits(proposal).height }.max() ?? 0
+            return CGSize(width: totalW, height: h)
+        }
+        let clamped = CGFloat(min(0.66, max(0.34, ratio)))
+        let leftW = floor((totalW - dividerWidth) * clamped)
+        let rightW = max(200, totalW - dividerWidth - leftW)
+
+        let leftH = subviews[0].sizeThatFits(ProposedViewSize(width: leftW, height: nil)).height
+        let rightH = subviews[2].sizeThatFits(ProposedViewSize(width: rightW, height: nil)).height
+        return CGSize(width: totalW, height: max(leftH, rightH))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let totalW = bounds.width
+        let clamped = CGFloat(min(0.66, max(0.34, ratio)))
+        let leftW = floor((totalW - dividerWidth) * clamped)
+        let rightW = max(200, totalW - dividerWidth - leftW)
+
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: leftW, height: nil)
+        )
+        subviews[1].place(
+            at: CGPoint(x: bounds.minX + leftW, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: dividerWidth, height: bounds.height)
+        )
+        subviews[2].place(
+            at: CGPoint(x: bounds.minX + leftW + dividerWidth, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: rightW, height: nil)
+        )
     }
 }
 
 private struct MasonrySplitDragDivider: View {
     @Binding var ratio: Double
-    let totalWidth: CGFloat
     var onEnded: () -> Void = {}
 
     var body: some View {
@@ -539,7 +575,7 @@ private struct MasonrySplitDragDivider: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Color.secondary.opacity(0.28))
-                    .frame(width: 3, height: 42)
+                    .frame(width: 3, height: 48)
             )
             .contentShape(Rectangle())
             .onHover { hovering in
@@ -549,9 +585,8 @@ private struct MasonrySplitDragDivider: View {
             .gesture(
                 DragGesture(minimumDistance: 2)
                     .onChanged { val in
-                        guard totalWidth > 400 else { return }
-                        let deltaRatio = Double(val.translation.width / totalWidth)
-                        ratio = min(0.66, max(0.34, ratio + deltaRatio * 0.35))
+                        let deltaRatio = Double(val.translation.width / 1200.0)
+                        ratio = min(0.66, max(0.34, ratio + deltaRatio * 0.45))
                     }
                     .onEnded { _ in onEnded() }
             )
@@ -639,17 +674,8 @@ struct WorkDashboardContentView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .padding(20)
-        .background(
-            GeometryReader { geo in
-                Color.clear.preference(key: DashboardCanvasWidthKey.self, value: max(600, geo.size.width - 40))
-            }
-        )
-        .onPreferenceChange(DashboardCanvasWidthKey.self) { w in
-            if abs(vm.canvasWidth - w) > 2 {
-                vm.canvasWidth = w
-            }
-        }
         .onAppear {
             triggerChartAnimation()
         }
@@ -1144,14 +1170,10 @@ struct WorkDashboardContentView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - True 2-Column Masonry Band with Real Proportional Widths & Live Drag Splitter
+    // MARK: - True 2-Column Masonry Band (Always 100% Edge-to-Edge Full Width + Live Drag Splitter)
 
     private func masonryTwoColumnBand(left: [DashboardWidgetID], right: [DashboardWidgetID], data: DashboardAnalytics) -> some View {
         let ratio = min(0.66, max(0.34, app.config.dashboardSplitRatio))
-        let usable = max(620, vm.canvasWidth)
-        let dividerW: CGFloat = 14
-        let leftW = floor((usable - dividerW) * CGFloat(ratio))
-        let rightW = max(240, usable - dividerW - leftW)
 
         return VStack(alignment: .leading, spacing: 6) {
             if vm.isEditingLayout {
@@ -1179,17 +1201,16 @@ struct WorkDashboardContentView: View {
                 .padding(.horizontal, 4)
             }
 
-            HStack(alignment: .top, spacing: 0) {
+            ProportionalMasonrySplitLayout(ratio: ratio, dividerWidth: 14) {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(left) { wid in
                         widgetContainer(wid, data: data, isHalf: true)
                     }
                 }
-                .frame(width: leftW, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
 
                 MasonrySplitDragDivider(
                     ratio: $app.config.dashboardSplitRatio,
-                    totalWidth: usable,
                     onEnded: { app.saveConfig() }
                 )
 
@@ -1198,9 +1219,11 @@ struct WorkDashboardContentView: View {
                         widgetContainer(wid, data: data, isHalf: true)
                     }
                 }
-                .frame(width: rightW, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
     // MARK: - Modular Drag-Reorderable, Column-Swappable Widget Wrapper
@@ -1427,10 +1450,10 @@ struct WorkDashboardContentView: View {
                                 .font(.system(size: 10))
                                 .foregroundColor(.secondary)
                         }
-                        Text("Ngày thứ \(data.memoryDaysCount) học sâu")
+                        Text(data.memoryMaturityBreakdown.stageLabel)
                             .font(.system(size: fs(13), weight: .bold))
                             .foregroundColor(GodaTheme.navy)
-                        Text("\(data.hotProjects.count) dự án • \(data.aiChatInsights.count) tri thức AI • \(vm.memory.learnedRules.count) quy tắc")
+                        Text("Ngày \(data.memoryDaysCount)/30 • \(vm.memory.learnedRules.count) quy tắc • \(data.aiChatInsights.count) tri thức việc")
                             .font(.system(size: fs(10.5)))
                             .foregroundColor(.secondary)
                             .lineLimit(2)
@@ -2735,15 +2758,66 @@ struct WorkMemoryStudioView: View {
                     .disabled(vm.isLearning)
                 }
 
+                let breakdown = vm.analytics?.memoryMaturityBreakdown
+                let stageLabel = breakdown?.stageLabel ?? "Mới khởi tạo"
+                let cleanInsightsCount = vm.analytics?.aiChatInsights.count
+                    ?? vm.memory.aiChatInsights.filter { !WorkIntelligenceEngine.isPersonalAIChatTopic($0.topic) }.count
+
                 HStack(spacing: 12) {
-                    Text("Độ hiểu công việc: \(maturity)%")
-                        .font(.caption.bold())
-                        .foregroundColor(GodaTheme.navy)
+                    HStack(spacing: 6) {
+                        Text("Độ hiểu công việc: \(maturity)%")
+                            .font(.caption.bold())
+                            .foregroundColor(GodaTheme.navy)
+                        Text(stageLabel)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(GodaTheme.goldText)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(GodaTheme.gold.opacity(0.22), in: Capsule())
+                    }
                     ProgressView(value: Double(maturity), total: 100)
                         .tint(GodaTheme.goldBronze)
-                    Text("\(days) ngày • \(vm.memory.totalLearnCycles) lần học • \(vm.memory.aiChatInsights.count) tri thức AI")
+                    Text("\(days)/30 ngày • \(vm.memory.totalLearnCycles) lần học • \(cleanInsightsCount) tri thức việc")
                         .font(.caption2)
                         .foregroundColor(.secondary)
+                }
+
+                if let breakdown {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 8)], spacing: 8) {
+                        ForEach(breakdown.pillars) { p in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(p.label)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text("\(p.score)/\(p.maxScore)")
+                                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                        .foregroundColor(GodaTheme.navy)
+                                }
+                                ProgressView(value: Double(p.score), total: Double(max(1, p.maxScore)))
+                                    .tint(GodaTheme.royalBlue.opacity(0.8))
+                                    .scaleEffect(x: 1, y: 0.72, anchor: .center)
+                                Text(p.detail)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(Color(NSColor.controlBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.14)))
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption2)
+                            .foregroundColor(GodaTheme.royalBlue)
+                        Text(breakdown.nextMilestoneHint)
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
             .padding(14)

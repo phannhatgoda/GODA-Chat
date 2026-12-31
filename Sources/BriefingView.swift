@@ -764,8 +764,11 @@ struct BriefingView: View {
                                 .buttonStyle(.plain)
 
                                 if expanded {
+                                    let resolvedAccount = item.accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        ? (report.accountNames.first ?? "Chat")
+                                        : item.accountName
                                     VStack(alignment: .leading, spacing: 6) {
-                                        if let excerpt = findSourceExcerpt(for: item.sourceThread, keyword: item.title, report: report) {
+                                        if let excerpt = findSourceExcerpt(for: item, report: report) {
                                             Text("Trích từ tin gốc:")
                                                 .font(.caption2.bold())
                                                 .foregroundColor(GodaTheme.goldText)
@@ -773,17 +776,21 @@ struct BriefingView: View {
                                                 .font(.caption)
                                                 .foregroundColor(.primary.opacity(0.88))
                                                 .textSelection(.enabled)
+                                        } else {
+                                            Text("Không tìm thấy tin gốc khớp trực tiếp với đầu việc này — nên bấm Tóm tắt lại để làm mới dữ liệu.")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
                                         }
                                         HStack(spacing: 8) {
                                             Button {
                                                 app.jumpToSource(
-                                                    accountName: item.accountName,
+                                                    accountName: resolvedAccount,
                                                     fallbackAccountNames: report.accountNames,
                                                     threadTitle: item.sourceThread,
                                                     searchHint: item.searchHint ?? item.sourceThread
                                                 )
                                             } label: {
-                                                Label("Mở trong \(report.accountNames.first ?? item.accountName)", systemImage: "arrow.up.right.square.fill")
+                                                Label("Mở trong \(resolvedAccount)", systemImage: "arrow.up.right.square.fill")
                                             }
                                             .buttonStyle(.borderedProminent)
                                             .tint(GodaTheme.royalBlue)
@@ -1000,17 +1007,25 @@ struct BriefingView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func findSourceExcerpt(for sourceThread: String, keyword: String, report: DigestReport) -> String? {
-        let msgs = DatabaseStore.shared.fetchMessages(since: report.generatedAt.addingTimeInterval(-7 * 86_400), limit: 300)
-        let needleThread = sourceThread.lowercased()
-        if let exact = msgs.first(where: { $0.threadTitle.lowercased().contains(needleThread) || $0.content.lowercased().contains(needleThread.prefix(28)) }) {
-            return "\(exact.sender): \(String(exact.content.prefix(360)))"
+    private func findSourceExcerpt(for item: DigestActionItem, report: DigestReport) -> String? {
+        // 1) Prefer verified verbatim snippet stamped by AIEngine.verifyAndGroundActionItems!
+        if let saved = item.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            return saved
         }
-        let tokens = keyword.lowercased().split(separator: " ").filter { $0.count >= 4 }.prefix(3)
-        if let fuzzy = msgs.first(where: { m in tokens.contains(where: { m.content.lowercased().contains($0) }) }) {
-            return "\(fuzzy.sender): \(String(fuzzy.content.prefix(360)))"
+        // 2) For legacy saved reports, strictly match against messages using account + meaningful keyword grounding
+        //    (NEVER blindly return an unrelated "okei e" message from the same thread!).
+        let msgs = DatabaseStore.shared.fetchMessages(since: report.generatedAt.addingTimeInterval(-7 * 86_400), limit: 400)
+        guard let matched = AIEngine.findBestGroundedSource(
+            title: item.title,
+            evidence: nil,
+            accountName: item.accountName,
+            sourceThread: item.sourceThread,
+            in: msgs
+        ) else {
+            return nil
         }
-        return nil
+        let senderLabel = matched.isMe ? "Tôi" : matched.sender
+        return "\(senderLabel): \(String(matched.content.prefix(360)))"
     }
 
     private func scanAllAccountGroups() async {

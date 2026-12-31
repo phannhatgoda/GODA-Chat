@@ -199,6 +199,21 @@ struct UnifiedActionCard: Identifiable, Equatable {
     let timestamp: Date
 }
 
+struct MemoryMaturityPillar: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let score: Int
+    let maxScore: Int
+    let detail: String
+}
+
+struct MemoryMaturityBreakdown: Equatable {
+    let totalScore: Int
+    let stageLabel: String
+    let nextMilestoneHint: String
+    let pillars: [MemoryMaturityPillar]
+}
+
 struct DashboardAnalytics: Equatable {
     let generatedAt: Date
     let totalMessages7d: Int
@@ -215,6 +230,7 @@ struct DashboardAnalytics: Equatable {
     let completedTodayCount: Int
     let focusHealthScore: Int
     let memoryMaturityScore: Int
+    let memoryMaturityBreakdown: MemoryMaturityBreakdown
     let memoryDaysCount: Int
     let dailySeries: [DailyActivityPoint]
     let channelStats: [ChannelLoadStat]
@@ -243,20 +259,137 @@ enum WorkIntelligenceEngine {
         return fmt.string(from: date)
     }
 
-    /// Computes transparent 0–100% AI Work Memory maturity based on accumulated days, projects, people, rules & meetings.
+    /// Honest, calibrated 5-pillar AI Work Understanding evaluation (0–100%).
+    /// Prevents inflated scores on early days (e.g. 4 days of usage is ~20–30% "Đang làm quen", NOT 70%)
+    /// and exposes transparent pillar breakdown so the user sees exactly why AI reached this score.
+    static func computeMemoryMaturityBreakdown(
+        memory: WorkMemoryProfile,
+        messageDays: Int,
+        meetingCount: Int,
+        workMessagesCount: Int = 0,
+        activeWorkChannels: Int = 0,
+        workAIChatInsightsCount: Int? = nil
+    ) -> MemoryMaturityBreakdown {
+        let days = max(0, max(memory.daysTracked.count, messageDays))
+
+        // Pillar 1: Real working-day span (max 25 pts -> requires ~30 working days to cover weekly & monthly cycles)
+        let timeScore = min(25, Int(round(Double(min(days, 30)) / 30.0 * 25.0)))
+
+        // Pillar 2: Multi-channel coverage & clean work volume (max 25 pts)
+        let channelPts = min(8, activeWorkChannels * 2) // 4+ active work channels -> 8 pts
+        let msgPts = min(10, Int(round(Double(min(workMessagesCount, 500)) / 500.0 * 10.0))) // 500+ clean work msgs -> 10 pts
+        let mtgPts = min(7, meetingCount) // 7+ real GODA MiT meetings -> 7 pts
+        let coverageScore = min(25, channelPts + msgPts + mtgPts)
+
+        // Pillar 3: Direct user training & feedback signals (max 25 pts — strongest accuracy signal!)
+        let rulePts = min(10, memory.learnedRules.count * 2) // 5+ explicit rules -> 10 pts
+        let labeledThreads = Set(memory.personalThreadKeys)
+            .union(memory.workThreadKeys)
+            .union(memory.mutedThreads.keys)
+            .union(memory.boostedThreads.keys).count
+        let labelPts = min(8, labeledThreads) // 8+ classified threads -> 8 pts
+        let actionFeedback = memory.completedActionKeys.count + memory.dismissedActionKeys.count
+        let feedbackPts = min(7, actionFeedback / 4) // 28+ real user confirmations/dismissals -> 7 pts
+        let trainingScore = min(25, rulePts + labelPts + feedbackPts)
+
+        // Pillar 4: Verified recurring projects, people & role context (max 15 pts)
+        let repeatedProjects = memory.projects.filter { $0.mentionsCount >= 2 }.count
+        let singleProjects = max(0, memory.projects.count - repeatedProjects)
+        let projectPts = min(8, repeatedProjects * 2 + min(3, singleProjects))
+        let verifiedPeople = memory.keyPeople.filter { $0.interactionCount >= 2 || !$0.roleHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        let peoplePts = min(5, verifiedPeople)
+        let rolePts = memory.userRoleSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 2
+        let contextScore = min(15, projectPts + peoplePts + rolePts)
+
+        // Pillar 5: Sustained deep-learning cadence & clean work AI-chat insights (max 10 pts)
+        let effectiveLearnDays = min(days, memory.totalLearnCycles)
+        let learnPts = min(6, Int(round(Double(min(effectiveLearnDays, 14)) / 14.0 * 6.0)))
+        let cleanAIInsightsCount = workAIChatInsightsCount ?? memory.aiChatInsights.filter { !isPersonalAIChatTopic($0.topic) }.count
+        let aiInsightPts = min(4, cleanAIInsightsCount / 2)
+        let learningScore = min(10, learnPts + aiInsightPts)
+
+        let rawTotal = timeScore + coverageScore + trainingScore + contextScore + learningScore
+        // Realism time-horizon ceiling: cannot claim deep understanding before observing enough work cycles!
+        let ceiling: Int
+        if days < 7 {
+            ceiling = 35
+        } else if days < 14 {
+            ceiling = 55
+        } else if days < 25 {
+            ceiling = 78
+        } else {
+            ceiling = 100
+        }
+        let total = max(1, min(ceiling, min(100, rawTotal)))
+
+        let stageLabel: String
+        switch total {
+        case 0..<25: stageLabel = "Mới khởi tạo"
+        case 25..<50: stageLabel = "Đang làm quen"
+        case 50..<75: stageLabel = "Hiểu khá tốt"
+        case 75..<90: stageLabel = "Hiểu sâu công việc"
+        default: stageLabel = "Trợ lý điều hành"
+        }
+
+        let hint: String
+        if days < 7 {
+            hint = "Mới thu thập \(days) ngày — cần tối thiểu 2–4 tuần làm việc thực tế & thêm quy tắc/phản hồi để AI nắm chuẩn nhịp việc."
+        } else if memory.learnedRules.count < 3 {
+            hint = "Hãy dạy thêm 2–3 quy tắc ưu tiên hoặc bấm Cá nhân / Bỏ qua trên các thẻ để AI hiểu chính xác gu lọc việc."
+        } else if meetingCount < 3 {
+            hint = "Ghi thêm biên bản cuộc họp GODA MiT giúp AI liên thông sâu quyết định họp với chat/email."
+        } else if days < 25 {
+            hint = "Đang tích lũy chu kỳ tuần (\(days)/30 ngày) — độ chính xác sẽ tăng mạnh khi đủ 1 chu kỳ báo cáo tháng."
+        } else {
+            hint = "AI đã tích lũy đủ chu kỳ dài hạn, tiếp tục phản hồi các thẻ hành động để giữ độ chính xác cao nhất."
+        }
+
+        let pillars: [MemoryMaturityPillar] = [
+            MemoryMaturityPillar(id: "time", label: "Chu kỳ thời gian", score: timeScore, maxScore: 25, detail: "\(days)/30 ngày"),
+            MemoryMaturityPillar(id: "coverage", label: "Dữ liệu sạch", score: coverageScore, maxScore: 25, detail: "\(activeWorkChannels) kênh · \(workMessagesCount) tin · \(meetingCount) họp"),
+            MemoryMaturityPillar(id: "training", label: "Huấn luyện AI", score: trainingScore, maxScore: 25, detail: "\(memory.learnedRules.count) quy tắc · \(actionFeedback) phản hồi"),
+            MemoryMaturityPillar(id: "context", label: "Dự án & Đầu mối", score: contextScore, maxScore: 15, detail: "\(memory.projects.count) dự án · \(memory.keyPeople.count) người"),
+            MemoryMaturityPillar(id: "learning", label: "Học sâu & AI Chat", score: learningScore, maxScore: 10, detail: "\(memory.totalLearnCycles) lần · \(cleanAIInsightsCount) tri thức")
+        ]
+
+        return MemoryMaturityBreakdown(
+            totalScore: total,
+            stageLabel: stageLabel,
+            nextMilestoneHint: hint,
+            pillars: pillars
+        )
+    }
+
+    /// Computes transparent 0–100% AI Work Memory maturity (backed by the calibrated 5-pillar model).
     static func computeMemoryMaturity(
         memory: WorkMemoryProfile,
         messageDays: Int,
-        meetingCount: Int
+        meetingCount: Int,
+        workMessagesCount: Int = 0,
+        activeWorkChannels: Int = 0
     ) -> Int {
-        let days = max(memory.daysTracked.count, messageDays)
-        let dayScore = min(30, days * 5) // 6+ active days -> full 30 pts
-        let projectScore = min(20, memory.projects.count * 4)
-        let peopleScore = min(15, memory.keyPeople.count * 3)
-        let ruleScore = min(20, (memory.learnedRules.count * 5) + min(10, (memory.completedActionKeys.count + memory.dismissedActionKeys.count) * 2))
-        let roleScore = memory.userRoleSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 10
-        let meetingScore = min(5, meetingCount * 2)
-        return max(5, min(100, dayScore + projectScore + peopleScore + ruleScore + roleScore + meetingScore))
+        computeMemoryMaturityBreakdown(
+            memory: memory,
+            messageDays: messageDays,
+            meetingCount: meetingCount,
+            workMessagesCount: workMessagesCount,
+            activeWorkChannels: activeWorkChannels
+        ).totalScore
+    }
+
+    /// Filters out personal/lifestyle/entertainment prompts from ChatGPT/Gemini/Claude so only real work themes enter Work Memory.
+    static func isPersonalAIChatTopic(_ text: String) -> Bool {
+        let norm = DatabaseStore.normalizeForSearch(text)
+        guard !norm.isEmpty else { return true }
+        let personalPatterns = [
+            "tu vi", "boi toan", "phong thuy", "nau an", "cong thuc nau", "mon an",
+            "bai hat", "loi bai hat", "nhac suno", "prompt nhac", "tao nhac",
+            "du lich tu tuc", "ve may bay", "dat phong khach san", "to tinh", "chuc sinh nhat",
+            "hinh nen", "wallpaper", "xoa toa nha", "xoa vat the", "xoa nguoi",
+            "macbook cu", "dien thoai cu", "huy goi lightroom", "huy goi netflix", "huy goi spotify",
+            "review phim", "choi game", "tap gym", "giam can", "cham soc da", "mua sam"
+        ]
+        return personalPatterns.contains(where: { norm.contains($0) })
     }
 
     /// Replaces impersonal generic Vietnamese phrases ("người dùng", "Người dùng", "chủ tài khoản")
@@ -486,7 +619,9 @@ enum WorkIntelligenceEngine {
         from aiMessages: [CapturedMessage],
         existing: [AIChatInsight]
     ) -> [AIChatInsight] {
-        var byKey: [String: AIChatInsight] = Dictionary(uniqueKeysWithValues: existing.map {
+        // Retroactively purge any casual/personal topics previously stored in memory
+        let cleanExisting = existing.filter { !isPersonalAIChatTopic($0.topic) && !isPersonalAIChatTopic($0.detail) }
+        var byKey: [String: AIChatInsight] = Dictionary(uniqueKeysWithValues: cleanExisting.map {
             (DatabaseStore.normalizeForSearch("\($0.providerName)::\($0.topic)"), $0)
         })
 
@@ -498,10 +633,9 @@ enum WorkIntelligenceEngine {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard raw.count >= 6 else { continue }
 
-            // Skip purely personal/casual AI prompts (recipes, horoscopes, lyrics, love poems)
+            // Skip purely personal/casual AI prompts (recipes, horoscopes, music prompts, wallpapers, device shopping, etc.)
+            if isPersonalAIChatTopic(raw) { continue }
             let low = raw.lowercased()
-            let personalAI = ["tử vi", "bói toán", "nấu ăn", "công thức nấu", "bài hát", "lời bài hát", "du lịch tự túc", "tỏ tình", "chúc sinh nhật"]
-            if personalAI.contains(where: { low.contains($0) }) { continue }
 
             let provider: String = {
                 let a = msg.accountName.lowercased()
@@ -566,33 +700,37 @@ enum WorkIntelligenceEngine {
 
     /// Compact context block injected into GODA AI Digest, GODA MiT Minutes & Ask GODA RAG
     /// so EVERY AI call gets measurably sharper as days pass!
-    static func buildMemoryContextPrompt(from memory: WorkMemoryProfile, userGreetingName: String = "") -> String {
+    /// Set `forDigest: true` to include ONLY user preferences/rules/muted/boosted threads — NEVER stale
+    /// historical projects or old `nextAction`s that small LLMs could hallucinate onto unrelated new chats.
+    static func buildMemoryContextPrompt(from memory: WorkMemoryProfile, userGreetingName: String = "", forDigest: Bool = false) -> String {
         var parts: [String] = []
         let cleanName = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanName.isEmpty {
             parts.append("- Tên / danh xưng người dùng (hãy gọi trực tiếp bằng tên này, KHÔNG dùng từ chung chung 'người dùng'): \(cleanName)")
         }
-        let role = memory.userRoleSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !role.isEmpty {
-            parts.append("- Vai trò & trọng tâm công việc: \(role)")
-        }
-        let activeProjects = memory.projects.filter { $0.status != .done }.prefix(8)
-        if !activeProjects.isEmpty {
-            let projStr = activeProjects.map { p in
-                let next = p.nextAction.isEmpty ? "" : " (việc tiếp: \(p.nextAction))"
-                return "\(p.name) [\(p.status.rawValue)]\(next)"
-            }.joined(separator: "; ")
-            parts.append("- Dự án / luồng việc đang theo dõi: \(projStr)")
-        }
-        let people = memory.keyPeople.prefix(8)
-        if !people.isEmpty {
-            let pStr = people.map { "\($0.name) (\($0.roleHint))" }.joined(separator: ", ")
-            parts.append("- Nhân sự / đối tác thường liên hệ: \(pStr)")
-        }
-        let aiTopics = memory.aiChatInsights.prefix(6)
-        if !aiTopics.isEmpty {
-            let aiStr = aiTopics.map { "[\($0.providerName) • \($0.category)] \($0.topic)" }.joined(separator: "; ")
-            parts.append("- Chủ đề công việc gần đây thường trao đổi trên ChatGPT/Gemini/Claude: \(aiStr)")
+        if !forDigest {
+            let role = memory.userRoleSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !role.isEmpty {
+                parts.append("- Vai trò & trọng tâm công việc: \(role)")
+            }
+            let activeProjects = memory.projects.filter { $0.status != .done }.prefix(8)
+            if !activeProjects.isEmpty {
+                let projStr = activeProjects.map { p in
+                    let next = p.nextAction.isEmpty ? "" : " (việc tiếp: \(p.nextAction))"
+                    return "\(p.name) [\(p.status.rawValue)]\(next)"
+                }.joined(separator: "; ")
+                parts.append("- Dự án / luồng việc đang theo dõi: \(projStr)")
+            }
+            let people = memory.keyPeople.prefix(8)
+            if !people.isEmpty {
+                let pStr = people.map { "\($0.name) (\($0.roleHint))" }.joined(separator: ", ")
+                parts.append("- Nhân sự / đối tác thường liên hệ: \(pStr)")
+            }
+            let aiTopics = memory.aiChatInsights.prefix(6)
+            if !aiTopics.isEmpty {
+                let aiStr = aiTopics.map { "[\($0.providerName) • \($0.category)] \($0.topic)" }.joined(separator: "; ")
+                parts.append("- Chủ đề công việc gần đây thường trao đổi trên ChatGPT/Gemini/Claude: \(aiStr)")
+            }
         }
         let rules = memory.learnedRules.prefix(10)
         if !rules.isEmpty {
@@ -641,7 +779,8 @@ enum WorkIntelligenceEngine {
         var filteredPersonal7dCount = 0
         var filteredPersonalMap: [String: (acc: String, title: String, count: Int, reason: String)] = [:]
 
-        for m in messages {
+        for rawMsg in messages {
+            let m = AIEngine.repairMisattributedSidebarPreview(rawMsg)
             if isAIChatMessage(m, accountsByID: accountsByID) {
                 aiChatMessagesAll.append(m)
                 continue
@@ -818,16 +957,28 @@ enum WorkIntelligenceEngine {
             }
         }
 
-        // 3C) Latest Digest Action Items
+        // 3C) Latest Digest Action Items (guard legacy unverified reports against ghost/hallucinated items!)
         if let latest = reports.first {
             for a in latest.actionItems {
                 let key = "dig:\(DatabaseStore.normalizeForSearch(a.title).prefix(56))"
                 let isMuted = mutedLower.contains(a.sourceThread.lowercased())
                 if isMuted { continue }
+                let detailText = (a.detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                // If this action item came from a legacy report without a verified evidence snippet,
+                // verify it against real messages before showing it on the Executive Dashboard.
+                if detailText.isEmpty && !recentMessages.isEmpty && a.accountName != "GODA MiT" {
+                    let grounded = AIEngine.findBestGroundedSource(
+                        title: a.title,
+                        evidence: nil,
+                        accountName: a.accountName,
+                        sourceThread: a.sourceThread,
+                        in: recentMessages
+                    )
+                    if grounded == nil { continue }
+                }
                 let high = a.priority.lowercased() == "high"
                 let boosted = boostedLower.contains(a.sourceThread.lowercased()) ? 10 : 0
                 let accID = accounts.first(where: { $0.name.caseInsensitiveCompare(a.accountName) == .orderedSame })?.id
-                let detailText = (a.detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 appendActionIfNew(UnifiedActionCard(
                     id: key,
                     title: a.title,
@@ -997,11 +1148,20 @@ enum WorkIntelligenceEngine {
         let penalty = min(55, overdueFollowUpsCount * 15 + urgentCount * 8 + min(20, latestReplyByThread.count * 3))
         let bonus = min(15, completedToday * 5)
         let focusHealth = max(20, min(100, 95 - penalty + bonus))
-        let memoryMaturity = computeMemoryMaturity(
+        let substantiveWorkMsgCount = workMessagesAll.filter {
+            !AIEngine.isPureAcknowledgment($0.content)
+                && AIEngine.classifyNeedsReply(content: $0.content, title: $0.threadTitle, isMe: false).reason != "Thông báo / CC"
+        }.count
+        let activeWorkChannelCount = Set(workMessagesAll.map(\.accountName)).count
+        let maturityBreakdown = computeMemoryMaturityBreakdown(
             memory: memory,
             messageDays: allUniqueDayKeys.count,
-            meetingCount: meetings.count
+            meetingCount: meetings.count,
+            workMessagesCount: substantiveWorkMsgCount,
+            activeWorkChannels: activeWorkChannelCount,
+            workAIChatInsightsCount: distilledAIInsights.count
         )
+        let memoryMaturity = maturityBreakdown.totalScore
 
         // 7) Daily Deep-Learning Habit & Shift Insights
         var hourHistogram: [Int: Int] = [:]
@@ -1108,6 +1268,7 @@ enum WorkIntelligenceEngine {
             completedTodayCount: completedToday,
             focusHealthScore: focusHealth,
             memoryMaturityScore: memoryMaturity,
+            memoryMaturityBreakdown: maturityBreakdown,
             memoryDaysCount: max(1, allUniqueDayKeys.count),
             dailySeries: dailySeries,
             channelStats: Array(channelStats),
@@ -1261,13 +1422,16 @@ enum WorkIntelligenceEngine {
 
         var workMsgs: [CapturedMessage] = []
         var aiMsgs: [CapturedMessage] = []
-        for m in messages {
+        for rawM in messages {
+            let m = rawM.adapter == "zalo" ? AIEngine.repairMisattributedSidebarPreview(rawM) : rawM
             let k = isoDayKey(for: m.capturedAt)
             if !mem.daysTracked.contains(k) { mem.daysTracked.append(k) }
             if isAIChatMessage(m, accountsByID: accountsByID) {
                 aiMsgs.append(m)
             } else if !workOnly || classifyWorkVsPersonal(message: m, account: accountsByID[m.accountID], memory: mem).isWork {
-                workMsgs.append(m)
+                if !AIEngine.isPureAcknowledgment(m.content) && AIEngine.classifyNeedsReply(content: m.content, title: m.threadTitle, isMe: false).reason != "Thông báo / CC" {
+                    workMsgs.append(m)
+                }
             }
         }
         mem.daysTracked.sort()
@@ -1294,9 +1458,7 @@ enum WorkIntelligenceEngine {
             let snippet = mtg.minutesMarkdown.isEmpty ? String(mtg.transcript.prefix(700)) : String(mtg.minutesMarkdown.prefix(900))
             corpusLines.append("[HỌP GODA MiT \(fmt.string(from: mtg.meetingDate))] \(mtg.title) (Tham dự: \(mtg.attendees)):\n\(snippet)")
         }
-        if let rep = reports.first {
-            corpusLines.append("[BẢN TIN GẦN NHẤT] \(rep.headline) — \(rep.executiveSummary)")
-        }
+        // NOTE: Do NOT feed previous `reports.first` back into corpusLines to prevent AI-to-AI echo-chamber hallucination!
 
         let corpus = String(corpusLines.joined(separator: "\n").prefix(16_000))
         guard !corpus.isEmpty else {
@@ -1307,7 +1469,8 @@ enum WorkIntelligenceEngine {
         let addressee = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "bạn"
             : userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let existingContext = buildMemoryContextPrompt(from: mem, userGreetingName: userGreetingName)
+        // Pass `forDigest: true` so stale memory projects/nextActions are NOT echoed back into the new learning pass!
+        let existingContext = buildMemoryContextPrompt(from: mem, userGreetingName: userGreetingName, forDigest: true)
         let systemPrompt = """
         Bạn là Trợ lý Điều hành Công việc AI (Chief of Staff) của GODA Chat, phục vụ trực tiếp cho \(addressee).
         Ngày hôm nay: \(todayKey).

@@ -183,7 +183,21 @@ struct GodaChatCommands: Commands {
 @main
 struct GodaChatApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @StateObject private var app = AppState()
+    @StateObject private var app: AppState
+
+    init() {
+        // Disable macOS inline autocorrect / auto-capitalization / predictive pill inside WKWebView.
+        // Prevents the native "[ Thịnh | x ]" correction bubble on web search boxes (Zalo/Messenger/FPT Chat)
+        // from consuming the 1st click and forcing users to click a contact twice.
+        let defaults = UserDefaults.standard
+        defaults.set(false, forKey: "WebAutomaticSpellingCorrectionEnabled")
+        defaults.set(false, forKey: "NSAutomaticSpellingCorrectionEnabled")
+        defaults.set(false, forKey: "NSAutomaticCapitalizationEnabled")
+        defaults.set(false, forKey: "NSAutomaticInlinePredictionEnabled")
+        defaults.set(false, forKey: "WebAutomaticTextReplacementEnabled")
+        defaults.set(false, forKey: "NSAutomaticTextReplacementEnabled")
+        _app = StateObject(wrappedValue: AppState())
+    }
 
     var body: some Scene {
         WindowGroup("GODA Chat") {

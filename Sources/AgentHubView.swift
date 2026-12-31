@@ -227,14 +227,42 @@ struct AskGodaView: View {
 
 @MainActor
 final class TriageHubViewModel: ObservableObject {
-    @Published var tab: Int = 0 // 0 = Cần rep, 1 = Chờ họ rep (Follow-ups), 2 = Tất cả
+    @Published var tab: Int = 0 // 0 = Cần rep, 1 = Chờ họ rep (Follow-ups), 2 = Gần đây
     @Published var recentMessages: [CapturedMessage] = []
+    @Published var memory: WorkMemoryProfile = WorkMemoryProfile()
+    @Published var workOnly: Bool = true
     @Published var newFollowUpTitle: String = ""
     @Published var newFollowUpThread: String = ""
     @Published var newFollowUpHours: Int = 24
 
-    func reload() {
-        recentMessages = DatabaseStore.shared.fetchRecentMessages(limit: 120)
+    func reload(workOnlyDefault: Bool? = nil) {
+        if let wo = workOnlyDefault { workOnly = wo }
+        memory = DatabaseStore.shared.loadWorkMemory()
+        recentMessages = DatabaseStore.shared.fetchRecentMessages(limit: 180)
+            .map { AIEngine.repairMisattributedSidebarPreview($0) }
+    }
+
+    func dismissMessage(_ msg: CapturedMessage, app: AppState) {
+        let key = "msg:\(msg.id)"
+        if !memory.dismissedActionKeys.contains(key) {
+            memory.dismissedActionKeys.append(key)
+            if memory.dismissedActionKeys.count > 400 {
+                memory.dismissedActionKeys.removeFirst(memory.dismissedActionKeys.count - 400)
+            }
+        }
+        if !msg.threadTitle.isEmpty {
+            let count = (memory.mutedThreads[msg.threadTitle] ?? 0) + 1
+            memory.mutedThreads[msg.threadTitle] = count
+        }
+        DatabaseStore.shared.saveWorkMemory(memory)
+        app.showToast("Đã bỏ qua tin này — GODA AI sẽ giảm ưu tiên dạng tin tương tự")
+    }
+
+    func markThreadPersonal(_ msg: CapturedMessage, app: AppState) {
+        guard !msg.threadTitle.isEmpty else { return }
+        WorkIntelligenceEngine.markThreadAsPersonal(accountName: msg.accountName, threadTitle: msg.threadTitle, in: &memory)
+        DatabaseStore.shared.saveWorkMemory(memory)
+        app.showToast("Đã đánh dấu \"\(msg.threadTitle)\" là Cá nhân — loại khỏi Hộp thư công việc!")
     }
 }
 
@@ -243,33 +271,87 @@ struct UnifiedTriageView: View {
     @Environment(\.dismiss) var dismiss
     @StateObject private var vm = TriageHubViewModel()
 
+    private var fontScale: CGFloat {
+        CGFloat(min(1.25, max(0.95, app.config.dashboardFontScale)))
+    }
+
+    private func fs(_ base: CGFloat) -> CGFloat {
+        round(base * fontScale * 10) / 10
+    }
+
+    private func filteredTriageItems(onlyNeedsReply: Bool) -> [(CapturedMessage, String)] {
+        let accountsByID = Dictionary(uniqueKeysWithValues: app.config.accounts.map { ($0.id, $0) })
+        let dismissed = Set(vm.memory.dismissedActionKeys)
+        let completed = Set(vm.memory.completedActionKeys)
+        let mutedLower = Set(vm.memory.mutedThreads.filter { $0.value >= 2 }.keys.map { $0.lowercased() })
+
+        var seenFingerprints: Set<String> = []
+        var out: [(CapturedMessage, String)] = []
+
+        for msg in vm.recentMessages {
+            // Skip AI chat assistants (ChatGPT/Gemini/Claude) from reply inbox
+            if WorkIntelligenceEngine.isAIChatMessage(msg, accountsByID: accountsByID) { continue }
+            let key = "msg:\(msg.id)"
+            if dismissed.contains(key) || completed.contains(key) { continue }
+            if onlyNeedsReply && mutedLower.contains(msg.threadTitle.lowercased()) { continue }
+
+            // Respect Work-Only classification (excludes family, personal & FPT second-hand marketplace groups!)
+            if vm.workOnly {
+                let workCls = WorkIntelligenceEngine.classifyWorkVsPersonal(
+                    message: msg,
+                    account: accountsByID[msg.accountID],
+                    memory: vm.memory
+                )
+                if !workCls.isWork { continue }
+            }
+
+            let cls = AIEngine.classifyNeedsReply(content: msg.content, title: msg.threadTitle, isMe: msg.isMe)
+            if onlyNeedsReply && !cls.needsReply { continue }
+
+            // Deduplicate identical repaired content
+            let fp = "\(msg.accountID.uuidString)|\(msg.threadTitle.lowercased())|\(msg.content.prefix(80).lowercased())"
+            if seenFingerprints.contains(fp) { continue }
+            seenFingerprints.insert(fp)
+            out.append((msg, cls.reason))
+        }
+        return out
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
+        let needsReplyCount = filteredTriageItems(onlyNeedsReply: true).count
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
                 Image(systemName: "tray.full.fill")
-                    .font(.title3)
+                    .font(.system(size: fs(20), weight: .semibold))
                     .foregroundColor(GodaTheme.royalBlue)
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("Hộp thư cần xử lý & Theo dõi phản hồi")
-                        .font(.headline)
+                        .font(.system(size: fs(17), weight: .bold))
                         .foregroundColor(GodaTheme.navy)
-                    Text("Gom tin có câu hỏi/gấp/deadline từ mọi tài khoản & nhắc tự động nếu quá hạn chưa rep")
-                        .font(.caption2)
+                    Text("Tự lọc tin công việc có câu hỏi / gấp / duyệt từ mọi tài khoản & loại bỏ thông báo CC, tin cá nhân")
+                        .font(.system(size: fs(11.5)))
                         .foregroundColor(.secondary)
                 }
                 Spacer()
+
+                Toggle("Chỉ Công việc", isOn: $vm.workOnly)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: fs(11.5), weight: .semibold))
+
                 Picker("", selection: $vm.tab) {
-                    Text("Cần rep").tag(0)
+                    Text("Cần rep (\(needsReplyCount))").tag(0)
                     Text("Chờ họ rep (\(app.waitingFollowUpsCount))").tag(1)
                     Text("Gần đây").tag(2)
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 300)
+                .frame(width: 340)
 
                 Button("Đóng") { dismiss() }
-                    .controlSize(.small)
+                    .controlSize(.regular)
             }
-            .padding(14)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
             .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
 
             Divider()
@@ -280,73 +362,103 @@ struct UnifiedTriageView: View {
                 messagesTriageTab(onlyNeedsReply: vm.tab == 0)
             }
         }
-        .frame(width: 780, height: 560)
+        .frame(minWidth: 960, idealWidth: 1020, minHeight: 650, idealHeight: 700)
         .onAppear {
-            vm.reload()
+            vm.reload(workOnlyDefault: app.config.dashboardWorkOnlyFilter)
         }
     }
 
     private func messagesTriageTab(onlyNeedsReply: Bool) -> some View {
-        let items = vm.recentMessages.compactMap { msg -> (CapturedMessage, String)? in
-            let cls = AIEngine.classifyNeedsReply(content: msg.content, title: msg.threadTitle, isMe: msg.isMe)
-            if onlyNeedsReply && !cls.needsReply { return nil }
-            return (msg, cls.reason)
-        }
+        let items = filteredTriageItems(onlyNeedsReply: onlyNeedsReply)
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 8) {
+            LazyVStack(alignment: .leading, spacing: 10) {
                 if items.isEmpty {
-                    Text(onlyNeedsReply
-                         ? "Tuyệt vời! Chưa phát hiện tin nhắn/email nào cần phản hồi gấp trong dữ liệu đã lưu."
-                         : "Chưa có tin nhắn đã lưu. Hãy mở Zalo / FPT Chat / Outlook để app tự động quét nền.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(32)
-                        .frame(maxWidth: .infinity)
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 34))
+                            .foregroundColor(.green.opacity(0.8))
+                        Text(onlyNeedsReply
+                             ? "Tuyệt vời! Chưa phát hiện tin công việc nào cần phản hồi gấp."
+                             : "Chưa có tin nhắn công việc nào gần đây.")
+                            .font(.system(size: fs(14), weight: .semibold))
+                            .foregroundColor(GodaTheme.navy)
+                        Text("Các thông báo CC, nhóm mua bán và tin cá nhân đã được tự động tách gọn.")
+                            .font(.system(size: fs(12)))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(44)
+                    .frame(maxWidth: .infinity)
                 } else {
                     ForEach(items, id: \.0.id) { msg, reason in
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
+                        HStack(alignment: .top, spacing: 14) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 7) {
                                     Text(msg.accountName)
-                                        .font(.caption2.bold())
+                                        .font(.system(size: fs(12), weight: .bold))
                                         .foregroundColor(GodaTheme.royalBlue)
-                                    Text("• \(msg.threadTitle.isEmpty ? msg.sender : msg.threadTitle)")
-                                        .font(.caption.bold())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(Color(hex: "#EFF6FF"), in: Capsule())
+                                    Text(msg.threadTitle.isEmpty ? msg.sender : msg.threadTitle)
+                                        .font(.system(size: fs(13.5), weight: .bold))
+                                        .foregroundColor(GodaTheme.navy)
                                         .lineLimit(1)
                                     Text(reason)
-                                        .font(.system(size: 10, weight: .semibold))
+                                        .font(.system(size: fs(10.5), weight: .semibold))
                                         .foregroundColor(reason == "Chỉ để biết" || reason == "Thông báo / CC" ? .secondary : .white)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2.5)
                                         .background(
                                             reason == "Chỉ để biết" || reason == "Thông báo / CC"
                                                 ? Color.secondary.opacity(0.15)
                                                 : (reason == "Gấp" || reason == "Khẩn" || reason == "Deadline" ? Color.red : GodaTheme.goldBronze),
                                             in: Capsule()
                                         )
+                                    Spacer(minLength: 4)
+                                    Text(formatDue(msg.capturedAt))
+                                        .font(.system(size: fs(10.5), design: .monospaced))
+                                        .foregroundColor(.secondary)
                                 }
-                                Text("\(msg.sender): \(msg.content.replacingOccurrences(of: "\n", with: " "))")
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(.primary.opacity(0.9))
-                                    .lineLimit(2)
-                            }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 5) {
-                                Button("Mở chat") {
-                                    app.selectAccount(msg.accountID)
-                                    if let acc = app.config.accounts.first(where: { $0.id == msg.accountID }), !msg.threadTitle.isEmpty {
-                                        Task {
-                                            try? await Task.sleep(nanoseconds: 250_000_000)
-                                            _ = await app.pool.session(for: acc).openThreadByTitle(msg.threadTitle)
-                                        }
-                                    }
-                                    dismiss()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(GodaTheme.royalBlue)
-                                .controlSize(.mini)
 
-                                HStack(spacing: 4) {
+                                Text("\(msg.sender): \(msg.content.replacingOccurrences(of: "\n", with: " "))")
+                                    .font(.system(size: fs(13.5)))
+                                    .foregroundColor(.primary.opacity(0.92))
+                                    .lineSpacing(3)
+                                    .lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            VStack(alignment: .trailing, spacing: 7) {
+                                HStack(spacing: 6) {
+                                    Button {
+                                        app.selectAccount(msg.accountID)
+                                        if let acc = app.config.accounts.first(where: { $0.id == msg.accountID }), !msg.threadTitle.isEmpty {
+                                            Task {
+                                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                                _ = await app.pool.session(for: acc).openThreadByTitle(msg.threadTitle)
+                                            }
+                                        }
+                                        dismiss()
+                                    } label: {
+                                        Label("Mở chat", systemImage: "arrow.up.right.square")
+                                            .font(.system(size: fs(11.5), weight: .semibold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(GodaTheme.royalBlue)
+                                    .controlSize(.small)
+
+                                    Button {
+                                        vm.dismissMessage(msg, app: app)
+                                    } label: {
+                                        Label("Bỏ qua", systemImage: "xmark")
+                                            .font(.system(size: fs(11.5), weight: .medium))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .help("Bỏ qua gợi ý này (AI tự nhớ để bớt gợi ý dạng tin không cần thiết)")
+                                }
+
+                                HStack(spacing: 6) {
                                     Button("Nhắc 24h") {
                                         app.addFollowUp(
                                             title: "Follow-up: \(msg.threadTitle.isEmpty ? msg.sender : msg.threadTitle)",
@@ -358,7 +470,7 @@ struct UnifiedTriageView: View {
                                         )
                                         app.showToast("Đã thêm vào danh sách 'Chờ họ rep' (nhắc sau 24h)")
                                     }
-                                    .controlSize(.mini)
+                                    .controlSize(.small)
 
                                     Button("Reminders") {
                                         Task {
@@ -369,17 +481,30 @@ struct UnifiedTriageView: View {
                                             app.showToast(res.message)
                                         }
                                     }
-                                    .controlSize(.mini)
+                                    .controlSize(.small)
+
+                                    if !msg.threadTitle.isEmpty {
+                                        Button("Cá nhân") {
+                                            vm.markThreadPersonal(msg, app: app)
+                                        }
+                                        .font(.system(size: fs(10.5)))
+                                        .buttonStyle(.plain)
+                                        .foregroundColor(.secondary)
+                                        .help("Đánh dấu nhóm/luồng này là Cá nhân để không hiện trong Hộp thư công việc nữa")
+                                    }
                                 }
                             }
                         }
-                        .padding(11)
-                        .background(Color(NSColor.controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(14)
+                        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.16), lineWidth: 1))
+                        .shadow(color: Color(hex: "#132248").opacity(0.03), radius: 5, y: 1)
                     }
                 }
             }
-            .padding(14)
+            .padding(18)
         }
+        .background(Color(hex: "#F8FAFC"))
     }
 
     private var followUpTab: some View {
