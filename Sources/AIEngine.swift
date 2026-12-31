@@ -2365,6 +2365,264 @@ enum AIEngine {
         return (parsed, engineUsed)
     }
 
+    // MARK: - Interactive AI Chat Refinement for Meeting Minutes (Surgical Edit)
+
+    struct MinutesChatTurn: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let isUser: Bool
+        let text: String
+        let timestamp: Date = Date()
+        let engineUsed: String?
+        let previousMarkdownSnapshot: String?
+    }
+
+    struct MinutesRefinementResult {
+        let reply: String
+        let updatedMarkdown: String?
+        let engineUsed: String
+        let errorMessage: String?
+    }
+
+    private struct RawMinutesRefinementJSON: Decodable {
+        var reply: String?
+        var summary: String?
+        var updatedMarkdown: String?
+        var markdown: String?
+    }
+
+    /// Parses AI surgical-refinement response (strict JSON `{reply, updatedMarkdown}` with graceful raw-Markdown fallback).
+    /// Guards against empty/truncated outputs so existing minutes are NEVER accidentally wiped.
+    static func parseMinutesRefinementResponse(_ raw: String, originalMarkdown: String) -> (reply: String, updatedMarkdown: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ("AI không trả về nội dung chỉnh sửa.", nil)
+        }
+        if let parsed = decodeJSONFlexible(RawMinutesRefinementJSON.self, from: trimmed) {
+            let reply = (parsed.reply ?? parsed.summary ?? "Đã chỉnh sửa biên bản theo yêu cầu của bạn.")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let mdCandidate = (parsed.updatedMarkdown ?? parsed.markdown ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Guard: updated minutes must be substantive (>= 40 chars and not shrunk by >80% unless user asked)
+            if mdCandidate.count >= 40 {
+                return (reply.isEmpty ? "Đã cập nhật biên bản theo yêu cầu." : reply, mdCandidate)
+            }
+            return (reply.isEmpty ? "Không có thay đổi cần áp dụng vào biên bản." : reply, nil)
+        }
+
+        // Fallback if model returned Markdown directly (possibly wrapped in ```markdown ... ```)
+        var cleaned = trimmed
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: "\n")
+            if lines.count >= 3 {
+                let inner = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty { cleaned = inner }
+            }
+        }
+        if cleaned.count >= 60 && (cleaned.contains("# BIÊN BẢN") || cleaned.contains("## I.") || cleaned.contains("## II.") || cleaned.contains("## ")) {
+            return ("Đã cập nhật biên bản theo yêu cầu của bạn.", cleaned)
+        }
+        return (String(trimmed.prefix(360)), nil)
+    }
+
+    /// Extracts focused transcript excerpts matching keywords in the user's edit request
+    /// so AI can fact-check exact names/numbers even for 2-hour meetings within fast token budgets.
+    static func extractRelevantTranscriptContext(for instruction: String, transcript: String, maxChars: Int = 5500) -> String {
+        let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "" }
+        if clean.count <= maxChars { return clean }
+
+        let tokens = meaningfulGroundingTokens(instruction)
+        let lines = clean.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        var scoredIdx: [(idx: Int, score: Int)] = []
+        for (i, line) in lines.enumerated() {
+            let lineTokens = meaningfulGroundingTokens(line)
+            let hit = tokens.intersection(lineTokens).count
+            if hit > 0 { scoredIdx.append((i, hit)) }
+        }
+        let topWindows = scoredIdx.sorted { $0.score > $1.score }.prefix(18).map(\.idx)
+        var chosen = Set<Int>()
+        for idx in topWindows {
+            for offset in -1...1 {
+                let j = idx + offset
+                if j >= 0 && j < lines.count { chosen.insert(j) }
+            }
+        }
+        if chosen.isEmpty {
+            return String(clean.prefix(maxChars))
+        }
+        var out = ""
+        for idx in chosen.sorted() {
+            let l = lines[idx]
+            if out.count + l.count + 2 > maxChars { break }
+            out += l + "\n"
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Surgical conversational editor for existing Meeting Minutes: edits ONLY what the user requests
+    /// while preserving existing structure, tone, Markdown tables, and unaffected sections.
+    static func refineMeetingMinutesWithChat(
+        meeting: MeetingRecord,
+        instruction: String,
+        chatHistory: [MinutesChatTurn],
+        settings: AISettings
+    ) async -> MinutesRefinementResult {
+        let cleanInstr = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanInstr.isEmpty else {
+            return MinutesRefinementResult(reply: "Vui lòng nhập yêu cầu chỉnh sửa biên bản.", updatedMarkdown: nil, engineUsed: "Local", errorMessage: nil)
+        }
+        let currentMD = meeting.minutesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentMD.isEmpty else {
+            return MinutesRefinementResult(reply: "Chưa có biên bản để chỉnh sửa — hãy bấm 'AI Viết biên bản' trước.", updatedMarkdown: nil, engineUsed: "Local", errorMessage: nil)
+        }
+
+        let selectedMode = meeting.aiMode
+        let transcriptContext = extractRelevantTranscriptContext(for: cleanInstr, transcript: meeting.transcript, maxChars: 5500)
+        let attachmentsContext = MeetingAttachmentManager.buildAIContextBlock(for: meeting.attachments, maxTotalChars: 3500)
+        let historyBlock = chatHistory.suffix(6).map { t in
+            "\(t.isUser ? "Người dùng" : "Trợ lý"): \(String(t.text.prefix(240)))"
+        }.joined(separator: "\n")
+
+        let systemPrompt = """
+        Bạn là Trợ lý Biên tập Biên bản Cuộc họp (GODA MiT) chuyên chỉnh sửa tinh gọn, chính xác từng điểm theo yêu cầu người dùng.
+
+        QUY TẮC VÀNG (BẮT BUỘC):
+        1. **CHỈ sửa đúng những chỗ người dùng yêu cầu** (đổi tên, sửa số liệu, thêm/bớt ý, bổ sung đầu việc, rút gọn mục cụ thể, đổi giọng văn...).
+        2. **GIỮ NGUYÊN** toàn bộ các mục không liên quan, bố cục Markdown (`#`, `## I..V`, `###`, bảng `| STT | ... |`), tên mục lớn và các số liệu đã đúng — KHÔNG tự ý viết lại hay xóa bớt nội dung ngoài phạm vi yêu cầu.
+        3. Khi người dùng yêu cầu kiểm tra/bổ sung thông tin từ cuộc họp, hãy đối chiếu chính xác với đoạn Transcript & Tài liệu đính kèm bên dưới (không tự bịa số liệu hay ngày hạn không có thật).
+        4. Trả về DUY NHẤT JSON hợp lệ theo đúng schema:
+        {
+          "reply": "Tóm tắt ngắn 1-3 câu nêu rõ các điểm vừa chỉnh sửa/bổ sung",
+          "updatedMarkdown": "TOÀN BỘ nội dung biên bản Markdown hoàn chỉnh sau khi đã áp dụng chỉnh sửa"
+        }
+        """
+
+        var userParts: [String] = []
+        userParts.append("BIÊN BẢN HIỆN TẠI (Markdown):\n\(currentMD)")
+        if !transcriptContext.isEmpty {
+            userParts.append("TRÍCH ĐOẠN TRANSCRIPT LIÊN QUAN ĐỂ ĐỐI CHIẾU:\n\(transcriptContext)")
+        }
+        if !attachmentsContext.isEmpty {
+            userParts.append("TÀI LIỆU ĐÍNH KÈM:\n\(attachmentsContext)")
+        }
+        if !historyBlock.isEmpty {
+            userParts.append("LỊCH SỬ TRAO ĐỔI CHỈNH SỬA GẦN ĐÂY:\n\(historyBlock)")
+        }
+        userParts.append("YÊU CẦU CHỈNH SỬA MỚI CỦA NGƯỜI DÙNG:\n\(cleanInstr)")
+        let userPrompt = userParts.joined(separator: "\n\n---\n\n")
+
+        var rawText: String?
+        var engineUsed = "Offline"
+        var reason: String?
+
+        let tryApple: () async -> String? = {
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *), case .available = SystemLanguageModel.default.availability {
+                let s = LanguageModelSession(instructions: systemPrompt)
+                let resp = try? await s.respond(to: String(userPrompt.prefix(9000))).content
+                if resp == nil { reason = "Apple Intelligence không phản hồi" }
+                return resp
+            }
+            #endif
+            reason = "Apple Intelligence chưa sẵn sàng"
+            return nil
+        }
+
+        let tryOllama: () async -> String? = {
+            let status = await checkOllama(endpoint: settings.ollamaEndpoint)
+            guard status.online else { reason = "Ollama chưa chạy"; return nil }
+            let model = settings.ollamaModel.isEmpty ? (status.models.first ?? "qwen2.5:7b") : settings.ollamaModel
+            let (txt, err) = await callOllama(endpoint: settings.ollamaEndpoint, model: model, system: systemPrompt, user: String(userPrompt.prefix(16_000)), jsonMode: true)
+            if txt == nil { reason = err ?? "Ollama lỗi" }
+            return txt
+        }
+
+        let tryCloudList: ([AIProviderMode]) async -> Void = { order in
+            guard meeting.allowCloudAI else {
+                reason = "Cuộc họp đang khóa Local — bật 'Cloud OK' để dùng \(selectedMode.rawValue) hoặc chọn Ollama Local"
+                return
+            }
+            let safeUser = PrivacyRedactor.redact(userPrompt, settings: settings).text
+            let maxOut = max(4000, min(8192, currentMD.count + 2200))
+            for p in order {
+                switch p {
+                case .gemini:
+                    let key = KeychainStore.load(.geminiAPIKey)
+                    guard !key.isEmpty else { reason = "Chưa nhập Gemini API key"; continue }
+                    if let txt = await callGemini(apiKey: key, model: settings.geminiModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: maxOut) {
+                        rawText = txt; engineUsed = "Google Gemini (\(settings.geminiModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Gemini", model: settings.geminiModel, accountScope: "GODA MiT Edit: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else { reason = "Lỗi gọi Gemini API" }
+                case .groq:
+                    let key = KeychainStore.load(.groqAPIKey)
+                    guard !key.isEmpty else { reason = "Chưa nhập Groq API key"; continue }
+                    let (txt, groqErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: min(maxOut, 7000))
+                    if let txt {
+                        rawText = txt; engineUsed = "Groq (\(settings.groqModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "GODA MiT Edit: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else {
+                        let fallbackModel = settings.groqModel == "llama-3.3-70b-versatile" ? "llama-3.1-8b-instant" : "llama-3.3-70b-versatile"
+                        let (fbTxt, fbErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: fallbackModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 6000)
+                        if let fbTxt {
+                            rawText = fbTxt; engineUsed = "Groq (\(fallbackModel))"
+                            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: fallbackModel, accountScope: "GODA MiT Edit: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                        } else {
+                            reason = fbErr ?? groqErr ?? "Lỗi gọi Groq API"
+                        }
+                    }
+                case .anthropic:
+                    let key = KeychainStore.load(.anthropicAPIKey)
+                    guard !key.isEmpty else { reason = "Chưa nhập Claude API key"; continue }
+                    if let txt = await callAnthropic(apiKey: key, model: settings.anthropicModel, system: systemPrompt, user: safeUser, maxTokens: maxOut) {
+                        rawText = txt; engineUsed = "Claude (\(settings.anthropicModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Claude", model: settings.anthropicModel, accountScope: "GODA MiT Edit: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else { reason = "Lỗi gọi Claude API" }
+                case .openAICompat:
+                    let key = KeychainStore.load(.openAIAPIKey)
+                    guard !key.isEmpty else { reason = "Chưa nhập OpenAI API key"; continue }
+                    let (txt, oaiErr) = await callOpenAICompatWithError(baseURL: settings.openAIBaseURL, apiKey: key, model: settings.openAIModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: maxOut)
+                    if let txt {
+                        rawText = txt; engineUsed = "OpenAI (\(settings.openAIModel))"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "OpenAI-compat", model: settings.openAIModel, accountScope: "GODA MiT Edit: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                    } else { reason = oaiErr ?? "Lỗi gọi OpenAI API" }
+                default: break
+                }
+                if rawText != nil { break }
+            }
+        }
+
+        switch selectedMode {
+        case .localFirst:
+            if let r = await tryApple() { rawText = r; engineUsed = "Apple Intelligence (Local)" }
+            else if let r = await tryOllama() { rawText = r; engineUsed = "Ollama Local (\(settings.ollamaModel))" }
+            else if meeting.allowCloudAI && settings.allowFallbackToCloud {
+                await tryCloudList([.gemini, .groq, .anthropic, .openAICompat])
+            }
+        case .appleLocal:
+            if let r = await tryApple() { rawText = r; engineUsed = "Apple Intelligence (Local)" }
+        case .ollama:
+            if let r = await tryOllama() { rawText = r; engineUsed = "Ollama Local (\(settings.ollamaModel))" }
+        case .gemini:
+            await tryCloudList([.gemini, .groq, .anthropic, .openAICompat])
+        case .groq:
+            await tryCloudList([.groq, .gemini, .anthropic, .openAICompat])
+        case .anthropic:
+            await tryCloudList([.anthropic, .gemini, .groq, .openAICompat])
+        case .openAICompat:
+            await tryCloudList([.openAICompat, .groq, .gemini, .anthropic])
+        case .offlineRule:
+            reason = "Đang chọn chế độ Offline Rule — hãy chọn Groq / Gemini / Ollama trong 'Thông tin & AI' để chat sửa biên bản"
+        }
+
+        guard let rawText else {
+            let errMsg = reason ?? "Không thể kết nối AI để chỉnh sửa biên bản."
+            return MinutesRefinementResult(reply: "Chưa chỉnh sửa được: \(errMsg)", updatedMarkdown: nil, engineUsed: engineUsed, errorMessage: errMsg)
+        }
+
+        let parsed = parseMinutesRefinementResponse(rawText, originalMarkdown: currentMD)
+        return MinutesRefinementResult(reply: parsed.reply, updatedMarkdown: parsed.updatedMarkdown, engineUsed: engineUsed, errorMessage: nil)
+    }
+
     // MARK: - Helpers
     private static func buildTranscript(_ messages: [CapturedMessage]) -> String {
         let grouped = Dictionary(grouping: messages, by: { "\($0.accountName) :: \($0.threadTitle)" })

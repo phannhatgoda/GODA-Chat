@@ -57,6 +57,10 @@ final class MeetingsViewModel: ObservableObject {
     @Published var generationStartedAt: Date? = nil
     @Published var freshlyGeneratedMeetingID: UUID? = nil
     @Published var showRevisionsPopover: Bool = false
+    @Published var showMinutesChat: Bool = false
+    @Published var minutesChatByMeeting: [UUID: [AIEngine.MinutesChatTurn]] = [:]
+    @Published var minutesChatInput: String = ""
+    @Published var isRefiningMinutes: Bool = false
     @Published var docsReloadToken: UUID = UUID()
     @Published var isExportingPDF: Bool = false
     @MainActor let docsBridge = DocsWebEditorBridge()
@@ -926,11 +930,11 @@ struct MeetingsView: View {
                                 .disabled(recorder.isRecording)
                                 .help("Mặc định bật (giống Fireflies): chỉ xin quyền 'Chỉ bản ghi âm thanh hệ thống', KHÔNG cần quyền Ghi màn hình và tách riêng tiếng ZaloCall/Zoom/Teams.")
 
-                            Toggle("Tinh chỉnh trực tiếp 2 kênh bằng Groq (~6s/lần)", isOn: $recorder.liveGroqRefine)
+                            Toggle("Tinh chỉnh trực tiếp 2 kênh bằng Groq (~15s/lần)", isOn: $recorder.liveGroqRefine)
                                 .font(.caption)
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
-                                .help("Khi bật Cloud OK & có Groq API key, tự động tách chuẩn 2 kênh Bạn & Đối tác ngay trong lúc đang gọi mỗi ~6 giây.")
+                                .help("Tùy chọn: tự vá tinh chỉnh từng đoạn ~15 giây ngay trong lúc gọi (không bao giờ xóa chữ Apple Speech, tự tạm nghỉ khi gặp giới hạn Groq). Mặc định tắt để tiết kiệm hạn mức Groq cho bước chuẩn hóa 2 kênh sau khi dừng họp.")
 
                             Toggle("Tự chuẩn hóa 2 kênh sau khi dừng (Groq Whisper)", isOn: $recorder.autoRefineDualTrack)
                                 .font(.caption)
@@ -1877,6 +1881,20 @@ struct MeetingsView: View {
                 }
 
                 Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        vm.showMinutesChat.toggle()
+                    }
+                } label: {
+                    Label(vm.showMinutesChat ? "Đóng Chat AI" : "Chat sửa biên bản", systemImage: "bubble.left.and.text.bubble.right.fill")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(vm.showMinutesChat ? Color(hex: "#0F766E") : Color(hex: "#1E40AF"))
+                .controlSize(.small)
+                .disabled(isGeneratingThis || mdBody.isEmpty)
+                .help("Trò chuyện với AI để chỉnh sửa/bổ sung đúng các điểm bạn muốn vào biên bản hiện tại mà không cần viết lại toàn bộ")
+
+                Button {
                     Task { await exportDocx() }
                 } label: {
                     Label("Tải .docx", systemImage: "doc.fill")
@@ -1976,33 +1994,329 @@ struct MeetingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(hex: "#F3F4F6"))
             } else {
-                switch vm.docsMode {
-                case .docs:
-                    MinutesDocsPreviewWebView(
-                        html: DocxExporter.buildStyledHTML(
-                            meeting: currentMeeting,
-                            bodyMarkdown: currentMeeting.minutesMarkdown,
-                            forInAppPreview: true,
-                            interactiveEditor: true
-                        ),
-                        reloadToken: vm.docsReloadToken,
-                        zoomScale: app.config.mitFontScale,
-                        bridge: vm.docsBridge,
-                        onDirectEdit: { newTitle, newMarkdown in
-                            applyDirectDocsEdit(title: newTitle, markdown: newMarkdown)
+                HStack(spacing: 0) {
+                    Group {
+                        switch vm.docsMode {
+                        case .docs:
+                            MinutesDocsPreviewWebView(
+                                html: DocxExporter.buildStyledHTML(
+                                    meeting: currentMeeting,
+                                    bodyMarkdown: currentMeeting.minutesMarkdown,
+                                    forInAppPreview: true,
+                                    interactiveEditor: true
+                                ),
+                                reloadToken: vm.docsReloadToken,
+                                zoomScale: app.config.mitFontScale,
+                                bridge: vm.docsBridge,
+                                onDirectEdit: { newTitle, newMarkdown in
+                                    applyDirectDocsEdit(title: newTitle, markdown: newMarkdown)
+                                }
+                            )
+                        case .markdown:
+                            TextEditor(text: binding(\.minutesMarkdown))
+                                .font(.system(size: round(13.5 * CGFloat(app.config.mitFontScale) * 10) / 10, design: .monospaced))
+                                .padding(14)
+                                .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
+                                    vm.draft?.minutesUpdatedAt = Date()
+                                    vm.saveDraft()
+                                }
                         }
-                    )
-                case .markdown:
-                    TextEditor(text: binding(\.minutesMarkdown))
-                        .font(.system(size: round(13.5 * CGFloat(app.config.mitFontScale) * 10) / 10, design: .monospaced))
-                        .padding(14)
-                        .onChange(of: vm.draft?.minutesMarkdown) { _, _ in
-                            vm.draft?.minutesUpdatedAt = Date()
-                            vm.saveDraft()
-                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if vm.showMinutesChat {
+                        Divider()
+                        minutesChatRefinerPanel(currentMeeting)
+                            .frame(width: 360)
+                            .frame(maxHeight: .infinity)
+                    }
                 }
             }
         }
+    }
+
+    private func minutesChatRefinerPanel(_ meeting: MeetingRecord) -> some View {
+        let turns = vm.minutesChatByMeeting[meeting.id] ?? []
+        let quickEdits = [
+            "Súc tích gọn hơn 30% nhưng giữ đủ số liệu",
+            "Rà lại tên riêng & con số khớp transcript",
+            "Bổ sung cột phụ trách & hạn rõ cho Action Items",
+            "Chuyển giọng văn trang trọng hơn để gửi Ban Giám đốc"
+        ]
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles.rectangle.stack.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Color(hex: "#1E40AF"))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Chat sửa biên bản với AI")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(GodaTheme.navy)
+                    Text("Chỉ chỉnh đúng chỗ bạn nêu • bản cũ tự lưu lịch sử")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                if !turns.isEmpty {
+                    Button {
+                        vm.minutesChatByMeeting[meeting.id] = []
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Xóa lịch sử chat chỉnh sửa này (không ảnh hưởng biên bản)")
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        vm.showMinutesChat = false
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.75))
+
+            Divider()
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if turns.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Nêu ngắn gọn chỗ cần sửa hoặc bổ sung — AI sẽ đối chiếu thêm từ transcript và cập nhật thẳng vào bản Docs bên trái:")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("Ví dụ: \"Đổi tên chị Dung thành Chị Thùy Dung (FTC)\", \"Thêm đầu việc cho Anh Huy gửi báo giá pin trước 05/01\", \"Sửa thù lao giảng viên thành 2 triệu/buổi sáng\"…")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(hex: "#475569"))
+                                    .padding(9)
+                                    .background(Color(hex: "#F8FAFC"), in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.15)))
+
+                                Text("Gợi ý sửa nhanh:")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                    .padding(.top, 2)
+
+                                ForEach(quickEdits, id: \.self) { chip in
+                                    Button {
+                                        Task { await sendMinutesChatEdit(customPrompt: chip) }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "wand.and.stars")
+                                                .font(.system(size: 10))
+                                                .foregroundColor(Color(hex: "#1E40AF"))
+                                            Text(chip)
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(GodaTheme.navy)
+                                                .multilineTextAlignment(.leading)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 6)
+                                        .background(Color(hex: "#EFF6FF"), in: RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(hex: "#BFDBFE"), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(vm.isRefiningMinutes)
+                                }
+                            }
+                            .padding(12)
+                        } else {
+                            ForEach(turns) { turn in
+                                VStack(alignment: turn.isUser ? .trailing : .leading, spacing: 4) {
+                                    Text(turn.text)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(turn.isUser ? .white : .primary)
+                                        .textSelection(.enabled)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            turn.isUser ? Color(hex: "#1E40AF") : Color(NSColor.controlBackgroundColor),
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(turn.isUser ? Color.clear : Color.secondary.opacity(0.18), lineWidth: 1)
+                                        )
+                                        .frame(maxWidth: 300, alignment: turn.isUser ? .trailing : .leading)
+
+                                    if !turn.isUser {
+                                        HStack(spacing: 8) {
+                                            if let eng = turn.engineUsed, !eng.isEmpty {
+                                                Text(eng)
+                                                    .font(.system(size: 9.5))
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            if let prevMD = turn.previousMarkdownSnapshot {
+                                                Button {
+                                                    restoreMinutesFromChatSnapshot(prevMD)
+                                                } label: {
+                                                    Label("Hoàn tác sửa này", systemImage: "arrow.uturn.backward")
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                        .foregroundColor(Color(hex: "#8F5810"))
+                                                }
+                                                .buttonStyle(.plain)
+                                                .help("Khôi phục lại biên bản ngay trước khi AI áp dụng lần chỉnh sửa này")
+                                            }
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: turn.isUser ? .trailing : .leading)
+                                .id(turn.id)
+                            }
+                        }
+
+                        if vm.isRefiningMinutes {
+                            HStack(spacing: 8) {
+                                ProgressView().scaleEffect(0.65).frame(width: 14, height: 14)
+                                Text("AI đang chỉnh sửa đúng các điểm bạn nêu…")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(10)
+                            .background(GodaTheme.goldTint.opacity(0.65), in: RoundedRectangle(cornerRadius: 9))
+                            .id("chat-loading")
+                        }
+                    }
+                    .padding(12)
+                }
+                .onChange(of: turns.count) { _, _ in
+                    if let lastID = turns.last?.id {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(lastID, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: vm.isRefiningMinutes) { _, refining in
+                    if refining {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("chat-loading", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(spacing: 6) {
+                TextField("Nhập chỗ muốn AI sửa/thêm vào biên bản…", text: $vm.minutesChatInput, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(8)
+                    .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.24)))
+                    .disabled(vm.isRefiningMinutes)
+                    .onSubmit {
+                        Task { await sendMinutesChatEdit() }
+                    }
+
+                HStack {
+                    Text("Enter để gửi • \(meeting.allowCloudAI ? meeting.aiMode.rawValue : "Local")")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button {
+                        Task { await sendMinutesChatEdit() }
+                    } label: {
+                        Label(vm.isRefiningMinutes ? "Đang sửa…" : "Áp dụng sửa", systemImage: "paperplane.fill")
+                            .font(.caption2.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(hex: "#1E40AF"))
+                    .controlSize(.small)
+                    .disabled(vm.isRefiningMinutes || vm.minutesChatInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(10)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.55))
+        }
+        .background(Color(NSColor.windowBackgroundColor))
+    }
+
+    private func sendMinutesChatEdit(customPrompt: String? = nil) async {
+        guard !vm.isRefiningMinutes else { return }
+        await syncPendingWysiwygEdits()
+        guard var current = vm.draft else { return }
+        let prompt = (customPrompt ?? vm.minutesChatInput).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        if customPrompt == nil { vm.minutesChatInput = "" }
+
+        let mid = current.id
+        var history = vm.minutesChatByMeeting[mid] ?? []
+        history.append(AIEngine.MinutesChatTurn(
+            isUser: true,
+            text: prompt,
+            engineUsed: nil,
+            previousMarkdownSnapshot: nil
+        ))
+        vm.minutesChatByMeeting[mid] = history
+        vm.isRefiningMinutes = true
+        defer { vm.isRefiningMinutes = false }
+
+        let previousMD = current.minutesMarkdown
+        let res = await AIEngine.refineMeetingMinutesWithChat(
+            meeting: current,
+            instruction: prompt,
+            chatHistory: history,
+            settings: app.config.aiSettings
+        )
+
+        var appliedSnapshot: String? = nil
+        if let updated = res.updatedMarkdown, !updated.isEmpty, updated != previousMD {
+            // Save pre-edit version cleanly into minutesRevisions so user can always restore!
+            if !previousMD.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let prevVer = max(1, current.minutesVersion)
+                let rev = MeetingMinutesRevision(
+                    versionNumber: prevVer,
+                    createdAt: current.minutesUpdatedAt ?? current.updatedAt,
+                    sourceLabel: "Trước khi Chat AI sửa",
+                    minutesMarkdown: previousMD
+                )
+                current.minutesRevisions.insert(rev, at: 0)
+                if current.minutesRevisions.count > 12 {
+                    current.minutesRevisions = Array(current.minutesRevisions.prefix(12))
+                }
+            }
+            current.minutesMarkdown = updated
+            current.minutesVersion = max(1, current.minutesVersion) + 1
+            current.minutesUpdatedAt = Date()
+            current.updatedAt = Date()
+            vm.draft = current
+            vm.saveDraft()
+            vm.docsReloadToken = UUID()
+            appliedSnapshot = previousMD
+            app.showToast("AI đã sửa biên bản (bản v\(current.minutesVersion))")
+        }
+
+        var updatedHistory = vm.minutesChatByMeeting[mid] ?? history
+        updatedHistory.append(AIEngine.MinutesChatTurn(
+            isUser: false,
+            text: res.reply,
+            engineUsed: res.engineUsed,
+            previousMarkdownSnapshot: appliedSnapshot
+        ))
+        vm.minutesChatByMeeting[mid] = updatedHistory
+    }
+
+    private func restoreMinutesFromChatSnapshot(_ snapshot: String) {
+        guard var current = vm.draft else { return }
+        current.minutesMarkdown = snapshot
+        current.minutesUpdatedAt = Date()
+        current.updatedAt = Date()
+        vm.draft = current
+        vm.saveDraft()
+        vm.docsReloadToken = UUID()
+        app.showToast("Đã hoàn tác về phiên bản biên bản trước đó")
     }
 
     private func generatingMinutesStateView(existingVersion: Int) -> some View {

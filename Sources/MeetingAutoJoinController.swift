@@ -1092,6 +1092,18 @@ final class MeetingAutoJoinController: NSObject, ObservableObject, WKNavigationD
     }
 
     /// Gracefully leaves the meeting room, tears down WebRTC streams, closes the window, and releases anti-sleep.
+    /// Reloads the active meeting inside the same in-app window with real Mic & Camera enabled
+    /// (leaves Absent Mode without forcing the user to open an external browser).
+    func switchToInteractiveAudioMode() {
+        guard isAbsentMode, !isSetupLoginMode else { return }
+        let targetURL = webView?.url ?? activeURL ?? URL(string: currentURLString)
+        guard let url = targetURL else { return }
+        isAbsentMode = false
+        phase = .loading
+        statusDetail = "Đang chuyển sang họp trực tiếp (đã bật Mic & Camera thật)…"
+        createOrShowWindow(url: url, absentMode: false, windowTitle: "GODA MiT Họp trực tiếp — \(currentMeetingTitle)")
+    }
+
     func leaveAndClose(silent: Bool = false) {
         stopStepTimer()
         let wv = webView
@@ -1494,6 +1506,19 @@ private struct AutoJoinBotWindowContent: View {
                 Spacer()
 
                 if !controller.isSetupLoginMode {
+                    if controller.isAbsentMode {
+                        Button {
+                            controller.switchToInteractiveAudioMode()
+                        } label: {
+                            Label("Bật Mic/Cam họp trực tiếp", systemImage: "mic.fill")
+                                .font(.caption2.bold())
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(hex: "#0F766E"))
+                        .controlSize(.small)
+                        .help("Tắt chế độ Mic/Cam ảo và tải lại phòng họp ngay tại đây với Mic/Cam thật để bạn phát biểu trực tiếp")
+                    }
+
                     Button {
                         controller.triggerRetryJoinNow()
                     } label: {

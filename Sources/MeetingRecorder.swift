@@ -830,7 +830,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var bluetoothHFPBlockedNotice: String? = nil
     @Published var autoStopWhenCallEnds: Bool = true
     @Published var autoRefineDualTrack: Bool = true
-    @Published var liveGroqRefine: Bool = true
+    @Published var liveGroqRefine: Bool = false // Recommended OFF by default (uses rolling 45s live Speech + full post-call Groq Whisper 2-channel); when ON, safely splices ~15s windows without overwriting earlier text!
     @Published var showFloatingMiniBar: Bool = true
     @Published var isSystemAudioActive: Bool = false
     @Published var activeSystemAudioEngine: String = ""
@@ -861,6 +861,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var liveGroqInFlight: Bool = false
     private var liveGroqUtterances: [DiarizedUtterance] = []
     private var liveGroqActive: Bool = false
+    private var liveGroqBackoffUntil: Date = .distantPast
+    private var liveGroqConsecutive429: Int = 0
     private let wavMixer = MeetingWavMixer()
     private let speechFeeder = SingleSpeechFeeder()
     private var micCapture: MicEngineCapture?
@@ -872,6 +874,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechToken: UUID = UUID()
+    private var recordingSessionToken: UUID = UUID()
+    private var speechTaskStartedAt: Date = .distantPast
+    private var lastLiveTranscriptSyncAt: Date = .distantPast
+    private var groqSegmentIDMap: [String: UUID] = [:]
     private var committedPrefixLength: Int = 0
     private var lastFullSpeechText: String = ""
     private var activeSegmentID: UUID?
@@ -879,6 +885,19 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var lastSpeechUpdateAt: Date = .distantPast
     private var gotAnyResult: Bool = false
     private var retryCount: Int = 0
+
+    /// Decides when to proactively roll `SFSpeechAudioBufferRecognitionRequest` into a fresh session.
+    /// Prevents macOS `localspeechrecognition.xpc` from accumulating 30+ minutes of audio lattice (>1 GB RAM, 100%+ CPU)
+    /// which causes real-time words to lag and trickle out slowly on long meetings.
+    static func shouldRotateSpeechSession(
+        sessionAge: TimeInterval,
+        sinceLastSpeechUpdate: TimeInterval,
+        hasActiveSegment: Bool
+    ) -> Bool {
+        if sessionAge >= 65.0 { return true } // Hard safety cap even during nonstop speech
+        if sessionAge >= 45.0 && (!hasActiveSegment || sinceLastSpeechUpdate >= 1.2) { return true } // Soft pause-aligned roll
+        return false
+    }
 
     private let recordingsDir: URL
 
@@ -1018,13 +1037,19 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.activeSegmentID = nil
         self.activeSegmentSpeaker = "Bạn"
         self.lastSpeechUpdateAt = .distantPast
+        self.speechTaskStartedAt = .distantPast
+        self.lastLiveTranscriptSyncAt = .distantPast
+        self.groqSegmentIDMap = [:]
         self.gotAnyResult = false
         self.retryCount = 0
         self.speechToken = UUID()
+        self.recordingSessionToken = UUID()
         self.liveGroqCursorSample = 0
         self.liveGroqInFlight = false
         self.liveGroqUtterances = []
         self.liveGroqActive = false
+        self.liveGroqBackoffUntil = .distantPast
+        self.liveGroqConsecutive429 = 0
         self.isRecording = true
 
         // Feed ONE single SFSpeechRecognizer task from the mixed 16kHz mono stream (both Bạn & Người bên kia!)
@@ -1098,8 +1123,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     self.micCapture?.checkHealthAndRecoverIfNeeded()
                     self.checkBluetoothHFPGuardTick()
                 }
-                if self.hfpPollTick % 26 == 0 {
-                    // Every ~6.5s: run live dual-track Groq Whisper chunking when Cloud OK + Groq key present!
+                if self.hfpPollTick % 60 == 0 {
+                    // Every ~15s: safely splice live dual-track Groq Whisper chunk when opted-in (avoids Groq 429 burst & preserves all Apple Speech text!)
                     self.triggerLiveGroqChunkIfReady()
                 }
                 if let aid = self.activeSegmentID, Date().timeIntervalSince(self.lastSpeechUpdateAt) > 3.5 {
@@ -1107,17 +1132,29 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     // CRITICAL: advance committedPrefixLength so Apple Speech's next partial result NEVER duplicates settled text!
                     self.committedPrefixLength = max(self.committedPrefixLength, self.lastFullSpeechText.count)
                     self.activeSegmentID = nil
+                    self.liveTranscript = self.formattedTranscript()
+                    self.lastLiveTranscriptSyncAt = Date()
                 }
                 if enableLiveSpeech && !self.gotAnyResult && !self.speechStatusLine.contains("Lỗi") {
                     let count = self.speechFeeder.packetCount()
                     self.speechStatusLine = "Nhận dạng trực tiếp: Online (vi-VN) • \(count) gói audio"
-                } else if enableLiveSpeech && self.gotAnyResult && self.audioLevel > 0.30,
-                          Date().timeIntervalSince(self.lastSpeechUpdateAt) > 12.0,
-                          let rec = self.speechRecognizer, rec.isAvailable {
-                    // Auto-recover if Apple Online Speech silently stalls mid-call while real voice is arriving
-                    self.lastSpeechUpdateAt = Date()
-                    self.speechStatusLine = "Đang khôi phục nhận dạng trực tiếp…"
-                    self.startSingleSpeechTask(recognizer: rec)
+                } else if enableLiveSpeech, let rec = self.speechRecognizer, rec.isAvailable {
+                    let nowDate = Date()
+                    let sessionAge = nowDate.timeIntervalSince(self.speechTaskStartedAt)
+                    let sinceLastWord = nowDate.timeIntervalSince(self.lastSpeechUpdateAt)
+                    if self.speechTaskStartedAt != .distantPast && Self.shouldRotateSpeechSession(
+                        sessionAge: sessionAge,
+                        sinceLastSpeechUpdate: sinceLastWord,
+                        hasActiveSegment: self.activeSegmentID != nil
+                    ) {
+                        // Proactive rolling refresh every ~45-65s keeps macOS localspeechrecognition.xpc RAM <150MB & instant speed even on 2-hour meetings!
+                        self.startSingleSpeechTask(recognizer: rec)
+                    } else if self.gotAnyResult && self.audioLevel > 0.30 && sinceLastWord > 12.0 {
+                        // Auto-recover if Apple Online Speech silently stalls mid-call while real voice is arriving
+                        self.lastSpeechUpdateAt = nowDate
+                        self.speechStatusLine = "Đang khôi phục nhận dạng trực tiếp…"
+                        self.startSingleSpeechTask(recognizer: rec)
+                    }
                 }
             }
         }
@@ -1236,7 +1273,13 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private func startSingleSpeechTask(recognizer: SFSpeechRecognizer) {
         let token = UUID()
         speechToken = token
+        speechTaskStartedAt = Date()
+        // Properly flush & release previous Apple Speech request so localspeechrecognition.xpc frees RAM immediately
+        speechFeeder.endAndClear()
+        recognitionRequest?.endAudio()
         recognitionTask?.cancel()
+        recognitionRequest = nil
+        recognitionTask = nil
         committedPrefixLength = 0
         lastFullSpeechText = ""
         if let oldID = activeSegmentID {
@@ -1262,11 +1305,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     if !full.isEmpty {
                         self.gotAnyResult = true
                         self.retryCount = 0
-                        self.lastSpeechUpdateAt = Date()
+                        let now = Date()
+                        self.lastSpeechUpdateAt = now
                         self.speechStatusLine = "Nhận dạng trực tiếp: Đang chạy (Bạn + Người kia)"
                         let spk = self.displaySpeakerName(for: self.wavMixer.peekUtteranceSpeaker())
                         self.updateRealtimeSegments(speaker: spk, from: full, isFinal: result.isFinal)
-                        self.liveTranscript = self.formattedTranscript()
+                        // Throttle full-string transcript joins during rapid partial callbacks (segments update instantaneously!)
+                        if result.isFinal || self.activeSegmentID == nil || now.timeIntervalSince(self.lastLiveTranscriptSyncAt) >= 1.5 {
+                            self.liveTranscript = self.formattedTranscript()
+                            self.lastLiveTranscriptSyncAt = now
+                        }
                     }
                     // Roll cleanly into a fresh task at Apple's ~60s dictation limit!
                     if result.isFinal && self.isRecording {
@@ -1465,19 +1513,87 @@ final class MeetingRecorder: NSObject, ObservableObject {
         return (savedURL, dur, savedText)
     }
 
-    /// Streams newly recorded ~6.5s dual-track slices (Mic = Bạn, System = Remote Partner) to Groq Whisper
-    /// in real time so live bubbles match post-call accuracy & exact speaker separation while you're still on the call!
+    /// Parses `"mm:ss"` or `"hh:mm:ss"` segment timestamps into seconds.
+    static func parseTimestampSeconds(_ ts: String) -> Double? {
+        let parts = ts.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":").compactMap { Double($0) }
+        if parts.count == 2 { return parts[0] * 60.0 + parts[1] }
+        if parts.count == 3 { return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2] }
+        return nil
+    }
+
+    /// Non-destructively splices newly refined Groq utterances into ONLY their `[windowStart, windowEnd]` slice.
+    /// NEVER deletes or overwrites Apple Speech segments outside that window (prevents rate-limit gaps from wiping transcript!).
+    static func spliceLiveGroqSegments(
+        existing: [TranscriptSegment],
+        newUtterances: [DiarizedUtterance],
+        windowStart: Double,
+        windowEnd: Double,
+        idLookup: inout [String: UUID],
+        formatDuration: (Double) -> String
+    ) -> [TranscriptSegment] {
+        let mergedNew = mergeDiarizedUtterances(newUtterances)
+        guard !mergedNew.isEmpty else { return existing }
+
+        let lo = max(0, windowStart - 1.5)
+        let hi = windowEnd + 1.5
+
+        var liveBubbles: [TranscriptSegment] = []
+        var kept: [(sec: Double, seg: TranscriptSegment)] = []
+
+        for seg in existing {
+            if seg.isLive {
+                liveBubbles.append(seg)
+                continue
+            }
+            let sec = parseTimestampSeconds(seg.timestampText) ?? 0
+            // Keep EVERY segment outside the refined window intact!
+            if sec < lo || sec > hi {
+                kept.append((sec, seg))
+            }
+        }
+
+        for u in mergedNew {
+            let stableKey = "\(Int(round(u.start * 10)))|\(u.speaker)"
+            let sid: UUID
+            if let reused = idLookup[stableKey] {
+                sid = reused
+            } else {
+                let fresh = UUID()
+                idLookup[stableKey] = fresh
+                sid = fresh
+            }
+            kept.append((
+                u.start,
+                TranscriptSegment(
+                    id: sid,
+                    speaker: u.speaker,
+                    timestampText: formatDuration(u.start),
+                    text: u.text,
+                    isLive: false
+                )
+            ))
+        }
+
+        kept.sort { $0.sec < $1.sec }
+        return kept.map(\.seg) + liveBubbles
+    }
+
+    /// Streams newly recorded ~15s dual-track slices (Mic = Bạn, System = Remote Partner) to Groq Whisper
+    /// in real time when opted-in, non-destructively splicing ONLY that time slice (never wiping earlier text!)
+    /// and backing off automatically on HTTP 429 rate limits.
     private func triggerLiveGroqChunkIfReady() {
         guard isRecording, liveGroqRefine, allowCloudForCurrentRecording, !liveGroqInFlight else { return }
+        guard Date() >= liveGroqBackoffUntil else { return }
         let apiKey = KeychainStore.load(.groqAPIKey)
         guard !apiKey.isEmpty else { return }
-        guard let chunk = wavMixer.extractLiveDualChunk(fromSample: liveGroqCursorSample, minSamples: 16_000 * 5) else {
+        guard let chunk = wavMixer.extractLiveDualChunk(fromSample: liveGroqCursorSample, minSamples: 16_000 * 12) else {
             return
         }
         liveGroqInFlight = true
         liveGroqCursorSample = chunk.endSample
-        let token = speechToken
+        let sessionTok = recordingSessionToken
         let offsetSec = Double(chunk.startSample) / 16_000.0
+        let endSec = Double(chunk.endSample) / 16_000.0
         let myName = displaySpeakerName(for: "Bạn")
         let fallbackRemote = displaySpeakerName(for: "Người bên kia")
         let runMic = chunk.micRMS > 0.015
@@ -1500,7 +1616,17 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 : (segments: [], words: [], errorMessage: nil)
             let (mOut, sOut) = await (micRes, sysRes)
 
-            guard self.isRecording, self.speechToken == token else { return }
+            guard self.isRecording, self.recordingSessionToken == sessionTok else { return }
+
+            // Back off cleanly on Groq HTTP 429 rate-limit without losing any live Apple Speech bubbles!
+            let combinedErr = "\(mOut.errorMessage ?? "") \(sOut.errorMessage ?? "")".lowercased()
+            if combinedErr.contains("429") || combinedErr.contains("rate") || combinedErr.contains("limit") {
+                self.liveGroqConsecutive429 += 1
+                let waitSec = min(300.0, 60.0 * Double(self.liveGroqConsecutive429))
+                self.liveGroqBackoffUntil = Date().addingTimeInterval(waitSec)
+                self.speechStatusLine = "Nhận dạng trực tiếp: Apple Speech (Groq tạm nghỉ \(Int(waitSec))s tránh giới hạn)"
+                return
+            }
 
             var added: [DiarizedUtterance] = []
             for seg in mOut.segments {
@@ -1515,35 +1641,19 @@ final class MeetingRecorder: NSObject, ObservableObject {
             }
             guard !added.isEmpty else { return }
 
+            self.liveGroqConsecutive429 = 0
             self.liveGroqActive = true
-            // Backfill earlier generic "Người bên kia" turns once a real partner name (e.g. "Thùy Dương GODA") is detected!
-            if let knownRemote = self.speakerReader.currentRemoteSpeaker, !knownRemote.isEmpty {
-                self.liveGroqUtterances = self.liveGroqUtterances.map { u in
-                    u.speaker == "Người bên kia"
-                        ? DiarizedUtterance(start: u.start, end: u.end, speaker: knownRemote, text: u.text)
-                        : u
-                }
-            }
             self.liveGroqUtterances = Self.mergeDiarizedUtterances(self.liveGroqUtterances + added)
-
-            // Preserve any currently typing Apple Speech live bubble at the very bottom!
-            let trailingLive: TranscriptSegment? = self.activeSegmentID.flatMap { aid in
-                self.segments.first(where: { $0.id == aid && $0.isLive })
-            }
-            var rebuilt: [TranscriptSegment] = self.liveGroqUtterances.map { u in
-                TranscriptSegment(
-                    id: UUID(),
-                    speaker: u.speaker,
-                    timestampText: self.formatDuration(u.start),
-                    text: u.text,
-                    isLive: false
-                )
-            }
-            if let live = trailingLive {
-                rebuilt.append(live)
-            }
-            self.segments = rebuilt
+            self.segments = Self.spliceLiveGroqSegments(
+                existing: self.segments,
+                newUtterances: added,
+                windowStart: offsetSec,
+                windowEnd: endSec,
+                idLookup: &self.groqSegmentIDMap,
+                formatDuration: { self.formatDuration($0) }
+            )
             self.liveTranscript = self.formattedTranscript()
+            self.lastLiveTranscriptSyncAt = Date()
             self.speechStatusLine = "Nhận dạng trực tiếp: Groq 2 kênh LIVE (\(myName) & \(fallbackRemote))"
         }
     }
