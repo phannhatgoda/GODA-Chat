@@ -33,46 +33,77 @@ enum DashboardActionFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Groups an ordered list of visible widgets into balanced 1-column or 2-column desktop rows.
-/// Whenever the user drags/reorders or toggles 1/2-width vs full-width, consecutive half-width
-/// widgets automatically pair side-by-side and single trailing half-width widgets gracefully stretch full-width!
+/// Groups an ordered list of visible widgets into True 2-Column Masonry Bands and Full-Width Bands.
+/// Consecutive half-width (`span == 1`) widgets pack tightly into independent Left & Right vertical stacks
+/// so a short card next to a tall card NEVER leaves a giant dead void underneath — widgets below flow
+/// right up underneath it! Users can also drag-reorder, switch Left/Right column, toggle 1/2 ↔ 100%,
+/// and drag-resize the column split width!
 enum DashboardLayoutEngine {
-    struct Row: Identifiable, Equatable {
-        let id: String
-        let widgets: [DashboardWidgetID]
-        var isSplitPair: Bool { widgets.count == 2 }
+    enum Band: Identifiable, Equatable {
+        case full(DashboardWidgetID)
+        case masonry(id: String, left: [DashboardWidgetID], right: [DashboardWidgetID])
+
+        var id: String {
+            switch self {
+            case .full(let w): return "full:\(w.rawValue)"
+            case .masonry(let id, _, _): return "masonry:\(id)"
+            }
+        }
     }
 
-    static func buildRows(
+    static func buildBands(
         order: [DashboardWidgetID],
         hidden: Set<String>,
-        spans: [String: Int]
-    ) -> [Row] {
+        spans: [String: Int],
+        columns: [String: String]
+    ) -> [Band] {
         let visible = order.filter { !hidden.contains($0.rawValue) }
-        var rows: [Row] = []
-        var pendingHalf: DashboardWidgetID? = nil
+        var bands: [Band] = []
+        var leftBuf: [DashboardWidgetID] = []
+        var rightBuf: [DashboardWidgetID] = []
+
+        func flushMasonry() {
+            guard !leftBuf.isEmpty || !rightBuf.isEmpty else { return }
+            if leftBuf.count + rightBuf.count == 1 {
+                let sole = leftBuf.first ?? rightBuf.first!
+                bands.append(.full(sole))
+            } else if leftBuf.isEmpty {
+                // Auto-balance if user hid everything on one side so there's never an empty half!
+                let half = max(1, rightBuf.count / 2)
+                let movedLeft = Array(rightBuf.prefix(half))
+                let stayRight = Array(rightBuf.dropFirst(half))
+                let key = (movedLeft + stayRight).map(\.rawValue).joined(separator: "+")
+                bands.append(.masonry(id: key, left: movedLeft, right: stayRight))
+            } else if rightBuf.isEmpty {
+                let half = max(1, leftBuf.count / 2)
+                let stayLeft = Array(leftBuf.prefix(half))
+                let movedRight = Array(leftBuf.dropFirst(half))
+                let key = (stayLeft + movedRight).map(\.rawValue).joined(separator: "+")
+                bands.append(.masonry(id: key, left: stayLeft, right: movedRight))
+            } else {
+                let key = (leftBuf + rightBuf).map(\.rawValue).joined(separator: "+")
+                bands.append(.masonry(id: key, left: leftBuf, right: rightBuf))
+            }
+            leftBuf.removeAll()
+            rightBuf.removeAll()
+        }
 
         for wid in visible {
             let span = spans[wid.rawValue] ?? wid.defaultSpan
             if span >= 2 {
-                if let half = pendingHalf {
-                    rows.append(Row(id: half.rawValue, widgets: [half]))
-                    pendingHalf = nil
-                }
-                rows.append(Row(id: wid.rawValue, widgets: [wid]))
+                flushMasonry()
+                bands.append(.full(wid))
             } else {
-                if let half = pendingHalf {
-                    rows.append(Row(id: "\(half.rawValue)+\(wid.rawValue)", widgets: [half, wid]))
-                    pendingHalf = nil
+                let col = columns[wid.rawValue] ?? wid.defaultColumn
+                if col == "right" {
+                    rightBuf.append(wid)
                 } else {
-                    pendingHalf = wid
+                    leftBuf.append(wid)
                 }
             }
         }
-        if let half = pendingHalf {
-            rows.append(Row(id: half.rawValue, widgets: [half]))
-        }
-        return rows
+        flushMasonry()
+        return bands
     }
 
     static func moveWidget(
@@ -103,6 +134,7 @@ final class WorkDashboardViewModel: ObservableObject {
 
     // Layout, Animation & Popover Controls
     @Published var chartProgress: CGFloat = 0.0
+    @Published var canvasWidth: CGFloat = 1040
     @Published var isEditingLayout: Bool = false
     @Published var draggingWidget: DashboardWidgetID? = nil
     @Published var showProfilePopover: Bool = false
@@ -487,6 +519,50 @@ private struct TrendCurveShape: Shape {
     }
 }
 
+private struct DashboardCanvasWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 1040
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 300 { value = next }
+    }
+}
+
+private struct MasonrySplitDragDivider: View {
+    @Binding var ratio: Double
+    let totalWidth: CGFloat
+    var onEnded: () -> Void = {}
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.clear)
+            .frame(width: 14)
+            .overlay(
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.secondary.opacity(0.28))
+                    .frame(width: 3, height: 42)
+            )
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering { NSCursor.resizeLeftRight.push() }
+                else { NSCursor.pop() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { val in
+                        guard totalWidth > 400 else { return }
+                        let deltaRatio = Double(val.translation.width / totalWidth)
+                        ratio = min(0.66, max(0.34, ratio + deltaRatio * 0.35))
+                    }
+                    .onEnded { _ in onEnded() }
+            )
+            .onTapGesture(count: 2) {
+                withAnimation(.easeInOut(duration: 0.16)) { ratio = 0.50 }
+                onEnded()
+            }
+            .help("Kéo trái/phải để co giãn độ rộng 2 cột (nhấp đúp về 50/50)")
+    }
+}
+
 // MARK: - Executive Dashboard View (Tab 0)
 
 struct WorkDashboardContentView: View {
@@ -537,10 +613,11 @@ struct WorkDashboardContentView: View {
 
     var body: some View {
         let data = vm.analytics
-        let rows = DashboardLayoutEngine.buildRows(
+        let bands = DashboardLayoutEngine.buildBands(
             order: app.config.normalizedDashboardWidgets,
             hidden: Set(app.config.dashboardHiddenWidgets),
-            spans: app.config.dashboardWidgetSpans
+            spans: app.config.dashboardWidgetSpans,
+            columns: app.config.dashboardWidgetColumns
         )
 
         VStack(alignment: .leading, spacing: 16) {
@@ -552,19 +629,27 @@ struct WorkDashboardContentView: View {
             }
 
             if let data {
-                ForEach(rows) { row in
-                    if row.isSplitPair {
-                        HStack(alignment: .top, spacing: 14) {
-                            widgetContainer(row.widgets[0], data: data, isHalf: true)
-                            widgetContainer(row.widgets[1], data: data, isHalf: true)
-                        }
-                    } else if let first = row.widgets.first {
-                        widgetContainer(first, data: data, isHalf: false)
+                ForEach(bands) { band in
+                    switch band {
+                    case .full(let wid):
+                        widgetContainer(wid, data: data, isHalf: false)
+                    case .masonry(_, let leftWidgets, let rightWidgets):
+                        masonryTwoColumnBand(left: leftWidgets, right: rightWidgets, data: data)
                     }
                 }
             }
         }
         .padding(20)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: DashboardCanvasWidthKey.self, value: max(600, geo.size.width - 40))
+            }
+        )
+        .onPreferenceChange(DashboardCanvasWidthKey.self) { w in
+            if abs(vm.canvasWidth - w) > 2 {
+                vm.canvasWidth = w
+            }
+        }
         .onAppear {
             triggerChartAnimation()
         }
@@ -831,6 +916,8 @@ struct WorkDashboardContentView: View {
                     app.config.dashboardWidgetOrder = DashboardWidgetID.defaultOrder
                     app.config.dashboardHiddenWidgets = []
                     app.config.dashboardWidgetSpans = DashboardWidgetID.defaultSpans
+                    app.config.dashboardWidgetColumns = DashboardWidgetID.defaultColumns
+                    app.config.dashboardSplitRatio = 0.50
                     app.config.dashboardFontScale = 1.0
                     app.saveConfig()
                 }
@@ -1034,9 +1121,13 @@ struct WorkDashboardContentView: View {
         app.config.userDisplayName = vm.displayNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         app.saveConfig()
         vm.showProfilePopover = false
-        vm.recompute(app: app)
         let resolved = app.userGreetingName
-        app.showToast(resolved.isEmpty ? "Đã cập nhật tên gọi" : "Xin chào \(resolved) — đã lưu tên gọi cá nhân!")
+        if !resolved.isEmpty {
+            WorkIntelligenceEngine.personalizeMemory(&vm.memory, userGreetingName: resolved)
+            DatabaseStore.shared.saveWorkMemory(vm.memory)
+        }
+        vm.recompute(app: app)
+        app.showToast(resolved.isEmpty ? "Đã cập nhật tên gọi" : "Xin chào \(resolved) — đã đồng bộ tên gọi cho toàn bộ Dashboard & AI!")
     }
 
     private func heroPillButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -1053,14 +1144,74 @@ struct WorkDashboardContentView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Modular Drag-Reorderable, Auto-Resizing Widget Wrapper
+    // MARK: - True 2-Column Masonry Band with Real Proportional Widths & Live Drag Splitter
+
+    private func masonryTwoColumnBand(left: [DashboardWidgetID], right: [DashboardWidgetID], data: DashboardAnalytics) -> some View {
+        let ratio = min(0.66, max(0.34, app.config.dashboardSplitRatio))
+        let usable = max(620, vm.canvasWidth)
+        let dividerW: CGFloat = 14
+        let leftW = floor((usable - dividerW) * CGFloat(ratio))
+        let rightW = max(240, usable - dividerW - leftW)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if vm.isEditingLayout {
+                HStack(spacing: 8) {
+                    Image(systemName: "rectangle.split.2x1")
+                        .font(.caption2)
+                        .foregroundColor(GodaTheme.royalBlue)
+                    Text("Tỷ lệ cột Trái / Phải: \(Int(round(ratio * 100)))% / \(Int(round((1 - ratio) * 100)))% (kéo thanh ở giữa hoặc kéo thanh trượt)")
+                        .font(.caption2.bold())
+                        .foregroundColor(.secondary)
+                    Slider(value: $app.config.dashboardSplitRatio, in: 0.34...0.66, step: 0.02)
+                        .frame(width: 160)
+                        .controlSize(.mini)
+                        .onChange(of: app.config.dashboardSplitRatio) { _, _ in app.saveConfig() }
+                    Button("50 / 50") {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            app.config.dashboardSplitRatio = 0.50
+                            app.saveConfig()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
+            }
+
+            HStack(alignment: .top, spacing: 0) {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(left) { wid in
+                        widgetContainer(wid, data: data, isHalf: true)
+                    }
+                }
+                .frame(width: leftW, alignment: .topLeading)
+
+                MasonrySplitDragDivider(
+                    ratio: $app.config.dashboardSplitRatio,
+                    totalWidth: usable,
+                    onEnded: { app.saveConfig() }
+                )
+
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(right) { wid in
+                        widgetContainer(wid, data: data, isHalf: true)
+                    }
+                }
+                .frame(width: rightW, alignment: .topLeading)
+            }
+        }
+    }
+
+    // MARK: - Modular Drag-Reorderable, Column-Swappable Widget Wrapper
 
     @ViewBuilder
     private func widgetContainer(_ widget: DashboardWidgetID, data: DashboardAnalytics, isHalf: Bool) -> some View {
         let currentSpan = app.config.dashboardWidgetSpans[widget.rawValue] ?? widget.defaultSpan
+        let currentCol = app.config.dashboardWidgetColumns[widget.rawValue] ?? widget.defaultColumn
         let contentView = VStack(alignment: .leading, spacing: 0) {
             if vm.isEditingLayout {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "line.3.horizontal")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(GodaTheme.royalBlue)
@@ -1069,6 +1220,25 @@ struct WorkDashboardContentView: View {
                         .foregroundColor(GodaTheme.navy)
                         .lineLimit(1)
                     Spacer()
+
+                    if currentSpan < 2 {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                app.config.dashboardWidgetColumns[widget.rawValue] = (currentCol == "right" ? "left" : "right")
+                                app.saveConfig()
+                            }
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: currentCol == "right" ? "arrow.left" : "arrow.right")
+                                Text(currentCol == "right" ? "Trái" : "Phải")
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(GodaTheme.goldBronze)
+                        .controlSize(.mini)
+                        .help("Chuyển khối sang cột bên kia để cân bằng chiều cao")
+                    }
 
                     Button {
                         moveWidgetStep(widget, delta: -1)
@@ -1147,6 +1317,8 @@ struct WorkDashboardContentView: View {
                     delegate: DashboardWidgetDropDelegate(target: widget, vm: vm) { src, dst in
                         let newOrder = DashboardLayoutEngine.moveWidget(src, before: dst, in: app.config.normalizedDashboardWidgets)
                         app.config.dashboardWidgetOrder = newOrder.map(\.rawValue)
+                        let dstCol = app.config.dashboardWidgetColumns[dst.rawValue] ?? dst.defaultColumn
+                        app.config.dashboardWidgetColumns[src.rawValue] = dstCol
                         app.saveConfig()
                     }
                 )
@@ -1180,7 +1352,9 @@ struct WorkDashboardContentView: View {
         case .priorityActions:
             priorityActionsCard(data)
         case .decisionRadar:
-            decisionAndProjectsCard(data)
+            decisionRadarCard(data)
+        case .hotProjects:
+            hotProjectsCard(data)
         case .aiDeepLearning:
             aiDeepLearningCard(data)
         case .automationHub:
@@ -1720,146 +1894,157 @@ struct WorkDashboardContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(item.isOverdue ? Color.red.opacity(0.4) : Color.secondary.opacity(0.14), lineWidth: 1))
     }
 
-    // MARK: - Widget 5: Decision Radar & Hot Projects
+    // MARK: - Widget 5A: Decision Radar (Independent Widget)
 
-    private func decisionAndProjectsCard(_ data: DashboardAnalytics) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Decision Radar
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("Radar Quyết định & Gợi ý AI", systemImage: "scale.3d")
-                        .font(.system(size: fs(13.5), weight: .bold))
-                        .foregroundColor(GodaTheme.navy)
-                    Spacer()
-                    Text("\(data.decisions.count)")
-                        .font(.system(size: fs(10), weight: .bold))
-                        .foregroundColor(GodaTheme.goldBronze)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(GodaTheme.goldTint, in: Capsule())
-                }
-
-                if data.decisions.isEmpty {
-                    Text("Chưa thấy quyết định gấp nào. Bấm \"AI Học sâu & Phân tích\" để AI rà soát đề xuất duyệt/báo giá/rủi ro từ toàn bộ kênh công việc & họp MiT.")
-                        .font(.system(size: fs(11.5)))
-                        .foregroundColor(.secondary)
-                        .padding(.vertical, 4)
-                } else {
-                    ForEach(data.decisions.prefix(4)) { d in
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 6) {
-                                Text(d.title)
-                                    .font(.system(size: fs(12.5), weight: .bold))
-                                    .foregroundColor(GodaTheme.navy)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer()
-                                Text(d.impact)
-                                    .font(.system(size: fs(9.5), weight: .bold))
-                                    .foregroundColor(d.impact == "Cao" ? .red : GodaTheme.goldBronze)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background((d.impact == "Cao" ? Color.red : GodaTheme.gold).opacity(0.14), in: Capsule())
-                            }
-                            if !d.context.isEmpty {
-                                Text(d.context)
-                                    .font(.system(size: fs(11)))
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(2)
-                            }
-                            if !d.recommendation.isEmpty {
-                                HStack(alignment: .top, spacing: 5) {
-                                    Image(systemName: "lightbulb.fill")
-                                        .font(.system(size: fs(10)))
-                                        .foregroundColor(GodaTheme.goldBronze)
-                                        .padding(.top, 2)
-                                    Text(d.recommendation)
-                                        .font(.system(size: fs(11), weight: .semibold))
-                                        .foregroundColor(GodaTheme.navy)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .padding(7)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(GodaTheme.goldTint.opacity(0.85), in: RoundedRectangle(cornerRadius: 7))
-                            }
-                            HStack {
-                                if !d.sourceLabel.isEmpty {
-                                    Text(d.sourceLabel).font(.system(size: fs(10))).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Button("Xem ngữ cảnh ↗") {
-                                    vm.openDecisionSource(d, app: app)
-                                }
-                                .font(.system(size: fs(10.5), weight: .bold))
-                                .buttonStyle(.plain)
-                                .foregroundColor(GodaTheme.royalBlue)
-                            }
-                        }
-                        .padding(10)
-                        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(GodaTheme.gold.opacity(0.45), lineWidth: 1))
-                    }
-                }
+    private func decisionRadarCard(_ data: DashboardAnalytics) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Radar Quyết định & Gợi ý AI", systemImage: "scale.3d")
+                    .font(.system(size: fs(13.5), weight: .bold))
+                    .foregroundColor(GodaTheme.navy)
+                Spacer()
+                Text("\(data.decisions.count)")
+                    .font(.system(size: fs(10), weight: .bold))
+                    .foregroundColor(GodaTheme.goldBronze)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(GodaTheme.goldTint, in: Capsule())
             }
 
-            Divider().opacity(0.6)
-
-            // Hot Projects
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Dự án & Luồng việc đang nóng", systemImage: "flame.fill")
-                        .font(.system(size: fs(13), weight: .bold))
-                        .foregroundColor(GodaTheme.navy)
-                    Spacer()
-                    Button("Quản lý Trí nhớ →") { onOpenMemoryTab() }
-                        .font(.system(size: fs(10.5), weight: .bold))
-                        .buttonStyle(.plain)
-                        .foregroundColor(GodaTheme.royalBlue)
-                }
-
-                if data.hotProjects.isEmpty {
-                    Text("AI sẽ tự tổng hợp các dự án & nhóm việc trọng tâm qua nhiều ngày sử dụng.")
-                        .font(.system(size: fs(11.5)))
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(data.hotProjects.prefix(5)) { proj in
-                        HStack(alignment: .top, spacing: 8) {
-                            Button {
-                                vm.cycleProjectStatus(proj, app: app)
-                            } label: {
-                                Text(proj.status.rawValue)
-                                    .font(.system(size: fs(9.5), weight: .bold))
-                                    .foregroundColor(projectColor(proj.status))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(projectColor(proj.status).opacity(0.14), in: Capsule())
+            if data.decisions.isEmpty {
+                Text("Chưa thấy quyết định gấp nào. Bấm \"AI Học sâu & Phân tích\" để AI rà soát đề xuất duyệt/báo giá/rủi ro từ toàn bộ kênh công việc & họp MiT.")
+                    .font(.system(size: fs(11.5)))
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                ForEach(data.decisions.prefix(4)) { d in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(d.title)
+                                .font(.system(size: fs(12.5), weight: .bold))
+                                .foregroundColor(GodaTheme.navy)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Text(d.impact)
+                                .font(.system(size: fs(9.5), weight: .bold))
+                                .foregroundColor(d.impact == "Cao" ? .red : GodaTheme.goldBronze)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((d.impact == "Cao" ? Color.red : GodaTheme.gold).opacity(0.14), in: Capsule())
+                        }
+                        if !d.context.isEmpty {
+                            Text(d.context)
+                                .font(.system(size: fs(11)))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+                        if !d.recommendation.isEmpty {
+                            HStack(alignment: .top, spacing: 5) {
+                                Image(systemName: "lightbulb.fill")
+                                    .font(.system(size: fs(10)))
+                                    .foregroundColor(GodaTheme.goldBronze)
+                                    .padding(.top, 2)
+                                Text(d.recommendation)
+                                    .font(.system(size: fs(11), weight: .semibold))
+                                    .foregroundColor(GodaTheme.navy)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .buttonStyle(.plain)
-                            .help("Bấm để đổi trạng thái dự án")
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(proj.name)
-                                    .font(.system(size: fs(12), weight: .semibold))
-                                    .lineLimit(1)
-                                if !proj.nextAction.isEmpty {
-                                    Text("Tiếp theo: \(proj.nextAction)")
-                                        .font(.system(size: fs(10.5)))
-                                        .foregroundColor(GodaTheme.royalBlue)
-                                        .lineLimit(1)
-                                } else if !proj.summary.isEmpty {
-                                    Text(proj.summary)
-                                        .font(.system(size: fs(10.5)))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                }
+                            .padding(7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(GodaTheme.goldTint.opacity(0.85), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        HStack {
+                            if !d.sourceLabel.isEmpty {
+                                Text(d.sourceLabel).font(.system(size: fs(10))).foregroundColor(.secondary)
                             }
                             Spacer()
-                            Text("\(proj.mentionsCount) lượt")
-                                .font(.system(size: fs(10), design: .monospaced))
+                            if let thread = d.threadTitle, !thread.isEmpty, !d.sourceLabel.isEmpty {
+                                Button("Cá nhân") {
+                                    vm.markThreadPersonal(accountName: d.sourceLabel, threadTitle: thread, app: app)
+                                }
+                                .font(.system(size: fs(9.5)))
                                 .foregroundColor(.secondary)
+                                .buttonStyle(.plain)
+                                .help("Loại nhóm này khỏi dữ liệu công việc")
+                            }
+                            Button("Xem ngữ cảnh ↗") {
+                                vm.openDecisionSource(d, app: app)
+                            }
+                            .font(.system(size: fs(10.5), weight: .bold))
+                            .buttonStyle(.plain)
+                            .foregroundColor(GodaTheme.royalBlue)
                         }
-                        .padding(8)
-                        .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                     }
+                    .padding(10)
+                    .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(GodaTheme.gold.opacity(0.45), lineWidth: 1))
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.secondary.opacity(0.14)))
+    }
+
+    // MARK: - Widget 5B: Hot Projects (Independent Widget)
+
+    private func hotProjectsCard(_ data: DashboardAnalytics) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Dự án & Luồng việc đang nóng", systemImage: "flame.fill")
+                    .font(.system(size: fs(13.5), weight: .bold))
+                    .foregroundColor(GodaTheme.navy)
+                Spacer()
+                Button("Quản lý Trí nhớ →") { onOpenMemoryTab() }
+                    .font(.system(size: fs(10.5), weight: .bold))
+                    .buttonStyle(.plain)
+                    .foregroundColor(GodaTheme.royalBlue)
+            }
+
+            if data.hotProjects.isEmpty {
+                Text("AI sẽ tự tổng hợp các dự án & nhóm việc trọng tâm qua nhiều ngày sử dụng.")
+                    .font(.system(size: fs(11.5)))
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(data.hotProjects.prefix(5)) { proj in
+                    HStack(alignment: .top, spacing: 8) {
+                        Button {
+                            vm.cycleProjectStatus(proj, app: app)
+                        } label: {
+                            Text(proj.status.rawValue)
+                                .font(.system(size: fs(9.5), weight: .bold))
+                                .foregroundColor(projectColor(proj.status))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(projectColor(proj.status).opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Bấm để đổi trạng thái dự án")
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(proj.name)
+                                .font(.system(size: fs(12), weight: .semibold))
+                                .lineLimit(1)
+                            if !proj.nextAction.isEmpty {
+                                Text("Tiếp theo: \(proj.nextAction)")
+                                    .font(.system(size: fs(10.5)))
+                                    .foregroundColor(GodaTheme.royalBlue)
+                                    .lineLimit(1)
+                            } else if !proj.summary.isEmpty {
+                                Text(proj.summary)
+                                    .font(.system(size: fs(10.5)))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Text("\(proj.mentionsCount) lượt")
+                            .font(.system(size: fs(10), design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(8)
+                    .background(Color(NSColor.windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
         }

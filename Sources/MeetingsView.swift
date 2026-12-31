@@ -166,39 +166,46 @@ struct MeetingsView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left list of saved meetings
+            // Left list of saved meetings (Refined Executive Sidebar)
+            let mitScale = CGFloat(min(1.30, max(0.88, app.config.mitFontScale)))
             VStack(spacing: 0) {
-                HStack {
-                    Label("GODA MiT", systemImage: "waveform.and.mic")
-                        .font(.headline)
-                        .foregroundColor(Color(hex: "#C9853E"))
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Label("GODA MiT", systemImage: "waveform.and.mic")
+                            .font(.system(size: round(15 * mitScale), weight: .bold))
+                            .foregroundColor(GodaTheme.navy)
+                        Text("Trợ lý cuộc họp AI")
+                            .font(.system(size: round(10.5 * mitScale)))
+                            .foregroundColor(.secondary)
+                    }
                     Spacer()
                     Button {
                         app.openMeetingsScheduleTab = false
                         vm.createNew(defaultAIMode: app.config.aiSettings.godaMitDefaultAIMode)
                     } label: {
                         Label("Mới", systemImage: "plus")
+                            .font(.system(size: round(11.5 * mitScale), weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#C9853E"))
+                    .tint(GodaTheme.goldBronze)
                     .controlSize(.small)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                .padding(.bottom, 8)
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
 
-                // Mode Switcher: Biên bản vs Lịch họp (Smart Scheduler)
-                HStack(spacing: 6) {
+                // Clean Segmented Switcher: Biên bản vs Lịch họp
+                HStack(spacing: 3) {
                     Button {
                         app.openMeetingsScheduleTab = false
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "doc.text.fill").font(.caption2)
-                            Text("Biên bản (\(vm.meetings.count))").font(.caption2.bold())
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.text.fill").font(.system(size: round(10.5 * mitScale)))
+                            Text("Biên bản (\(vm.meetings.count))").font(.system(size: round(11.5 * mitScale), weight: .semibold))
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(!app.openMeetingsScheduleTab ? Color(hex: "#C9853E") : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                        .padding(.vertical, 6)
+                        .background(!app.openMeetingsScheduleTab ? GodaTheme.navy : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                         .foregroundColor(!app.openMeetingsScheduleTab ? .white : .primary)
                     }
                     .buttonStyle(.plain)
@@ -208,50 +215,53 @@ struct MeetingsView: View {
                     Button {
                         app.openMeetingsScheduleTab = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "calendar.badge.clock").font(.caption2)
-                            Text("Lịch họp\(upCount > 0 ? " (\(upCount))" : "")").font(.caption2.bold())
+                        HStack(spacing: 5) {
+                            Image(systemName: "calendar.badge.clock").font(.system(size: round(10.5 * mitScale)))
+                            Text("Lịch họp\(upCount > 0 ? " (\(upCount))" : "")").font(.system(size: round(11.5 * mitScale), weight: .semibold))
                             if hasConf {
                                 Circle().fill(Color.red).frame(width: 6, height: 6)
                             }
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(app.openMeetingsScheduleTab ? Color(hex: "#1E40AF") : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                        .padding(.vertical, 6)
+                        .background(app.openMeetingsScheduleTab ? GodaTheme.royalBlue : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                         .foregroundColor(app.openMeetingsScheduleTab ? .white : .primary)
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
+                .padding(3)
+                .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
 
                 Divider()
 
                 ScrollView {
-                    LazyVStack(spacing: 6) {
+                    LazyVStack(spacing: 7) {
                         if vm.meetings.isEmpty {
                             Text("Chưa có biên bản cuộc họp nào.\nBấm \"+ Mới\" để ghi âm hoặc dán transcript.")
-                                .font(.caption)
+                                .font(.system(size: round(12 * mitScale)))
                                 .foregroundColor(.secondary)
                                 .multilineTextAlignment(.center)
                                 .padding(20)
                         } else {
                             ForEach(vm.meetings) { m in
+                                let isSelected = (!app.openMeetingsScheduleTab && vm.selectedMeetingID == m.id)
                                 HStack(spacing: 6) {
                                     Button {
                                         app.openMeetingsScheduleTab = false
                                         vm.selectedMeetingID = m.id
                                         vm.draft = m
                                     } label: {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 5) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
                                                 if vm.recordingMeetingID == m.id && recorder.isRecording {
                                                     Circle().fill(Color.red).frame(width: 7, height: 7)
                                                 }
                                                 Text(m.title)
-                                                    .font(.system(size: 12.5, weight: vm.selectedMeetingID == m.id ? .semibold : .medium))
-                                                    .foregroundColor(.primary)
-                                                    .lineLimit(1)
+                                                    .font(.system(size: round(13 * mitScale), weight: isSelected ? .bold : .semibold))
+                                                    .foregroundColor(isSelected ? GodaTheme.navy : .primary)
+                                                    .lineLimit(2)
                                             }
                                             HStack(spacing: 6) {
                                                 Text(shortDate(m.meetingDate))
@@ -259,7 +269,7 @@ struct MeetingsView: View {
                                                 Image(systemName: m.allowCloudAI ? "cloud" : "lock.fill")
                                                     .foregroundColor(m.allowCloudAI ? .orange : .green)
                                             }
-                                            .font(.caption2)
+                                            .font(.system(size: round(10.5 * mitScale)))
                                             .foregroundColor(.secondary)
                                         }
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -271,24 +281,28 @@ struct MeetingsView: View {
                                         vm.deleteCandidate = m
                                     } label: {
                                         Image(systemName: "trash")
-                                            .font(.system(size: 11))
-                                            .foregroundColor(.secondary)
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(.secondary.opacity(0.8))
                                             .padding(5)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .help("Xóa biên bản này")
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
                                 .background(
-                                    vm.selectedMeetingID == m.id ? GodaTheme.goldTint : Color.secondary.opacity(0.05),
-                                    in: RoundedRectangle(cornerRadius: 10)
+                                    isSelected ? GodaTheme.goldTint : Color(NSColor.windowBackgroundColor).opacity(0.85),
+                                    in: RoundedRectangle(cornerRadius: 11)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11)
+                                        .stroke(isSelected ? GodaTheme.gold.opacity(0.65) : Color.secondary.opacity(0.12), lineWidth: isSelected ? 1.3 : 0.8)
                                 )
                             }
                         }
                     }
-                    .padding(10)
+                    .padding(12)
                 }
             }
             .frame(width: CGFloat(app.config.mitSidebarWidth))

@@ -431,6 +431,7 @@ enum DashboardWidgetID: String, Codable, CaseIterable, Identifiable {
     case channelDonut = "channel_donut"
     case priorityActions = "priority_actions"
     case decisionRadar = "decision_radar"
+    case hotProjects = "hot_projects"
     case aiDeepLearning = "ai_deep_learning"
     case automationHub = "automation_hub"
     case keyPeople = "key_people"
@@ -443,7 +444,8 @@ enum DashboardWidgetID: String, Codable, CaseIterable, Identifiable {
         case .workPulseChart: return "Biểu đồ Nhịp công việc & Xu hướng"
         case .channelDonut: return "Phân bổ Khối lượng theo Kênh"
         case .priorityActions: return "Hành động ưu tiên & Quyết định nhanh"
-        case .decisionRadar: return "Radar Quyết định & Dự án nóng"
+        case .decisionRadar: return "Radar Quyết định & Gợi ý AI"
+        case .hotProjects: return "Dự án & Luồng việc đang nóng"
         case .aiDeepLearning: return "Học sâu Thói quen & Tri thức ChatGPT/Gemini"
         case .automationHub: return "Tự động hóa Công việc theo lịch"
         case .keyPeople: return "Nhân sự & Đối tác trọng tâm"
@@ -457,6 +459,7 @@ enum DashboardWidgetID: String, Codable, CaseIterable, Identifiable {
         case .channelDonut: return "chart.pie.fill"
         case .priorityActions: return "bolt.circle.fill"
         case .decisionRadar: return "scale.3d"
+        case .hotProjects: return "flame.fill"
         case .aiDeepLearning: return "brain.head.profile"
         case .automationHub: return "clock.badge.checkmark.fill"
         case .keyPeople: return "person.2.fill"
@@ -466,13 +469,28 @@ enum DashboardWidgetID: String, Codable, CaseIterable, Identifiable {
     var defaultSpan: Int {
         switch self {
         case .kpiStrip, .keyPeople: return 2
-        case .workPulseChart, .channelDonut, .priorityActions, .decisionRadar, .aiDeepLearning, .automationHub: return 1
+        case .workPulseChart, .channelDonut, .priorityActions, .decisionRadar, .hotProjects, .aiDeepLearning, .automationHub: return 1
+        }
+    }
+
+    /// Preferred column inside 2-column Masonry bands (`"left"` or `"right"`) for balanced visual heights.
+    var defaultColumn: String {
+        switch self {
+        case .workPulseChart, .priorityActions, .aiDeepLearning, .automationHub:
+            return "left"
+        case .channelDonut, .decisionRadar, .hotProjects:
+            return "right"
+        case .kpiStrip, .keyPeople:
+            return "left"
         }
     }
 
     static var defaultOrder: [String] { allCases.map(\.rawValue) }
     static var defaultSpans: [String: Int] {
         Dictionary(uniqueKeysWithValues: allCases.map { ($0.rawValue, $0.defaultSpan) })
+    }
+    static var defaultColumns: [String: String] {
+        Dictionary(uniqueKeysWithValues: allCases.map { ($0.rawValue, $0.defaultColumn) })
     }
 }
 
@@ -884,9 +902,12 @@ struct AppConfig: Codable {
     var dashboardWidgetOrder: [String] = DashboardWidgetID.defaultOrder
     var dashboardHiddenWidgets: [String] = []
     var dashboardWidgetSpans: [String: Int] = DashboardWidgetID.defaultSpans
+    var dashboardWidgetColumns: [String: String] = DashboardWidgetID.defaultColumns
+    var dashboardSplitRatio: Double = 0.50
     var mitFontScale: Double = 1.0 // 0.90 ... 1.30
     var mitSidebarWidth: Double = 260
     var mitRecorderPanelWidth: Double = 360
+    var mitCalendarSidebarWidth: Double = 390
     var mitSwapRecorderSide: Bool = false
 
     // General & Window UX
@@ -991,9 +1012,12 @@ struct AppConfig: Codable {
         dashboardWidgetOrder = (try? c.decode([String].self, forKey: .dashboardWidgetOrder)) ?? DashboardWidgetID.defaultOrder
         dashboardHiddenWidgets = (try? c.decode([String].self, forKey: .dashboardHiddenWidgets)) ?? []
         dashboardWidgetSpans = (try? c.decode([String: Int].self, forKey: .dashboardWidgetSpans)) ?? DashboardWidgetID.defaultSpans
+        dashboardWidgetColumns = (try? c.decode([String: String].self, forKey: .dashboardWidgetColumns)) ?? DashboardWidgetID.defaultColumns
+        dashboardSplitRatio = (try? c.decode(Double.self, forKey: .dashboardSplitRatio)) ?? 0.50
         mitFontScale = (try? c.decode(Double.self, forKey: .mitFontScale)) ?? 1.0
         mitSidebarWidth = (try? c.decode(Double.self, forKey: .mitSidebarWidth)) ?? 260
         mitRecorderPanelWidth = (try? c.decode(Double.self, forKey: .mitRecorderPanelWidth)) ?? 360
+        mitCalendarSidebarWidth = (try? c.decode(Double.self, forKey: .mitCalendarSidebarWidth)) ?? 390
         mitSwapRecorderSide = (try? c.decode(Bool.self, forKey: .mitSwapRecorderSide)) ?? false
         defaultAutoSleepMinutes = (try? c.decode(Int.self, forKey: .defaultAutoSleepMinutes)) ?? 25
         maxAwakeAccounts = (try? c.decode(Int.self, forKey: .maxAwakeAccounts)) ?? 0

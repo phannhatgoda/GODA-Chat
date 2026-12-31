@@ -279,11 +279,21 @@ struct SettingsView: View {
                         }
                         .labelsHidden()
                         .frame(width: 120)
-                        .onChange(of: app.config.userHonorific) { _, _ in app.saveConfig() }
+                        .onChange(of: app.config.userHonorific) { _, _ in
+                            app.saveConfig()
+                            var mem = DatabaseStore.shared.loadWorkMemory()
+                            WorkIntelligenceEngine.personalizeMemory(&mem, userGreetingName: app.userGreetingName)
+                            DatabaseStore.shared.saveWorkMemory(mem)
+                        }
 
                         TextField("Tên hiển thị (vd: Nhật, Phan Nhật…)", text: $app.config.userDisplayName)
                             .textFieldStyle(.roundedBorder)
-                            .onChange(of: app.config.userDisplayName) { _, _ in app.saveConfig() }
+                            .onChange(of: app.config.userDisplayName) { _, _ in
+                                app.saveConfig()
+                                var mem = DatabaseStore.shared.loadWorkMemory()
+                                WorkIntelligenceEngine.personalizeMemory(&mem, userGreetingName: app.userGreetingName)
+                                DatabaseStore.shared.saveWorkMemory(mem)
+                            }
                     }
                     Text("Hiển thị hiện tại: \"\(app.userGreetingName.isEmpty ? "Chưa đặt tên (sẽ lấy tên máy/Google)" : "Chào buổi sáng, \(app.userGreetingName)")\"")
                         .font(.caption2)

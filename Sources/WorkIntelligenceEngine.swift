@@ -259,6 +259,50 @@ enum WorkIntelligenceEngine {
         return max(5, min(100, dayScore + projectScore + peopleScore + ruleScore + roleScore + meetingScore))
     }
 
+    /// Replaces impersonal generic Vietnamese phrases ("người dùng", "Người dùng", "chủ tài khoản")
+    /// with the user's configured display name / honorific (e.g. "Anh Phan Nhật") everywhere in AI prose!
+    static func personalizeUserPronouns(_ text: String, userGreetingName: String) -> String {
+        let name = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !text.isEmpty else { return text }
+        var out = text
+        let patterns: [(String, String)] = [
+            (#"(?i)\bngười dùng hiện tại\b"#, name),
+            (#"(?i)\bchủ tài khoản\b"#, name),
+            (#"\bNgười dùng\b"#, name),
+            (#"\bngười dùng\b"#, name),
+            (#"\bNGƯỜI DÙNG\b"#, name.uppercased()),
+        ]
+        for (pat, rep) in patterns {
+            if let rx = try? NSRegularExpression(pattern: pat) {
+                out = rx.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..<out.endIndex, in: out), withTemplate: rep)
+            }
+        }
+        return out
+    }
+
+    /// Retroactively personalizes all cached AI strings inside `WorkMemoryProfile` when the user updates their name.
+    static func personalizeMemory(_ memory: inout WorkMemoryProfile, userGreetingName: String) {
+        let name = userGreetingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        memory.userRoleSummary = personalizeUserPronouns(memory.userRoleSummary, userGreetingName: name)
+        memory.dailyExecutiveBrief = personalizeUserPronouns(memory.dailyExecutiveBrief, userGreetingName: name)
+        for i in memory.decisionAdvice.indices {
+            memory.decisionAdvice[i].title = personalizeUserPronouns(memory.decisionAdvice[i].title, userGreetingName: name)
+            memory.decisionAdvice[i].context = personalizeUserPronouns(memory.decisionAdvice[i].context, userGreetingName: name)
+            memory.decisionAdvice[i].recommendation = personalizeUserPronouns(memory.decisionAdvice[i].recommendation, userGreetingName: name)
+        }
+        for i in memory.projects.indices {
+            memory.projects[i].summary = personalizeUserPronouns(memory.projects[i].summary, userGreetingName: name)
+            memory.projects[i].nextAction = personalizeUserPronouns(memory.projects[i].nextAction, userGreetingName: name)
+        }
+        for i in memory.learnedRules.indices {
+            memory.learnedRules[i].text = personalizeUserPronouns(memory.learnedRules[i].text, userGreetingName: name)
+            if memory.learnedRules[i].source.caseInsensitiveCompare("Người dùng") == .orderedSame {
+                memory.learnedRules[i].source = name
+            }
+        }
+    }
+
     static func threadClassificationKey(accountName: String, threadTitle: String) -> String {
         "\(DatabaseStore.normalizeForSearch(accountName))::\(DatabaseStore.normalizeForSearch(threadTitle))"
     }
@@ -304,6 +348,24 @@ enum WorkIntelligenceEngine {
         let senderLow = message.sender.lowercased()
         let contentLow = message.content.lowercased()
         let combined = "\(threadLow) \(senderLow) \(contentLow)"
+
+        // 1.5) Immediate Personal / Buy-Sell Marketplace / Hobby Group filter
+        // (Must run BEFORE work keywords so e.g. "[GIÁ CÔNG KHAI] Chợ đồ cũ FPT" is NEVER mistaken for FPT work!)
+        let nonWorkMarketplaceGroups: [(String, String)] = [
+            ("chợ đồ cũ", "Nhóm mua bán / Chợ đồ cũ"),
+            ("cũ người mới ta", "Nhóm mua bán / Chợ đồ cũ"),
+            ("giá công khai", "Nhóm mua bán / Thanh lý"),
+            ("thanh lý đồ", "Nhóm thanh lý cá nhân"),
+            ("pass đồ", "Nhóm pass đồ cá nhân"),
+            ("chợ cư dân", "Nhóm cư dân / Mua bán"),
+            ("gom đơn ăn", "Nhóm ăn uống / Gom đơn"),
+            ("hội review quán", "Nhóm ăn uống / Giải trí"),
+            ("đồng hương", "Nhóm đồng hương / Xã giao"),
+            ("hội đồng niên", "Nhóm bạn bè / Đồng niên"),
+        ]
+        for (marker, reason) in nonWorkMarketplaceGroups where threadLow.contains(marker) {
+            return (false, 94, reason)
+        }
 
         var workScore = 0
         var personalScore = 0
@@ -826,8 +888,14 @@ enum WorkIntelligenceEngine {
             return lhs.timestamp > rhs.timestamp
         }
 
-        // 4) Decisions & Bottlenecks Radar (combine AI memory decisions + live heuristic triggers)
-        var decisions: [DecisionCard] = memory.decisionAdvice
+        // 4) Decisions & Bottlenecks Radar (combine AI memory decisions + live heuristic triggers, always personalized!)
+        var decisions: [DecisionCard] = memory.decisionAdvice.map { d in
+            var copy = d
+            copy.title = personalizeUserPronouns(d.title, userGreetingName: userGreetingName)
+            copy.context = personalizeUserPronouns(d.context, userGreetingName: userGreetingName)
+            copy.recommendation = personalizeUserPronouns(d.recommendation, userGreetingName: userGreetingName)
+            return copy
+        }
         let decisionKeywords = ["duyệt", "báo giá", "chốt", "quyết định", "phê duyệt", "ngân sách", "mua máy", "nâng cấp", "ký hợp đồng", "gấp", "approve", "quote"]
         var seenDecisionTitles = Set(decisions.map { DatabaseStore.normalizeForSearch($0.title) })
         for m in needsReplyMessages.sorted(by: { $0.capturedAt > $1.capturedAt }) where decisions.count < 5 {
@@ -887,6 +955,12 @@ enum WorkIntelligenceEngine {
         }
         let hotProjects = projectsByKey.values
             .filter { $0.status != .done }
+            .map { proj -> TrackedProject in
+                var p = proj
+                p.summary = personalizeUserPronouns(p.summary, userGreetingName: userGreetingName)
+                p.nextAction = personalizeUserPronouns(p.nextAction, userGreetingName: userGreetingName)
+                return p
+            }
             .sorted { lhs, rhs in
                 if lhs.isPinnedByUser != rhs.isPinnedByUser { return lhs.isPinnedByUser }
                 if lhs.status == .urgent && rhs.status != .urgent { return true }
@@ -1006,10 +1080,10 @@ enum WorkIntelligenceEngine {
             aiChatSummary: aiChatSummary
         )
 
-        // 8) Executive Daily Headline (personalized with user's configured name!)
+        // 8) Executive Daily Headline (personalized with user's configured name — NEVER leaks "người dùng"!)
         let execHeadline: String
         if !memory.dailyExecutiveBrief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            execHeadline = memory.dailyExecutiveBrief
+            execHeadline = personalizeUserPronouns(memory.dailyExecutiveBrief, userGreetingName: userGreetingName)
         } else if sortedActions.isEmpty {
             execHeadline = "Nhịp công việc của \(greetPrefix) đang rất gọn gàng! Bấm 'AI Học sâu & Phân tích' để GODA AI cập nhật bối cảnh mới nhất từ kênh làm việc, họp GODA MiT và ChatGPT/Gemini."
         } else {
@@ -1365,6 +1439,7 @@ enum WorkIntelligenceEngine {
 
         mem.lastLearnedAt = Date()
         mem.totalLearnCycles += 1
+        personalizeMemory(&mem, userGreetingName: userGreetingName)
         return (mem, engineUsed)
     }
 
