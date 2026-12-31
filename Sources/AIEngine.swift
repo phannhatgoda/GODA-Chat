@@ -1467,20 +1467,49 @@ enum AIEngine {
         let finalMaxTokens: Int
     }
 
-    /// Provider-aware context & token budget so Groq Free/On-Demand TPM (8k-12k tokens/min) NEVER hits HTTP 413/429,
-    /// while Gemini (1M context) & OpenAI/Claude read full 1-3h transcripts in one pass!
+    /// Independent-TPM Groq model rotation pool: each model on Groq Free/On-Demand has its OWN TPM bucket
+    /// (e.g. `llama-4-scout` has 30k TPM vs `gpt-oss-120b` 8k TPM!), allowing 150k+ char transcripts to finish
+    /// rapidly without slamming into HTTP 429 on a single model.
+    static func groqModelRotationPool(primary: String) -> [String] {
+        let candidates = [
+            primary.trimmingCharacters(in: .whitespacesAndNewlines),
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "llama-3.3-70b-versatile",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3-32b",
+            "llama-3.1-8b-instant"
+        ]
+        var seen = Set<String>()
+        var out: [String] = []
+        for m in candidates where !m.isEmpty && !seen.contains(m) {
+            seen.insert(m)
+            out.append(m)
+        }
+        return out
+    }
+
+    /// Provider-aware context & token budget so Groq Free/On-Demand TPM NEVER hits HTTP 413/429,
+    /// while Gemini (1M context) & OpenAI/Claude read full 1-3h transcripts (150k-240k chars) in ONE pass!
     static func minutesContextBudget(
         mode: AIProviderMode,
         allowCloud: Bool,
-        settings: AISettings
+        settings: AISettings,
+        transcriptCharCount: Int = 0,
+        hasGeminiKey: Bool? = nil
     ) -> MinutesContextBudget {
         guard allowCloud else {
             return MinutesContextBudget(directLimitChars: 14_000, mapChunkChars: 10_000, mapMaxTokens: 1600, finalMergedCapChars: 14_000, finalMaxTokens: 3000)
         }
+        let geminiAvailable = hasGeminiKey ?? !KeychainStore.load(.geminiAPIKey).isEmpty
         let effectiveProvider: AIProviderMode = {
+            // Long-Context Fast-Path: for huge transcripts (>28k chars), Gemini's 1M-token context reads the ENTIRE meeting
+            // in 1 single pass (~12s) with zero chunking loss whenever a Gemini key is configured!
+            if transcriptCharCount > 28_000 && geminiAvailable && (mode == .groq || mode == .localFirst) {
+                return .gemini
+            }
             if mode.isCloud { return mode }
             if mode == .localFirst && settings.allowFallbackToCloud {
-                if !KeychainStore.load(.geminiAPIKey).isEmpty { return .gemini }
+                if geminiAvailable { return .gemini }
                 if !KeychainStore.load(.groqAPIKey).isEmpty { return .groq }
                 if !KeychainStore.load(.anthropicAPIKey).isEmpty { return .anthropic }
                 if !KeychainStore.load(.openAIAPIKey).isEmpty { return .openAICompat }
@@ -1489,13 +1518,17 @@ enum AIEngine {
         }()
         switch effectiveProvider {
         case .gemini:
-            return MinutesContextBudget(directLimitChars: 110_000, mapChunkChars: 32_000, mapMaxTokens: 3000, finalMergedCapChars: 65_000, finalMaxTokens: 8192)
+            return MinutesContextBudget(directLimitChars: 240_000, mapChunkChars: 45_000, mapMaxTokens: 3500, finalMergedCapChars: 95_000, finalMaxTokens: 8192)
         case .groq:
-            // Groq Free/On-Demand TPM is 8,000-12,000 tokens/req (prompt + max_tokens!).
-            // Keeping directLimit <= 13,500 chars (~4,200 VN tokens) + 3,200 output tokens stays safely under 8,000 TPM!
-            return MinutesContextBudget(directLimitChars: 13_500, mapChunkChars: 12_000, mapMaxTokens: 1300, finalMergedCapChars: 13_500, finalMaxTokens: 3200)
+            // For ultra-long transcripts (>28k chars), Groq multi-model rotation promotes 30k-TPM llama-4-scout
+            // so we can preserve a rich 22k merged synthesis & 5,200-token executive output without hitting 429!
+            if transcriptCharCount > 28_000 {
+                return MinutesContextBudget(directLimitChars: 13_500, mapChunkChars: 14_500, mapMaxTokens: 1800, finalMergedCapChars: 22_000, finalMaxTokens: 5200)
+            }
+            // Standard meetings stay safely under 8,000 TPM on Groq Free/On-Demand primary models
+            return MinutesContextBudget(directLimitChars: 13_500, mapChunkChars: 12_000, mapMaxTokens: 1400, finalMergedCapChars: 13_500, finalMaxTokens: 3400)
         case .anthropic, .openAICompat:
-            return MinutesContextBudget(directLimitChars: 85_000, mapChunkChars: 24_000, mapMaxTokens: 2400, finalMergedCapChars: 48_000, finalMaxTokens: 6000)
+            return MinutesContextBudget(directLimitChars: 120_000, mapChunkChars: 30_000, mapMaxTokens: 2800, finalMergedCapChars: 60_000, finalMaxTokens: 7000)
         default:
             return MinutesContextBudget(directLimitChars: 14_000, mapChunkChars: 10_000, mapMaxTokens: 1600, finalMergedCapChars: 14_000, finalMaxTokens: 3000)
         }
@@ -1563,18 +1596,20 @@ enum AIEngine {
         let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: budget.mapChunkChars)
         guard chunks.count >= 2 else { return cleanTranscript }
 
-        let totalChunks = min(chunks.count, 14)
+        let totalChunks = min(chunks.count, 16)
         // Distribute final context budget EVENLY across ALL chunks so minute 00:00 (chunk 1) through minute 180:00 (last chunk)
         // are ALL preserved in the final synthesis with ZERO head/tail truncation!
-        let perChunkTargetChars = max(900, (budget.finalMergedCapChars - 700) / max(1, totalChunks))
+        let perChunkTargetChars = max(1000, (budget.finalMergedCapChars - 800) / max(1, totalChunks))
         let mapSystem = """
         Bạn là thư ký điều hành cao cấp của GODA MiT. Đây là MỘT PHẦN của cuộc họp dài ("\(meeting.title)").
-        Hãy trích xuất ĐẦY ĐỦ & CÔ ĐỌNG nội dung phần này trong TỐI ĐA \(perChunkTargetChars) ký tự bằng gạch đầu dòng tiếng Việt:
-        - GIỮ NGUYÊN 100% mọi con số, tỷ lệ %, hệ số, mốc ngày/tháng, định mức, KPI, ngân sách.
-        - GIỮ NGUYÊN ĐÚNG tên riêng nhân sự (Anh/Chị...), chi nhánh, bộ phận và bài toán/nỗi đau/giải pháp cụ thể họ nêu.
-        - Phân biệt rõ cái gì ĐÃ CHỐT và cái gì mới ĐỀ XUẤT / ĐỊNH HƯỚNG; ghi rõ mốc thời gian CHÍNH XÁC như người nói (không tự bịa ngày).
+        Hãy trích xuất ĐẦY ĐỦ & SÂU SẮC nội dung phần này trong TỐI ĐA \(perChunkTargetChars) ký tự bằng gạch đầu dòng tiếng Việt:
+        - GIỮ NGUYÊN 100% mọi con số, tỷ lệ %, hệ số, mốc ngày/tháng/quý, định mức, KPI, ngân sách, quy mô thí điểm, số lớp/bước/chủ đề.
+        - GIỮ NGUYÊN ĐÚNG tên riêng nhân sự (Anh/Chị...), chi nhánh, bộ phận và lập luận/phương pháp/giải pháp cụ thể họ nêu.
+        - Phân biệt rõ cái gì ĐÃ THỐNG NHẤT và cái gì mới ĐỀ XUẤT / ĐANG THẢO LUẬN; ghi rõ mốc thời gian CHÍNH XÁC như người nói (không tự bịa ngày).
         - Tự bỏ qua mọi đoạn nhiễu âm thanh hoặc lỗi nhận dạng giọng nói vô nghĩa. Không bịa thêm thông tin.
         """
+        let groqPool = groqModelRotationPool(primary: settings.groqModel)
+        let groqKey = KeychainStore.load(.groqAPIKey)
         var condensedParts: [String] = []
         for (i, chunk) in chunks.prefix(totalChunks).enumerated() {
             let chunkUser = "Phần \(i + 1)/\(totalChunks) của transcript:\n\(chunk)"
@@ -1592,7 +1627,27 @@ enum AIEngine {
                     }
                 }()
                 for p in cloudOrder {
-                    if let res = await callCloudProviderPublic(
+                    if p == .groq && !groqKey.isEmpty {
+                        // Round-robin across independent-TPM Groq models so 13+ chunks NEVER slam one 8k-TPM model!
+                        for offset in 0..<groqPool.count {
+                            let modelChoice = groqPool[(i + offset) % groqPool.count]
+                            let (txt, _) = await callOpenAICompatWithError(
+                                baseURL: "https://api.groq.com/openai/v1",
+                                apiKey: groqKey,
+                                model: modelChoice,
+                                system: mapSystem,
+                                user: safeUser,
+                                jsonMode: false,
+                                maxTokens: budget.mapMaxTokens
+                            )
+                            if let txt, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: modelChoice, accountScope: "GODA MiT Map-Reduce (\(i + 1)/\(totalChunks)): \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                                partSummary = txt
+                                break
+                            }
+                        }
+                        if partSummary != nil { break }
+                    } else if let res = await callCloudProviderPublic(
                         provider: p,
                         settings: settings,
                         system: mapSystem,
@@ -1606,7 +1661,8 @@ enum AIEngine {
                     }
                 }
             }
-            if partSummary == nil {
+            // Only call local Ollama during Map-Reduce when the user actually chose Local mode (prevents 28-minute CPU hang on Cloud mode!)
+            if partSummary == nil && !meeting.aiMode.isCloud {
                 let (ollamaTxt, _) = await callOllamaPublic(
                     endpoint: settings.ollamaEndpoint,
                     model: settings.ollamaModel,
@@ -1637,6 +1693,7 @@ enum AIEngine {
         var risks: [String]?
         var pendingConfirmations: [String]?
         var nextSteps: [String]?
+        var conclusion: String?
         var qualityNote: String?
 
         init(
@@ -1651,6 +1708,7 @@ enum AIEngine {
             risks: [String]? = nil,
             pendingConfirmations: [String]? = nil,
             nextSteps: [String]? = nil,
+            conclusion: String? = nil,
             qualityNote: String? = nil
         ) {
             self.executiveSubject = executiveSubject
@@ -1664,12 +1722,13 @@ enum AIEngine {
             self.risks = risks
             self.pendingConfirmations = pendingConfirmations
             self.nextSteps = nextSteps
+            self.conclusion = conclusion
             self.qualityNote = qualityNote
         }
 
         enum CodingKeys: String, CodingKey {
             case executiveSubject, mentionedParticipants, summary, topics, discussions
-            case decisions, orientations, actionItems, risks, pendingConfirmations, nextSteps, qualityNote
+            case decisions, orientations, actionItems, risks, pendingConfirmations, nextSteps, conclusion, qualityNote
         }
 
         private static func decodeFlexStringArray(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> [String]? {
@@ -1696,6 +1755,7 @@ enum AIEngine {
             risks = Self.decodeFlexStringArray(c, forKey: .risks)
             pendingConfirmations = Self.decodeFlexStringArray(c, forKey: .pendingConfirmations)
             nextSteps = Self.decodeFlexStringArray(c, forKey: .nextSteps)
+            conclusion = try? c.decode(String.self, forKey: .conclusion)
             qualityNote = try? c.decode(String.self, forKey: .qualityNote)
         }
 
@@ -1913,6 +1973,12 @@ enum AIEngine {
             for item in nextSteps { lines.append("- \(item)") }
         }
 
+        let concl = payload.conclusion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !concl.isEmpty {
+            lines.append("")
+            lines.append("**Kết luận:** \(concl)")
+        }
+
         let qNote = payload.qualityNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !qNote.isEmpty {
             lines.append("")
@@ -1934,7 +2000,12 @@ enum AIEngine {
         let correctedInput = applyLearnedCorrections(to: meeting.transcript, entries: settings.transcriptCorrections).text
         let scrubbed = scrubTranscriptNoiseBeforeMinutes(correctedInput)
         let cleanTranscript = scrubbed.cleaned.isEmpty ? sanitizeText(correctedInput) : scrubbed.cleaned
-        let budget = minutesContextBudget(mode: selectedMode, allowCloud: meeting.allowCloudAI, settings: settings)
+        let budget = minutesContextBudget(
+            mode: selectedMode,
+            allowCloud: meeting.allowCloudAI,
+            settings: settings,
+            transcriptCharCount: cleanTranscript.count
+        )
         let effectiveTranscript = await condenseLongTranscriptIfNeeded(cleanTranscript, meeting: meeting, settings: settings, budget: budget)
         let dateFmt = DateFormatter()
         dateFmt.dateFormat = "dd/MM/yyyy HH:mm"
@@ -1962,7 +2033,9 @@ enum AIEngine {
             ? ""
             : "\nGhi chú tay nhanh của người dùng (ƯU TIÊN CAO NHẤT — dùng làm khung trọng tâm & mở rộng bằng số liệu/chi tiết từ transcript):\n\(String(userNotesTrimmed.prefix(4000)))\n"
 
-        let attachmentsContext = MeetingAttachmentManager.buildAIContextBlock(for: meeting.attachments, maxTotalChars: 12_000)
+        // Budget attachment context cleanly relative to provider TPM so adding files NEVER blows past Groq limits!
+        let attachmentCharCap = budget.finalMergedCapChars >= 45_000 ? 18_000 : 4_200
+        let attachmentsContext = MeetingAttachmentManager.buildAIContextBlock(for: meeting.attachments, maxTotalChars: attachmentCharCap)
         let attachmentsBlock = attachmentsContext.isEmpty
             ? ""
             : "\n\nTài liệu / Slide / Link đính kèm cuộc họp (ĐỌC KỸ ĐỂ HIỂU NGỮ CẢNH, THUẬT NGỮ, SỐ LIỆU VÀ ĐỐI CHIẾU VỚI TRANSCRIPT):\n\(attachmentsContext)\n"
@@ -2021,7 +2094,8 @@ enum AIEngine {
           "risks": ["Rủi ro, vướng mắc thực tế được nêu trong họp"],
           "pendingConfirmations": ["Số liệu, mốc thời gian hoặc chi tiết chưa chốt rõ cần xác nhận lại trước khi ban hành"],
           "nextSteps": ["Bước tiếp theo cụ thể nếu có"],
-          "qualityNote": "Ghi chú nếu đã lược bỏ đoạn nhiễu âm thanh / lỗi nhận dạng, hoặc chuỗi rỗng"
+          "conclusion": "1 đoạn 2-3 câu chốt lại tinh thần và định hướng cốt lõi nhất của toàn cuộc họp",
+          "qualityNote": "Ghi chú biên tập trung thực (vd: Nội dung được tổng hợp từ bản ghi âm tự động, phân biệt rõ nội dung đang thảo luận với nội dung đã thống nhất) — hoặc chuỗi rỗng"
         }
         QUY TẮC NGHIÊM NGẶT:
         - CHỈ dùng thông tin thực sự có trong transcript\(userNotesTrimmed.isEmpty ? "" : ", ghi chú tay")\(attachmentsContext.isEmpty ? "" : " và tài liệu đính kèm"), TUYỆT ĐỐI KHÔNG tự bịa chi tiết không có căn cứ.
@@ -2079,28 +2153,53 @@ enum AIEngine {
                 case .groq:
                     let key = KeychainStore.load(.groqAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Groq API key"; continue }
-                    let (txt, groqErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: settings.groqModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: budget.finalMaxTokens)
-                    if let txt {
-                        rawText = txt; engineUsed = "Groq (\(settings.groqModel))"
-                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                    } else {
-                        // Automatic graceful retry: 1) try Groq's 12k-TPM llama-3.3-70b-versatile with full merged text,
-                        // then 2) compact payload without strict json_object mode so Groq NEVER fails silently!
-                        let fallbackModel = settings.groqModel == "llama-3.3-70b-versatile" ? "llama-3.1-8b-instant" : "llama-3.3-70b-versatile"
-                        let (fbTxt, fbErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: fallbackModel, system: systemPrompt, user: safeUser, jsonMode: true, maxTokens: 3200)
-                        if let fbTxt {
-                            rawText = fbTxt; engineUsed = "Groq (\(fallbackModel))"
-                            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: fallbackModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                        } else {
-                            let compactUser = "Thông tin cuộc họp:\n\(headerMeta)\n\nTranscript rút gọn:\n\(String(effectiveTranscript.prefix(8500)))"
-                            let (retryTxt, retryErr) = await callOpenAICompatWithError(baseURL: "https://api.groq.com/openai/v1", apiKey: key, model: fallbackModel, system: systemPrompt, user: PrivacyRedactor.redact(compactUser, settings: settings).text, jsonMode: false, maxTokens: 2400)
+                    // Prefer 30k-TPM llama-4-scout automatically when final prompt > 13.5k chars, and rotate across all independent-TPM Groq models!
+                    var pool = groqModelRotationPool(primary: settings.groqModel)
+                    if safeUser.count > 13_500, let scoutIdx = pool.firstIndex(of: "meta-llama/llama-4-scout-17b-16e-instruct") {
+                        let scout = pool.remove(at: scoutIdx)
+                        pool.insert(scout, at: 0)
+                    }
+                    var lastGroqErr: String?
+                    for modelChoice in pool {
+                        let modelMaxOut = modelChoice.contains("llama-4-scout") ? min(budget.finalMaxTokens, 6000) : min(budget.finalMaxTokens, 3600)
+                        let (txt, err) = await callOpenAICompatWithError(
+                            baseURL: "https://api.groq.com/openai/v1",
+                            apiKey: key,
+                            model: modelChoice,
+                            system: systemPrompt,
+                            user: safeUser,
+                            jsonMode: true,
+                            maxTokens: modelMaxOut
+                        )
+                        if let txt {
+                            rawText = txt; engineUsed = "Groq (\(modelChoice))"
+                            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: modelChoice, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                            break
+                        }
+                        lastGroqErr = err
+                    }
+                    if rawText == nil {
+                        let compactUser = "Thông tin cuộc họp:\n\(headerMeta)\n\nNội dung tóm lược:\n\(String(effectiveTranscript.prefix(9500)))"
+                        for fallbackModel in ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"] {
+                            let (retryTxt, retryErr) = await callOpenAICompatWithError(
+                                baseURL: "https://api.groq.com/openai/v1",
+                                apiKey: key,
+                                model: fallbackModel,
+                                system: systemPrompt,
+                                user: PrivacyRedactor.redact(compactUser, settings: settings).text,
+                                jsonMode: false,
+                                maxTokens: 3200
+                            )
                             if let retryTxt {
                                 rawText = retryTxt; engineUsed = "Groq (\(fallbackModel))"
                                 DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: fallbackModel, accountScope: "GODA MiT: \(meeting.title)", charCount: compactUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                            } else {
-                                reason = retryErr ?? fbErr ?? groqErr ?? "Lỗi gọi Groq API"
+                                break
                             }
+                            lastGroqErr = retryErr ?? lastGroqErr
                         }
+                    }
+                    if rawText == nil {
+                        reason = lastGroqErr ?? "Lỗi gọi Groq API"
                     }
                 case .anthropic:
                     let key = KeychainStore.load(.anthropicAPIKey)
@@ -2142,6 +2241,10 @@ enum AIEngine {
             }
         case .gemini, .groq, .anthropic, .openAICompat:
             let fallbackOrder: [AIProviderMode] = {
+                // For massive transcripts (>28k chars), try Gemini's 1M-token window FIRST when available!
+                if selectedMode == .groq && cleanTranscript.count > 28_000 && !KeychainStore.load(.geminiAPIKey).isEmpty {
+                    return [.gemini, .groq, .openAICompat, .anthropic]
+                }
                 switch selectedMode {
                 case .groq: return [.groq, .gemini, .openAICompat, .anthropic]
                 case .gemini: return [.gemini, .groq, .openAICompat, .anthropic]
@@ -2193,17 +2296,19 @@ enum AIEngine {
             .filter { $0.count > 12 }
         var md: [String] = [
             "# BIÊN BẢN CUỘC HỌP: \(meeting.title)",
+            "",
+            "## I. Thông tin chung",
             headerMeta,
             "",
-            "## 1. Tóm tắt nhanh (Chế độ dự phòng Offline)",
+            "## II. Tóm tắt nhanh (Chế độ dự phòng Offline)",
             sentences.prefix(3).joined(separator: ". "),
             "",
-            "## 2. Một số đoạn trích từ transcript",
+            "## III. Một số đoạn trích từ transcript",
         ]
         for s in sentences.prefix(8) { md.append("- \(s)") }
         md.append("")
-        md.append("## 3. Đầu việc dự kiến")
-        md.append("- *(Đang ở chế độ dự phòng Offline nên không tự trích đầu việc từ câu thoại thô. Hãy bật **Cloud OK** hoặc chạy **Ollama** rồi bấm **AI Viết biên bản** để AI phân tích đầu việc chính xác.)*")
+        md.append("## IV. Đầu việc dự kiến")
+        md.append("- *(Đang ở chế độ dự phòng Offline\(reason.map { " — lý do: \($0)" } ?? "") nên không tự trích đầu việc từ câu thoại thô. Hãy kiểm tra API Key / hạn mức hoặc gắn thêm Gemini API Key cho cuộc họp siêu dài rồi bấm **AI Viết biên bản** lại.)*")
         return MeetingMinutesAIResult(engineUsed: engineUsed, markdown: md.joined(separator: "\n"), actionItems: [])
     }
 
