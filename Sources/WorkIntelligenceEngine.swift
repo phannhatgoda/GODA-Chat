@@ -386,6 +386,7 @@ enum WorkIntelligenceEngine {
             "bai hat", "loi bai hat", "nhac suno", "prompt nhac", "tao nhac",
             "du lich tu tuc", "ve may bay", "dat phong khach san", "to tinh", "chuc sinh nhat",
             "hinh nen", "wallpaper", "xoa toa nha", "xoa vat the", "xoa nguoi",
+            "them nguoi vao anh", "ghep anh", "chinh anh", "sua anh",
             "macbook cu", "dien thoai cu", "huy goi lightroom", "huy goi netflix", "huy goi spotify",
             "review phim", "choi game", "tap gym", "giam can", "cham soc da", "mua sam"
         ]
@@ -965,14 +966,15 @@ enum WorkIntelligenceEngine {
                 if isMuted { continue }
                 let detailText = (a.detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 // If this action item came from a legacy report without a verified evidence snippet,
-                // verify it against real messages before showing it on the Executive Dashboard.
+                // strictly verify it against messages in THAT SAME account & thread before showing it on the Dashboard.
                 if detailText.isEmpty && !recentMessages.isEmpty && a.accountName != "GODA MiT" {
                     let grounded = AIEngine.findBestGroundedSource(
                         title: a.title,
                         evidence: nil,
                         accountName: a.accountName,
                         sourceThread: a.sourceThread,
-                        in: recentMessages
+                        in: recentMessages,
+                        strictScope: true
                     )
                     if grounded == nil { continue }
                 }

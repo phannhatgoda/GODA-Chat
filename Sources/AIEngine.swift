@@ -569,12 +569,15 @@ enum AIEngine {
 
     /// Finds the single real message in `messages` that genuinely supports an action item (title + optional evidence).
     /// Returns `nil` when NO real actionable message matches — eliminating LLM hallucinations from stale memory!
+    /// Set `strictScope: true` to require matching the same `accountName` (and `sourceThread` when provided),
+    /// preventing unrelated messages in other accounts from falsely legitimizing a misattributed action item.
     static func findBestGroundedSource(
         title: String,
         evidence: String?,
         accountName: String,
         sourceThread: String,
-        in messages: [CapturedMessage]
+        in messages: [CapturedMessage],
+        strictScope: Bool = false
     ) -> CapturedMessage? {
         let titleTokens = meaningfulGroundingTokens(title)
         let evidenceTokens = meaningfulGroundingTokens(evidence ?? "")
@@ -591,6 +594,15 @@ enum AIEngine {
 
         for rawMsg in messages {
             let m = rawMsg.adapter == "zalo" ? repairMisattributedSidebarPreview(rawMsg) : rawMsg
+            if strictScope {
+                if !targetAccLow.isEmpty && targetAccLow != "chat" && targetAccLow != "goda ai" {
+                    guard m.accountName.lowercased() == targetAccLow else { continue }
+                }
+                if !targetThreadLow.isEmpty && targetThreadLow != "chat" {
+                    let mThreadLow = m.threadTitle.lowercased()
+                    guard mThreadLow.contains(targetThreadLow) || targetThreadLow.contains(mThreadLow) else { continue }
+                }
+            }
             let isMeeting = (m.accountName == "GODA MiT")
             if !isMeeting {
                 if isPureAcknowledgment(m.content) { continue }
@@ -674,18 +686,19 @@ enum AIEngine {
         return grounded
     }
 
-    /// Repairs legacy misattributed Zalo sidebar preview rows (e.g. `"webapp Eximbank | HCMC Marathon11 phútLong Goda: dạ em gửi báo giá"`
-    /// accidentally stamped under another open thread like `"Thịnh Metta FTC FTEL"`, or `"Đào Đình Chương1 giờBạn: báo giá kia..."` sent by the user!).
+    /// Repairs legacy misattributed Zalo sidebar preview rows (e.g. `"webapp Eximbank | HCMC Marathon11 phútLong Goda: dạ em gửi báo giá"`,
+    /// `"webapp Eximbank | HCMC Marathon Vài giâyLong Goda: ..."`, or `"Đào Đình Chương1 giờBạn: báo giá kia..."` sent by the user!).
     static func repairMisattributedSidebarPreview(_ msg: CapturedMessage) -> CapturedMessage {
         let raw = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return msg }
-        // Match `<RealThreadName><digits phút|giờ|ngày|tuần | hôm qua | vừa xong><SenderName>: <RealText>`
-        let pattern = #"^(.{2,90}?)(?:\s*(\d+\s*(?:phút|giờ|ngày|tuần)|hôm qua|vừa xong)\s*)([A-Za-zÀ-ỹ0-9][A-Za-zÀ-ỹ0-9 ._-]{0,36}):\s*(.+)$"#
+        // Match `<RealThreadName><relative time: vài giây | N phút/giờ/ngày/tuần | hôm qua | hôm nay | vừa xong | dd/MM><SenderName>: <RealText>`
+        let pattern = #"^(.{2,90}?)(?:\s*(?:vài\s*giây|một\s*phút|\d+\s*(?:giây|phút|giờ|ngày|tuần)|hôm\s*qua|hôm\s*nay|vừa\s*xong|\d{1,2}/\d{1,2})\s*)([A-Za-zÀ-ỹ0-9][A-Za-zÀ-ỹ0-9 ._-]{0,36}):\s*(.+)$"#
         guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let m = rx.firstMatch(in: raw, range: NSRange(raw.startIndex..<raw.endIndex, in: raw)),
+              m.numberOfRanges >= 4,
               let thRange = Range(m.range(at: 1), in: raw),
-              let senderRange = Range(m.range(at: 3), in: raw),
-              let bodyRange = Range(m.range(at: 4), in: raw) else {
+              let senderRange = Range(m.range(at: 2), in: raw),
+              let bodyRange = Range(m.range(at: 3), in: raw) else {
             return msg
         }
 

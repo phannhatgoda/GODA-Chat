@@ -1020,7 +1020,8 @@ struct BriefingView: View {
             evidence: nil,
             accountName: item.accountName,
             sourceThread: item.sourceThread,
-            in: msgs
+            in: msgs,
+            strictScope: true
         ) else {
             return nil
         }
