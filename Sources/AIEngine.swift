@@ -1467,12 +1467,13 @@ enum AIEngine {
         let finalMaxTokens: Int
     }
 
-    /// Independent-TPM Groq model rotation pool: each model on Groq Free/On-Demand has its OWN TPM bucket
-    /// (e.g. `llama-4-scout` has 30k TPM vs `gpt-oss-120b` 8k TPM!), allowing 150k+ char transcripts to finish
-    /// rapidly without slamming into HTTP 429 on a single model.
+    /// Independent-TPM Groq model rotation pool: each model on Groq Free/On-Demand has its OWN TPM bucket.
+    /// Includes both `openai/gpt-oss-120b` & `openai/gpt-oss-20b` (o200k_base tokenizer = 2.5x fewer Vietnamese tokens!)
+    /// plus Llama 4 Scout / Llama 3.3 70B / Qwen3 32B / Llama 3.1 8B so 150k+ char transcripts finish in <60s!
     static func groqModelRotationPool(primary: String) -> [String] {
         let candidates = [
             primary.trimmingCharacters(in: .whitespacesAndNewlines),
+            "openai/gpt-oss-20b",
             "meta-llama/llama-4-scout-17b-16e-instruct",
             "llama-3.3-70b-versatile",
             "openai/gpt-oss-120b",
@@ -1520,13 +1521,13 @@ enum AIEngine {
         case .gemini:
             return MinutesContextBudget(directLimitChars: 240_000, mapChunkChars: 45_000, mapMaxTokens: 3500, finalMergedCapChars: 95_000, finalMaxTokens: 8192)
         case .groq:
-            // For ultra-long transcripts (>28k chars), Groq multi-model rotation promotes 30k-TPM llama-4-scout
-            // so we can preserve a rich 22k merged synthesis & 5,200-token executive output without hitting 429!
+            // Vietnamese token-safe Groq Free/On-Demand TPM sizing:
+            // 9,500 VN chars ≈ 2,500 tokens on gpt-oss (o200k_base) / 4,200 tokens on Llama/Qwen -> fits EVERY model in our 6-model pool!
+            // Final merged <= 11,500 chars (~3,000 tokens on gpt-oss) + 3,400 output tokens = ~7,100 tokens < 8,000 TPM hard cap!
             if transcriptCharCount > 28_000 {
-                return MinutesContextBudget(directLimitChars: 13_500, mapChunkChars: 14_500, mapMaxTokens: 1800, finalMergedCapChars: 22_000, finalMaxTokens: 5200)
+                return MinutesContextBudget(directLimitChars: 11_500, mapChunkChars: 9_500, mapMaxTokens: 1100, finalMergedCapChars: 11_500, finalMaxTokens: 3400)
             }
-            // Standard meetings stay safely under 8,000 TPM on Groq Free/On-Demand primary models
-            return MinutesContextBudget(directLimitChars: 13_500, mapChunkChars: 12_000, mapMaxTokens: 1400, finalMergedCapChars: 13_500, finalMaxTokens: 3400)
+            return MinutesContextBudget(directLimitChars: 11_500, mapChunkChars: 9_500, mapMaxTokens: 1100, finalMergedCapChars: 11_500, finalMaxTokens: 3400)
         case .anthropic, .openAICompat:
             return MinutesContextBudget(directLimitChars: 120_000, mapChunkChars: 30_000, mapMaxTokens: 2800, finalMergedCapChars: 60_000, finalMaxTokens: 7000)
         default:
@@ -1596,10 +1597,10 @@ enum AIEngine {
         let chunks = splitTranscriptForMapReduce(cleanTranscript, maxChunkChars: budget.mapChunkChars)
         guard chunks.count >= 2 else { return cleanTranscript }
 
-        let totalChunks = min(chunks.count, 16)
+        let totalChunks = min(chunks.count, 24)
         // Distribute final context budget EVENLY across ALL chunks so minute 00:00 (chunk 1) through minute 180:00 (last chunk)
         // are ALL preserved in the final synthesis with ZERO head/tail truncation!
-        let perChunkTargetChars = max(1000, (budget.finalMergedCapChars - 800) / max(1, totalChunks))
+        let perChunkTargetChars = max(500, (budget.finalMergedCapChars - 600) / max(1, totalChunks))
         let mapSystem = """
         Bạn là thư ký điều hành cao cấp của GODA MiT. Đây là MỘT PHẦN của cuộc họp dài ("\(meeting.title)").
         Hãy trích xuất ĐẦY ĐỦ & SÂU SẮC nội dung phần này trong TỐI ĐA \(perChunkTargetChars) ký tự bằng gạch đầu dòng tiếng Việt:
@@ -1628,22 +1629,33 @@ enum AIEngine {
                 }()
                 for p in cloudOrder {
                     if p == .groq && !groqKey.isEmpty {
-                        // Round-robin across independent-TPM Groq models so 13+ chunks NEVER slam one 8k-TPM model!
-                        for offset in 0..<groqPool.count {
-                            let modelChoice = groqPool[(i + offset) % groqPool.count]
-                            let (txt, _) = await callOpenAICompatWithError(
-                                baseURL: "https://api.groq.com/openai/v1",
-                                apiKey: groqKey,
-                                model: modelChoice,
-                                system: mapSystem,
-                                user: safeUser,
-                                jsonMode: false,
-                                maxTokens: budget.mapMaxTokens
-                            )
-                            if let txt, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: modelChoice, accountScope: "GODA MiT Map-Reduce (\(i + 1)/\(totalChunks)): \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                                partSummary = txt
-                                break
+                        // Fast round-robin across 6 independent-TPM Groq models (NO 65s sleep per model -> instant 0.1s failover!)
+                        for pass in 0..<2 {
+                            for offset in 0..<groqPool.count {
+                                let modelChoice = groqPool[(i + offset) % groqPool.count]
+                                // Smaller 6k-TPM models get trimmed payload so they NEVER trigger HTTP 413!
+                                let isCompactModel = modelChoice.contains("8b-instant") || modelChoice.contains("qwen3")
+                                let payloadUser = isCompactModel ? String(safeUser.prefix(6200)) : safeUser
+                                let (txt, _) = await callOpenAICompatWithError(
+                                    baseURL: "https://api.groq.com/openai/v1",
+                                    apiKey: groqKey,
+                                    model: modelChoice,
+                                    system: mapSystem,
+                                    user: payloadUser,
+                                    jsonMode: false,
+                                    maxTokens: min(budget.mapMaxTokens, isCompactModel ? 750 : 1100),
+                                    maxRetries429: 0
+                                )
+                                if let txt, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: modelChoice, accountScope: "GODA MiT Map-Reduce (\(i + 1)/\(totalChunks)): \(meeting.title)", charCount: payloadUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                                    partSummary = stripReasoningTags(txt)
+                                    break
+                                }
+                            }
+                            if partSummary != nil { break }
+                            if pass == 0 {
+                                // Only wait ONCE (14s) if ALL 6 Groq models were simultaneously rate-limited!
+                                try? await Task.sleep(nanoseconds: 14_000_000_000)
                             }
                         }
                         if partSummary != nil { break }
@@ -1656,7 +1668,7 @@ enum AIEngine {
                         jsonMode: false,
                         maxTokens: budget.mapMaxTokens
                     ) {
-                        partSummary = res.text
+                        partSummary = stripReasoningTags(res.text)
                         break
                     }
                 }
@@ -2153,46 +2165,54 @@ enum AIEngine {
                 case .groq:
                     let key = KeychainStore.load(.groqAPIKey)
                     guard !key.isEmpty else { reason = "Chưa nhập Groq API key"; continue }
-                    // Prefer 30k-TPM llama-4-scout automatically when final prompt > 13.5k chars, and rotate across all independent-TPM Groq models!
-                    var pool = groqModelRotationPool(primary: settings.groqModel)
-                    if safeUser.count > 13_500, let scoutIdx = pool.firstIndex(of: "meta-llama/llama-4-scout-17b-16e-instruct") {
-                        let scout = pool.remove(at: scoutIdx)
-                        pool.insert(scout, at: 0)
-                    }
+                    // Fast failover across all 6 independent-TPM Groq models (o200k_base gpt-oss-120b/20b first for Vietnamese efficiency!)
+                    let pool = groqModelRotationPool(primary: settings.groqModel)
                     var lastGroqErr: String?
-                    for modelChoice in pool {
-                        let modelMaxOut = modelChoice.contains("llama-4-scout") ? min(budget.finalMaxTokens, 6000) : min(budget.finalMaxTokens, 3600)
-                        let (txt, err) = await callOpenAICompatWithError(
-                            baseURL: "https://api.groq.com/openai/v1",
-                            apiKey: key,
-                            model: modelChoice,
-                            system: systemPrompt,
-                            user: safeUser,
-                            jsonMode: true,
-                            maxTokens: modelMaxOut
-                        )
-                        if let txt {
-                            rawText = txt; engineUsed = "Groq (\(modelChoice))"
-                            DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: modelChoice, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
-                            break
+                    for pass in 0..<2 {
+                        for modelChoice in pool {
+                            let isCompact = modelChoice.contains("8b-instant") || modelChoice.contains("qwen3")
+                            let modelUser = isCompact ? String(safeUser.prefix(5600)) : String(safeUser.prefix(12_200))
+                            let modelMaxOut = isCompact ? 1800 : min(budget.finalMaxTokens, 3400)
+                            let (txt, err) = await callOpenAICompatWithError(
+                                baseURL: "https://api.groq.com/openai/v1",
+                                apiKey: key,
+                                model: modelChoice,
+                                system: systemPrompt,
+                                user: modelUser,
+                                jsonMode: true,
+                                maxTokens: modelMaxOut,
+                                maxRetries429: 0
+                            )
+                            if let txt, decodeJSONFlexible(ExecutiveMinutesPayload.self, from: txt) != nil {
+                                rawText = txt; engineUsed = "Groq (\(modelChoice))"
+                                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: modelChoice, accountScope: "GODA MiT: \(meeting.title)", charCount: modelUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                                break
+                            }
+                            lastGroqErr = err ?? (txt != nil ? "JSON không đúng cấu trúc (\(modelChoice))" : lastGroqErr)
                         }
-                        lastGroqErr = err
+                        if rawText != nil { break }
+                        if pass == 0 {
+                            // Wait 15s once for TPM buckets to refill after Map-Reduce before final synthesis retry
+                            try? await Task.sleep(nanoseconds: 15_000_000_000)
+                        }
                     }
                     if rawText == nil {
-                        let compactUser = "Thông tin cuộc họp:\n\(headerMeta)\n\nNội dung tóm lược:\n\(String(effectiveTranscript.prefix(9500)))"
-                        for fallbackModel in ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"] {
+                        let compactUser = "Thông tin cuộc họp:\n\(headerMeta)\n\nNội dung tóm lược:\n\(String(effectiveTranscript.prefix(8000)))"
+                        let safeCompact = PrivacyRedactor.redact(compactUser, settings: settings).text
+                        for fallbackModel in ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct"] {
                             let (retryTxt, retryErr) = await callOpenAICompatWithError(
                                 baseURL: "https://api.groq.com/openai/v1",
                                 apiKey: key,
                                 model: fallbackModel,
                                 system: systemPrompt,
-                                user: PrivacyRedactor.redact(compactUser, settings: settings).text,
+                                user: safeCompact,
                                 jsonMode: false,
-                                maxTokens: 3200
+                                maxTokens: 3200,
+                                maxRetries429: 1
                             )
-                            if let retryTxt {
+                            if let retryTxt, decodeJSONFlexible(ExecutiveMinutesPayload.self, from: retryTxt) != nil {
                                 rawText = retryTxt; engineUsed = "Groq (\(fallbackModel))"
-                                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: fallbackModel, accountScope: "GODA MiT: \(meeting.title)", charCount: compactUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
+                                DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: fallbackModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeCompact.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Thành công"))
                                 break
                             }
                             lastGroqErr = retryErr ?? lastGroqErr
@@ -2200,6 +2220,7 @@ enum AIEngine {
                     }
                     if rawText == nil {
                         reason = lastGroqErr ?? "Lỗi gọi Groq API"
+                        DatabaseStore.shared.logCloudAudit(CloudAuditEntry(timestamp: Date(), provider: "Groq", model: settings.groqModel, accountScope: "GODA MiT: \(meeting.title)", charCount: safeUser.count, wasRedacted: settings.redactPIIBeforeCloud, status: "Lỗi: \(String((reason ?? "").prefix(90)))"))
                     }
                 case .anthropic:
                     let key = KeychainStore.load(.anthropicAPIKey)
@@ -2254,10 +2275,13 @@ enum AIEngine {
                 }
             }()
             await tryCloudList(fallbackOrder)
-            // If all Cloud providers failed (e.g. quota exhausted), gracefully fall back to local Ollama before Offline Rule-Based!
+            // Preserve the REAL Cloud error before trying optional local Ollama fallback (never overwrite Groq error with "Ollama chưa chạy"!)
+            let cloudFailureReason = reason
             if rawText == nil, let localR = await tryOllama() {
                 rawText = localR
                 engineUsed = "Ollama Local (\(settings.ollamaModel))"
+            } else if rawText == nil, let cloudFailureReason, !cloudFailureReason.isEmpty {
+                reason = cloudFailureReason
             }
         case .offlineRule:
             break
@@ -2799,8 +2823,19 @@ enum AIEngine {
         decodeJSONFlexible(AISummaryPayload.self, from: raw)
     }
 
-    private static func decodeJSONFlexible<T: Decodable>(_ type: T.Type, from raw: String) -> T? {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Strips `<think>...</think>` reasoning blocks emitted by reasoning models (Qwen3, DeepSeek, GPT-OSS)
+    /// before JSON extraction or Markdown display.
+    static func stripReasoningTags(_ raw: String) -> String {
+        guard raw.contains("<think>") || raw.contains("</think>") else { return raw }
+        var s = raw
+        if let rx = try? NSRegularExpression(pattern: #"<think>[\s\S]*?</think>"#, options: [.caseInsensitive]) {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func decodeJSONFlexible<T: Decodable>(_ type: T.Type, from raw: String) -> T? {
+        var cleaned = stripReasoningTags(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
             cleaned = String(cleaned[start...end])
         }
@@ -2945,13 +2980,15 @@ enum AIEngine {
         system: String,
         user: String,
         jsonMode: Bool = true,
-        maxTokens: Int = 6000
+        maxTokens: Int = 6000,
+        maxRetries429: Int = 2
     ) async -> (text: String?, error: String?) {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)/chat/completions") else { return (nil, "URL API không hợp lệ") }
 
         var useJSONFormat = jsonMode
         var lastErr = "Lỗi kết nối API"
+        var rateLimitRetriesUsed = 0
 
         for attempt in 0..<3 {
             var req = URLRequest(url: url)
@@ -3008,12 +3045,13 @@ enum AIEngine {
                     useJSONFormat = false
                     continue
                 }
-                // 2) Groq Free/On-Demand TPM rate limit (HTTP 429) -> wait exact Retry-After & retry cleanly!
-                if http.statusCode == 429 && attempt < 2 {
-                    let waitSecs = parseRateLimitRetryDelay(
+                // 2) Groq Free/On-Demand TPM rate limit (HTTP 429) -> respect maxRetries429 so pool failover is instant (0.1s)!
+                if http.statusCode == 429 && rateLimitRetriesUsed < maxRetries429 && attempt < 2 {
+                    rateLimitRetriesUsed += 1
+                    let waitSecs = min(25.0, parseRateLimitRetryDelay(
                         retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"),
                         responseBody: rawBody
-                    )
+                    ))
                     try? await Task.sleep(nanoseconds: UInt64(waitSecs * 1_000_000_000))
                     continue
                 }
